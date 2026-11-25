@@ -42,8 +42,8 @@ export interface ChangeLine {
   readonly detail?: Readonly<Record<string, string | number>>;
   /** v2: the order clock as [t, c]; order only, `changed_at` stays the real wall time */
   readonly hlc?: readonly [t: number, c: number];
-  /** v2: per changed field, the value it replaced by (hlc, device), or null when it replaced nothing */
-  readonly base?: Readonly<Record<string, BaseRef | null>>;
+  /** v2: per changed register, every value it replaced by (hlc, device) (the heads this device held); empty when none */
+  readonly base?: Readonly<Record<string, readonly BaseRef[]>>;
   /** v2: the payload version the line's values were written in */
   readonly pv?: number;
 }

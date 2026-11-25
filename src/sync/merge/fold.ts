@@ -1,0 +1,195 @@
+import { compareAt, type BaseRef } from './hlc.ts';
+import { READS_LINE_VERSION, READS_PAYLOAD_VERSION, stampOf, type LineStamp, type OrderedLine } from './lineV2.ts';
+import { EMPTY, add, newestHead, type Register, type Version } from './register.ts';
+import {
+  ALIVE, FIELD_RULES, FIRST, HABIT_DAY, REST_STATE, WORD_FIELDS, isMergeTable, registerOf, resolve, ruleOf, type MergeTable,
+} from './rules.ts';
+
+// Folding change lines into a row (design §5.3, §5.5). A row's state is its registers: one per field, one per
+// composite (a habit's day, a day's rest state), one for alive-or-deleted, and one for when it was first logged.
+// Each line adds versions to the registers it touched, and what the row shows is resolved from them by each
+// field's rule. A line from a newer app, or about a table or field with no rule, stops instead (§5.5 step 5):
+// the caller stops applying that device's lines, keeps what it applied, and says "update the app".
+//
+// The fold is pure: the row passed in is never changed, and the same set of lines gives the same state
+// whatever order they arrive in, repeats included. v1 lines (from before sync, all from the vault's origin
+// device, lineV2.ts) wrote down no base; each is read as having seen its own device's earlier values, so they
+// are folded in that device's order (the log's storing order).
+
+/** A locked row's values by field. */
+export type Fields = Readonly<Record<string, unknown>>;
+
+/** The fields of a change line the fold reads; the record's `ChangeLine`, plus the stored line's id. */
+export interface FoldLine extends OrderedLine {
+  /** the stored line's id: a version is the same version when its line is */
+  readonly id: string;
+  readonly kind: string;
+  readonly ref?: string;
+  readonly table?: string;
+  readonly field_changes?: Readonly<Record<string, { readonly old?: unknown; readonly new?: unknown }>>;
+  readonly first_logged_at?: number | null;
+}
+
+/** Why a line was not applied: a newer line or payload version, or a table or field this app has no rule for. */
+export type Stop = { readonly kind: 'newer-line' | 'newer-payload' | 'unknown-table' | 'unknown-field'; readonly line: string };
+
+/** A row as the merge holds it: its registers by name, and whether it was deleted for good. */
+export interface RowState {
+  readonly fields: Readonly<Record<string, Register<unknown>>>;
+  readonly wiped: boolean;
+}
+
+/** A composite register's value: the whole unit's fields, and whether the unit is alive (not cleared). */
+type Composite = Readonly<Record<string, unknown>> & { readonly alive: boolean };
+
+const EMPTY_ROW: RowState = Object.freeze({ fields: Object.freeze({}), wiped: false });
+
+/** The change kinds this app knows; any other comes from a newer app. */
+const KINDS: ReadonlySet<string> = new Set(['create', 'update', 'delete', 'recreate', 'baseline', 'restore', 'migration', 'wiped', 'event']);
+
+/** Lines that record an event, never a row's values: never merged, only collected (§5.3). */
+const NOT_ABOUT_A_ROW: ReadonlySet<string> = new Set(['restore', 'migration', 'event']);
+
+/** Kinds that start a row's life: alive, and a composite starts from nothing. */
+const STARTS: ReadonlySet<string> = new Set(['create', 'baseline', 'recreate']);
+
+/** A line's new values as it wrote them: what `foldLine` takes when the line's payload version is today's. */
+export function newValues(line: FoldLine): Fields {
+  const out: Record<string, unknown> = {};
+  for (const [f, change] of Object.entries(line.field_changes ?? {})) if ('new' in change) out[f] = change.new;
+  return out;
+}
+
+const refOf = (v: Version<unknown>): BaseRef => [v.at.t, v.at.c, v.device];
+
+/**
+ * What a line replaced in one register: what it wrote down (v2), or for a v1 line, every head its own device
+ * wrote earlier, since a v1 line's device was the only one and saw all its own values.
+ */
+function baseIn(stamp: LineStamp, name: string, reg: Register<unknown>): readonly BaseRef[] {
+  if (stamp.base !== undefined) return stamp.base[name] ?? [];
+  return reg.heads.filter(h => h.device === stamp.device && compareAt(h.at, h.device, stamp.at, stamp.device) < 0).map(refOf);
+}
+
+/**
+ * Folds one line into a row. `opened` is the line's new values, opened and brought to today's payload shape
+ * (`newValues(line)` when its `pv` is today's); a field the line changed but `opened` lacks was removed.
+ * Returns the row state after the line (the same state for a line not about a row), or why it stopped.
+ * Throws `LineError` for a v2 line whose clock, payload version or base makes no sense: it is damaged.
+ */
+export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fields): { readonly row: RowState | undefined } | Stop {
+  const stop = (kind: Stop['kind']): Stop => ({ kind, line: line.id });
+  if (line.v > READS_LINE_VERSION || !KINDS.has(line.kind)) return stop('newer-line');
+  const stamp = stampOf(line);
+  if (stamp.pv > READS_PAYLOAD_VERSION) return stop('newer-payload');
+  if (NOT_ABOUT_A_ROW.has(line.kind) || line.table === undefined) return { row };
+  if (!isMergeTable(line.table)) return stop('unknown-table');
+  const table = line.table;
+  const changed = Object.keys(line.field_changes ?? {});
+  if (changed.some(f => ruleOf(table, f) === undefined)) return stop('unknown-field');
+
+  const state = row ?? EMPTY_ROW;
+  const regs: Record<string, Register<unknown>> = { ...state.fields };
+  const words = WORD_FIELDS[table];
+  const version = <V>(name: string, value: V): Version<V> => ({
+    at: stamp.at, device: stamp.device, line: line.id, base: baseIn(stamp, name, regs[name] ?? EMPTY), value,
+  });
+  const put = (name: string, value: unknown) => {
+    regs[name] = add(regs[name] ?? EMPTY, version(name, value));
+  };
+
+  if (line.kind === 'wiped') {
+    // terminal for the ref: its words go, now and whenever a words line arrives later (§5.3, F10)
+    for (const f of words) delete regs[f];
+    return { row: { fields: regs, wiped: true } };
+  }
+
+  // when the row was first logged: the lowest stamp of any line that says, never moved by a later one
+  if (typeof line.first_logged_at === 'number') {
+    const held = newestHead(regs[FIRST] ?? EMPTY);
+    if (held === undefined || compareAt(stamp.at, stamp.device, held.at, held.device) < 0) {
+      regs[FIRST] = add(EMPTY, { at: stamp.at, device: stamp.device, line: line.id, base: [], value: line.first_logged_at });
+    }
+  }
+
+  const composite = table === 'observations' ? HABIT_DAY : table === 'days' ? REST_STATE : undefined;
+  if (line.kind === 'delete') {
+    // a delete changes only whether the row is alive; its field registers stay as they were (§5.3, F11)
+    put(table === 'observations' ? HABIT_DAY : ALIVE, table === 'observations' ? { alive: false } : false);
+    return { row: { fields: regs, wiped: state.wiped } };
+  }
+
+  if (STARTS.has(line.kind) && table !== 'observations') put(ALIVE, true);
+  let unit: Record<string, unknown> | undefined;
+  for (const f of changed) {
+    if (state.wiped && words.includes(f)) continue;           // a wiped row's words never come back
+    const name = registerOf(table, f);
+    if (name === undefined) continue;                         // derived: worked out after merging
+    const value = Object.hasOwn(opened, f) ? opened[f] : undefined;
+    if (name === composite) {
+      unit ??= { ...startOf(line.kind, regs[name], baseIn(stamp, name, regs[name] ?? EMPTY)) };
+      if (value === undefined) delete unit[f]; else unit[f] = value;
+    } else {
+      put(name, value);
+    }
+  }
+  if (composite !== undefined && (unit !== undefined || (STARTS.has(line.kind) && composite === HABIT_DAY))) {
+    unit ??= { ...startOf(line.kind, regs[composite], baseIn(stamp, composite, regs[composite] ?? EMPTY)) };
+    put(composite, { ...unit, alive: unit.alive ?? true });
+  }
+  return { row: { fields: regs, wiped: state.wiped } };
+}
+
+/**
+ * The state a composite version starts from before the line's own changes: nothing for a line that starts a
+ * life (create, baseline, recreate: a clear and a redo is a new life), else the newest held version the line
+ * replaced. A v2 line touching a composite writes every member (Task 1.7), so its unit never depends on what
+ * this device happened to hold; a v1 line follows its own device's previous one.
+ */
+function startOf(kind: string, reg: Register<unknown> | undefined, base: readonly BaseRef[]): Composite {
+  if (STARTS.has(kind) || reg === undefined) return { alive: true };
+  let from: Version<unknown> | undefined;
+  for (const h of reg.heads) {
+    if (!base.some(b => b[0] === h.at.t && b[1] === h.at.c && b[2] === h.device)) continue;
+    if (from === undefined || compareAt(h.at, h.device, from.at, from.device) > 0) from = h;
+  }
+  return (from?.value as Composite | undefined) ?? { alive: true };
+}
+
+/**
+ * What a row shows: each field's value by its rule (a field holding nothing is left out), the other concurrent
+ * texts kept beside a free-text field, whether the row is alive, and when it was first logged.
+ */
+export function shownRow(table: MergeTable, row: RowState): {
+  readonly fields: Fields;
+  readonly also: Readonly<Record<string, readonly unknown[]>>;
+  readonly alive: boolean;
+  readonly firstLoggedAt: number | undefined;
+} {
+  const fields: Record<string, unknown> = {};
+  const also: Record<string, readonly unknown[]> = {};
+  let unitAlive: boolean | undefined;
+  for (const [field, kind] of Object.entries(FIELD_RULES[table])) {
+    if (kind === 'habitDay' || kind === 'restState' || kind === 'derived') continue;
+    const reg = row.fields[field];
+    if (reg === undefined) continue;
+    const shown = resolve(kind, reg);
+    if (shown.value !== undefined) fields[field] = shown.value;
+    if (shown.also !== undefined) also[field] = shown.also;
+  }
+  for (const [name, kind] of [[HABIT_DAY, 'habitDay'], [REST_STATE, 'restState']] as const) {
+    const reg = row.fields[name];
+    if (reg === undefined) continue;
+    const unit = resolve(kind, reg).value as Composite | undefined;
+    if (unit === undefined) continue;
+    if (name === HABIT_DAY) unitAlive = unit.alive;
+    for (const [f, value] of Object.entries(unit)) if (f !== 'alive' && value !== undefined) fields[f] = value;
+  }
+  const aliveReg = row.fields[ALIVE];
+  const alive = !row.wiped && (table === 'observations'
+    ? (unitAlive ?? true)
+    : ((aliveReg === undefined ? undefined : resolve('alive', aliveReg).value as boolean | undefined) ?? true));
+  const first = row.fields[FIRST];
+  const firstLoggedAt = first === undefined ? undefined : resolve('firstRecord', first).value as number | undefined;
+  return { fields: alive || table !== 'observations' ? fields : {}, also, alive, firstLoggedAt };
+}

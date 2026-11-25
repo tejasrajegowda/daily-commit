@@ -1,8 +1,9 @@
 import { compareAt, type BaseRef, type Hlc } from './hlc.ts';
 
 // A field's register (design §5.3, rev2 R2-10): the set of versions written to one field (or one composite of
-// fields) of one row. Every change names, as its `base`, the version it replaced, by (hlc, device). A version
-// some change names is superseded; the rest are the heads. Which value shows is chosen among the heads only,
+// fields) of one row. Every change names, as its `base`, every version it replaced, by (hlc, device): all the
+// heads the editing device held, not only the one it showed, so an edit made while two concurrent values stood
+// settles both. A version some change names is superseded; the rest are the heads. Which value shows is chosen among the heads only,
 // so an edit that saw a value always replaces it, even when that value's stamp is higher (a device whose clock
 // was far ahead). The heads of a set don't depend on the order its versions arrived in, so every device that
 // holds the same versions holds the same register.
@@ -17,8 +18,8 @@ export interface Version<V> {
   readonly device: string;
   /** the change line's id: a version is the same version when its line is */
   readonly line: string;
-  /** the version this one replaced; null for the first value (a create) */
-  readonly base: BaseRef | null;
+  /** every version this one replaced (the heads its device held); empty for the first value (a create) */
+  readonly base: readonly BaseRef[];
   readonly value: V;
 }
 
@@ -69,13 +70,12 @@ function withRef(sorted: readonly BaseRef[], ref: BaseRef): readonly BaseRef[] {
 
 /**
  * The register with one more version. Adding a version already held changes nothing (by line id). The new
- * version's base supersedes the head it names; the new version is a head unless some change already named it.
+ * version's base supersedes every head it names; the new version is a head unless some change already named it.
  */
 export function add<V>(reg: Register<V>, v: Version<V>): Register<V> {
   if (reg.heads.some(h => h.line === v.line)) return reg;
-  const covered = v.base === null ? reg.covered : withRef(reg.covered, v.base);
-  const base = v.base;
-  let heads = base === null ? reg.heads : reg.heads.filter(h => !names(base, h));
+  const covered = v.base.reduce(withRef, reg.covered);
+  let heads = v.base.length === 0 ? reg.heads : reg.heads.filter(h => !v.base.some(ref => names(ref, h)));
   if (!holds(covered, [v.at.t, v.at.c, v.device])) {
     const at = heads.findIndex(h => compareVersion(h, v) > 0);
     const copy = heads.slice();
@@ -91,8 +91,7 @@ export function newestHead<V>(reg: Register<V>): Version<V> | undefined {
   return reg.heads.length === 0 ? undefined : reg.heads[reg.heads.length - 1];
 }
 
-/** What a local edit of this field names as its base: the shown head, or null when the field holds nothing. */
-export function baseFor(reg: Register<unknown>): BaseRef | null {
-  const head = newestHead(reg);
-  return head === undefined ? null : [head.at.t, head.at.c, head.device];
+/** What a local edit of this field names as its base: every head (in head order); empty when the field holds nothing. */
+export function baseFor(reg: Register<unknown>): readonly BaseRef[] {
+  return reg.heads.map(h => [h.at.t, h.at.c, h.device] as const);
 }

@@ -18,10 +18,28 @@ test('a v1 line reads as v2: its wall time is the clock, no base, payload versio
 });
 
 test('a v2 line gives its own clock, base and payload version', () => {
-  const v2: ChangeLine = { ...v1, v: 2, hlc: [AT + 5, 3], pv: 2, base: { name: [AT - 10, 0, 'dev-other'], note: null } };
+  const v2: ChangeLine = { ...v1, v: 2, hlc: [AT + 5, 3], pv: 2, base: { name: [[AT - 10, 0, 'dev-other'], [AT - 20, 1, 'dev-third']], note: [] } };
   assert.deepEqual(stampOf(v2), {
-    at: { t: AT + 5, c: 3 }, device: 'dev-origin', pv: 2, base: { name: [AT - 10, 0, 'dev-other'], note: null },
+    at: { t: AT + 5, c: 3 }, device: 'dev-origin', pv: 2, base: { name: [[AT - 10, 0, 'dev-other'], [AT - 20, 1, 'dev-third']], note: [] },
   });
+});
+
+test('a v2 line whose base is not a list of (t, c, device) references is refused', () => {
+  const ok = { ...v1, v: 2 as const, hlc: [AT, 0] as const, pv: 1 };
+  const broken: unknown[] = [
+    { name: [AT, 0, 'dev-other'] },                 // one reference, not a list of them
+    { name: null },
+    { name: [[AT, 0]] },
+    { name: [[AT, -1, 'dev-other']] },
+    { name: [[AT, 0.5, 'dev-other']] },
+    { name: [[AT, 0, 7]] },
+    { name: [[AT, 0, '']] },
+    [],
+    'name',
+  ];
+  for (const base of broken) {
+    assert.throws(() => stampOf({ ...ok, base } as unknown as ChangeLine), LineError, JSON.stringify(base));
+  }
 });
 
 test('a v2 line without a clock or a payload version, or with a broken one, is refused', () => {
