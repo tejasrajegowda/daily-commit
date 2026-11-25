@@ -19,8 +19,7 @@ export function freshDb(): RecordDb {
 }
 
 /** A record through first run and open, with a hand-moved clock that starts on a Monday morning (UTC). */
-export async function openedRecord(iso = '2026-01-05T09:00:00Z') {
-  const db = freshDb();
+export async function openedRecord(iso = '2026-01-05T09:00:00Z', db: RecordDb = freshDb()) {
   const clock = testClock(iso);
   const core = openRecord({ db, now: clock.now });
   const result = await firstRun(core, { cipher: guarded(stubCipher()), backup: guardedBackup(stubBackup()), vault: VAULT, wrappers: WRAPPERS, settings: SETTINGS });
@@ -32,8 +31,8 @@ export async function openedRecord(iso = '2026-01-05T09:00:00Z') {
  * A record holding one of each kind of row, tombstones included, all invented, and opened with a
  * backup key as well. Its clock ends at 2026-01-06 20:00 (UTC).
  */
-export async function filledRecord() {
-  const t = await openedRecord();
+export async function filledRecord(db?: RecordDb) {
+  const t = await openedRecord(undefined, db);
   await t.core.lock();
   await openSession(t.core, guarded(stubCipher()), guardedBackup(stubBackup()));
   await fillRecord(t.core, t.clock);

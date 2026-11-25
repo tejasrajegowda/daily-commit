@@ -230,15 +230,19 @@ describe('the change log', () => {
     for (const f of all) {
       const src = readFileSync(f, 'utf8');
       const writes = [...src.matchAll(/\.changes\.(put|add|bulkPut|bulkAdd|delete|bulkDelete|clear|modify|update)\b/g)].map(m => m[0]);
-      // migrations add one line per batch in their own transaction (they run before unlock, outside the core's writes)
-      if (rel(f) === 'record/migrations.ts') assert.deepEqual(writes, ['.changes.add'], 'migrations only add');
+      // every line is added through the storing sequence, which numbers it (schema 3); it also numbers the
+      // lines already stored, once, in schema 3's upgrade
+      if (rel(f) === 'record/seq.ts') assert.deepEqual(writes, ['.changes.add'], 'the sequence only adds');
       // the log's one delete (D-33): the trash's wipe, in the write that wipes the item, called only by the core
       else if (rel(f) === 'record/changes.ts') assert.deepEqual(writes, ['.changes.bulkDelete'], 'the logger deletes only in the wipe');
       else assert.deepEqual(writes, [], `${rel(f)} writes to the change log`);
+      // lines are stored by the core's writes, and by migrations' one line per batch in their own transaction
+      // (they run before unlock, outside the core's writes)
+      if (/\bstoreLines\(/.test(src)) assert.ok(['record/core.ts', 'record/migrations.ts', 'record/seq.ts'].includes(rel(f)), `${rel(f)} stores log lines`);
       if (/\bwipeLines\(/.test(src)) assert.ok(['record/core.ts', 'record/changes.ts'].includes(rel(f)), `${rel(f)} wipes log lines`);
-      if (!['record/core.ts', 'record/changes.ts'].includes(rel(f))) {
+      if (!['record/core.ts', 'record/changes.ts', 'record/seq.ts'].includes(rel(f))) {
         assert.ok(!/table:\s*'changes'/.test(src), `${rel(f)} puts rows into the change log`);
-        assert.ok(!/table\(\s*['"]changes['"]\s*\)/.test(src), `${rel(f)} reaches the change log by name`);
+        assert.ok(!/table(<[^>]*>)?\(\s*['"]changes['"]\s*\)/.test(src), `${rel(f)} reaches the change log by name`);
       }
       // outside record/, nothing so much as names the table: screens can't read it for display (§8 #22)
       if (area(f) !== 'record') assert.ok(!/\.changes\b/.test(src), `${rel(f)} reaches the change log`);

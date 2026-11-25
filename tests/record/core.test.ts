@@ -48,7 +48,7 @@ test('first run writes the vault, both wrappers, the settings and this device to
 });
 
 test('a first run that fails at any row leaves nothing behind, so it simply starts again', async () => {
-  for (let n = 1; n <= 17; n++) {                     // 2 wrappers, the vault, 6 settings, the device id, 6 log lines, the own clock
+  for (let n = 1; n <= 18; n++) {                     // 2 wrappers, the vault, 6 settings, the device id, the own clock, 6 log lines, the line counter
     const db = freshDb();
     db.use(failAtRow(n));
     const { core } = begin(db);
@@ -80,7 +80,7 @@ test('a setting saved is in memory and in storage, locked', async () => {
 
 test('a full disk is reported as QuotaFull, and nothing changes in storage or in memory', async () => {
   const db = freshDb();
-  db.use(failAtRow(18, () => new DOMException('disk full', 'QuotaExceededError')));   // first run writes 10 rows, 6 log lines and its own clock
+  db.use(failAtRow(19, () => new DOMException('disk full', 'QuotaExceededError')));   // first run writes 10 rows, its own clock, 6 log lines and the line counter
   const { core } = await opened(db);
   const before = await db.settings.get('wake_plan');
   assert.deepEqual(await setSetting(core, 'wakePlan', 400), { kind: 'QuotaFull' });
@@ -90,7 +90,7 @@ test('a full disk is reported as QuotaFull, and nothing changes in storage or in
 
 test('a full disk on the change line itself is QuotaFull too, and the change is not stored (review 4 #9)', async () => {
   const db = freshDb();
-  db.use(failAtRow(19, () => new DOMException('disk full', 'QuotaExceededError')));   // first run 17; the setting's row 18, its line 19
+  db.use(failAtRow(21, () => new DOMException('disk full', 'QuotaExceededError')));   // first run 18; the setting's row 19, the own clock 20, its line 21
   const { core } = await opened(db);
   const before = await db.settings.get('wake_plan');
   assert.deepEqual(await setSetting(core, 'wakePlan', 400), { kind: 'QuotaFull' });

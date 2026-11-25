@@ -1,7 +1,8 @@
-import Dexie, { type Table } from 'dexie';
+import Dexie, { type Table, type Transaction } from 'dexie';
 import type {
-  ChangeRow, CueRow, DayRow, DeviceRow, EntryRow, HabitRow, MigrationRow, NotYetRow, ObservationRow, ReviewRow, SettingRow, VaultRow, WrapperRow,
+  ChangeRow, CueRow, DayRow, DeviceRow, EntryRow, HabitRow, MigrationRow, NotYetRow, ObservationRow, RegisterRow, ReviewRow, SettingRow, VaultRow, WrapperRow,
 } from './rows.ts';
+import { numberStoredLines } from './seq.ts';
 
 // The one door to storage. In each line the first entry is the primary key and the rest are
 // indexes. Only values that are always a valid key are indexed: never a null, a boolean or anything
@@ -27,9 +28,18 @@ export const SCHEMA_V2_ADDS = {
   changes: 'id, at, [ref+at]',
 } as const;
 
-export const SCHEMA_VERSION = 2;
+/**
+ * Version 3 (sync): the merge registers, derived from the log and kept only on this device, and the
+ * storing sequence `seq` on every change line, indexed. The upgrade numbers the lines already stored.
+ */
+export const SCHEMA_V3_ADDS = {
+  registers: 'ref',
+  changes: 'id, at, [ref+at], seq',
+} as const;
 
-export type TableName = keyof typeof SCHEMA_V1 | keyof typeof SCHEMA_V2_ADDS;
+export const SCHEMA_VERSION = 3;
+
+export type TableName = keyof typeof SCHEMA_V1 | keyof typeof SCHEMA_V2_ADDS | keyof typeof SCHEMA_V3_ADDS;
 
 /** The tables that are synced, stamped and exported. */
 export const SYNCED = ['settings', 'habits', 'observations', 'days', 'entries', 'notyet', 'cues', 'reviews'] as const;
@@ -49,6 +59,7 @@ export type RecordDb = Dexie & {
   reviews: Table<ReviewRow, string>;
   migrations: Table<MigrationRow, string>;
   changes: Table<ChangeRow, string>;
+  registers: Table<RegisterRow, string>;
 };
 
 export interface StorageDeps {
@@ -65,10 +76,19 @@ export interface Schema {
   readonly version: number;
   readonly stores: Readonly<Record<string, string | null>>;
   readonly upgrade?: Readonly<Record<string, PlainUpgrade>>;
+  /**
+   * A change to plain fields that needs more than one row at a time (numbering the log), run after
+   * `upgrade`, in the same upgrade transaction. It may never touch a locked value either.
+   */
+  readonly migrate?: (tx: Transaction) => Promise<void>;
 }
 
 /** Every schema version, oldest first. A new version is added at the end, never edited. */
-export const SCHEMAS: readonly Schema[] = [{ version: 1, stores: SCHEMA_V1 }, { version: 2, stores: SCHEMA_V2_ADDS }];
+export const SCHEMAS: readonly Schema[] = [
+  { version: 1, stores: SCHEMA_V1 },
+  { version: 2, stores: SCHEMA_V2_ADDS },
+  { version: 3, stores: SCHEMA_V3_ADDS, migrate: numberStoredLines },
+];
 
 /** Applies a plain upgrade to one row. An upgrade runs while the app is locked, so touching a locked value is a mistake. */
 export function upgradeRow(change: PlainUpgrade, row: Readonly<Record<string, unknown>>): Record<string, unknown> {
@@ -85,14 +105,15 @@ export function openDb(deps: StorageDeps, schemas: readonly Schema[] = SCHEMAS):
   const db = new Dexie(deps.name, { indexedDB: deps.indexedDB, IDBKeyRange: deps.IDBKeyRange, chromeTransactionDurability: 'strict' }) as RecordDb;
   for (const schema of schemas) {
     const version = db.version(schema.version).stores({ ...schema.stores });
-    const upgrade = schema.upgrade;
-    if (upgrade) {
+    const { upgrade, migrate } = schema;
+    if (upgrade || migrate) {
       version.upgrade(async tx => {
-        for (const [table, change] of Object.entries(upgrade)) {
+        for (const [table, change] of Object.entries(upgrade ?? {})) {
           await tx.table(table).toCollection().modify((row: Record<string, unknown>, ctx: { value: Record<string, unknown> }) => {
             ctx.value = upgradeRow(change, row);
           });
         }
+        await migrate?.(tx);
       });
     }
   }

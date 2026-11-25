@@ -8,6 +8,7 @@ import type { SnapshotFiles } from '../files.ts';
 import { plainOf, rowId } from '../payload.ts';
 import { LOG_BASELINE, LOG_WIPE_CHECK, PENDING_RESTORE, wipedLeftovers } from '../changes.ts';
 import type { ChangeRow, VaultRow } from '../rows.ts';
+import { SEQ_NEXT, numberRestored } from '../seq.ts';
 import { BODY_TABLES, gunzip, gzip, parseBody, readRaw, type StoredRows } from './body.ts';
 import { SAFETY, keepCopy } from './copies.ts';
 import { sealBackup, type SealedBackup } from './export.ts';
@@ -304,13 +305,18 @@ async function becomeLatest(files: SnapshotFiles, file: Uint8Array): Promise<voi
 async function replaceAll(core: RecordCore, header: BackupHeader, tables: StoredRows, replacing: boolean, detail: Readonly<Record<string, number>>, cursor: LogCursor): Promise<RestoreResult> {
   const { db } = core;
   const deviceId = core.newId();
-  const cleared = [...BODY_TABLES, 'wrappers', 'migrations'] as const;
+  // the registers are derived from the log they replace: they go with it, and are rebuilt from the new one
+  const cleared = [...BODY_TABLES, 'wrappers', 'migrations', 'registers'] as const;
+  // the lines keep the numbers the backup gives them, or are numbered afresh in storing order; the counter goes past them
+  const numbered = numberRestored(tables.changes as readonly ChangeRow[]);
+  const stored: StoredRows = { ...tables, changes: numbered.lines };
   try {
     return await db.transaction('rw', [...cleared, 'device'].map(t => db.table(t)), async (): Promise<RestoreResult> => {
       const now = await db.vault.get('main');
       if (now && !replacing) return { kind: 'HasData', otherVault: now.vault_id !== header.vault_id };
       for (const t of cleared) await db.table(t).clear();
-      for (const t of BODY_TABLES) await db.table(t).bulkAdd([...tables[t]]);
+      for (const t of BODY_TABLES) await db.table(t).bulkAdd([...stored[t]]);
+      await db.device.put({ key: SEQ_NEXT, value: numbered.next });
       await db.wrappers.bulkAdd([header.wrappers.passphrase, header.wrappers.recovery]);
       if (!(await db.device.get('device_id'))) await db.device.add({ key: 'device_id', value: deviceId });
       // restore runs locked, with no key to seal a line with: a plain marker waits for the next unlock,

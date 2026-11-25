@@ -7,6 +7,8 @@ import { locked, quotaFull, saved, type Refusal, type Result } from './results.t
 import { nextStamp } from './time.ts';
 import { uuidv7 } from './ids.ts';
 import { changeRows, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
+import type { ChangeRow } from './rows.ts';
+import { storeLines } from './seq.ts';
 
 // The record's one way in and out. Writes run one at a time; each one prepares and locks its rows
 // first, then makes all its changes in one transaction that holds nothing but storage calls, so a
@@ -186,12 +188,16 @@ export function openRecord(deps: RecordDeps): RecordCore {
       // a wipe marks the month files holding the wiped lines, in the cursor on this device
       if (wipes.length > 0 && !tables.includes('device')) tables = [...tables, 'device'];
     }
+    const lines = puts.filter(p => p.table === 'changes').map(p => p.row as ChangeRow);
+    // every stored line takes the next storing number, kept on this device, in the same transaction
+    if (lines.length > 0 && !tables.includes('device')) tables = [...tables, 'device'];
     try {
       return await db.transaction('rw', tables.map(t => db.table(t)), async () => {
         const refusal = await check?.();
         if (refusal) throw new Refused(refusal);
+        for (const p of puts) if (p.table !== 'changes') await db.table(p.table).put(p.row);
         // a change line is only ever added: an id that already exists aborts the whole write
-        for (const p of puts) await (p.table === 'changes' ? db.table(p.table).add(p.row) : db.table(p.table).put(p.row));
+        await storeLines(db, lines);
         if (wipes.length > 0) await wipeLines(db, wipes);
         return 'committed' as const;
       });

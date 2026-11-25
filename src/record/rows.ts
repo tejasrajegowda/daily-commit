@@ -55,6 +55,24 @@ export interface ChangeRow {
   readonly ref?: string;
   readonly r?: Envelope;
   readonly w?: Envelope;
+  /**
+   * Plain: the order this device stored the line in (schema 3), 1, 2, 3, … whatever the line's own
+   * time, so a line received late with an old time still comes after every line stored before it.
+   * Local only: a restore numbers the lines it stores afresh.
+   */
+  readonly seq?: number;
+}
+
+/**
+ * A row's merge registers (schema 3): each field's current heads, sealed under `r` and, for a field
+ * that ever sat under the words key, `w`. Derived from the change log and rebuilt from it at any time;
+ * never synced, never in a backup.
+ */
+export interface RegisterRow {
+  /** `<table>|<row key>`, as on the change lines */
+  readonly ref: string;
+  readonly r?: Envelope;
+  readonly w?: Envelope;
 }
 
 /** How far a change to locked values has got, so it can carry on after a stop. */

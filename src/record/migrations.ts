@@ -6,6 +6,7 @@ import { nextStamp } from './time.ts';
 import { KEY_FIELDS, plainOf, rowId, type Fields } from './payload.ts';
 import { migrationLine } from './changes.ts';
 import { uuidv7 } from './ids.ts';
+import { storeLines } from './seq.ts';
 
 // Changes to the shape of locked values, made after unlock, row by row. Each one reads values of
 // one payload version and writes the next. Progress is saved with each batch, so a stop part-way
@@ -58,7 +59,7 @@ async function migrateBatch(core: RecordCore, cipher: RowCipher, m: PayloadMigra
     : await migrationLine(cipher, { id: uuidv7(at), migration: m.id, rows: puts.length, at, device: String((await db.device.get('device_id'))?.value ?? '') });
   await db.transaction('rw', [table, db.migrations, db.changes, db.device], async () => {
     for (const row of puts) await table.put(row);
-    if (line) await db.changes.add(line);
+    if (line) await storeLines(db, [line]);                    // numbered in this transaction
     // the batch's line is this device's own change: its stamp is the own clock now (design §5.2)
     if (line) await db.device.put({ key: OWN_LAST_AT, value: at });
     await db.migrations.put(done || last === undefined ? { id: m.id, done_at: core.now() } : { id: m.id, cursor: JSON.stringify(primaryKey(m.table, last)) });
