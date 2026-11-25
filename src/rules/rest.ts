@@ -5,6 +5,8 @@ import type { LocalDate } from './types.ts';
 // any one-habit plans made in advance for the same day use one of the two between them. Offered in the
 // evening, for tomorrow, and from Plan for any later day. A rest day keeps the day as planned rest, a
 // marked square in Look back, never an empty one, and a run carries on through it.
+// Which days hold a counted mark is worked out by replaying the marks in order (counted.ts, D-40), so a
+// month that two devices filled offline still has two; `used` below is that worked-out list.
 
 export const REST_DAYS_A_MONTH = 2;
 

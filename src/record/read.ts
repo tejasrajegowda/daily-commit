@@ -8,6 +8,7 @@ import {
   cueForRules, cueFromParts, cueSettingsOf, dayFromParts, entryFromParts, habitFromParts, notYetFromParts,
   observationFromParts, reviewFromParts, settingsFromValues, withRestDays,
 } from './mapping.ts';
+import { planKeepsRun, restDayCounts } from './counted.ts';
 
 // The plaintext read side. Rows are opened after their read has finished, and the open record is
 // kept in memory only while unlocked. Backup, export and restore never come through here: they copy
@@ -57,10 +58,19 @@ export interface RulesInput {
 
 export function rulesInput(model: Model): RulesInput {
   const habits = [...model.habits.values()];
-  const restDays = [...model.days.values()].filter(d => d.restDay).map(d => ({ date: d.date, inAdvance: d.restInAdvance === true }));
+  // counted days are worked out from the log (D-40): a rest day off the count reads as an ordinary day, and a
+  // plan keeps its habit's run only on a counted day, whatever `keeps_run` the saving device stored
+  const restDays = [...model.days.values()]
+    .filter(d => d.restDay && (d.restInAdvance !== true || restDayCounts(model, d)))
+    .map(d => ({ date: d.date, inAdvance: d.restInAdvance === true }));
+  const observations = [...model.observations.values()].map(o => {
+    if (o.planned === undefined || o.value !== undefined) return o;
+    const keeps = planKeepsRun(model, o);
+    return keeps === (o.keepsRun === true) ? o : { ...o, keepsRun: keeps };
+  });
   return {
     habits,
-    index: withRestDays(model.observations.values(), restDays, habits.map(h => h.id)),
+    index: withRestDays(observations, restDays, habits.map(h => h.id)),
     cues: [...model.cues.values()].map(cueForRules),
     cueSettings: cueSettingsOf(model.settings),
   };

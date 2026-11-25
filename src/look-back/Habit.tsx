@@ -8,6 +8,7 @@ import { I } from '../ui/icons.tsx';
 import { useWide } from '../ui/useWide.ts';
 import { cellClass, numbersOf, trend, unitLine, valueWords } from './lookView.ts';
 import { Trend } from './Trend.tsx';
+import { byOrder } from '../rules/order.ts';
 
 // One habit's page: its last two calendar months, its numbers (which only count up, except the run
 // in progress, which is never the headline), and how it is counted.
@@ -25,7 +26,7 @@ export function Habit() {
   const revision = store.revision();
   const input = useMemo(() => (model ? rulesInput(model) : undefined), [model, revision]);
   if (!model || !today || !input) return null;
-  const habit = model.habits.get(nav.variant) ?? [...model.habits.values()].sort((a, b) => a.order - b.order)[0];
+  const habit = model.habits.get(nav.variant) ?? [...model.habits.values()].sort(byOrder)[0];
   if (!habit) return null;
   const start = model.settings.journeyStart;
   const n = numbersOf(input, habit, start, today);

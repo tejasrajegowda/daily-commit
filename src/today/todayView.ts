@@ -9,6 +9,7 @@ import { dayNumber } from '../rules/journey.ts';
 import { restDaysLeft, restOffered } from '../rules/rest.ts';
 import { askedOn, isAsked, lookup, stateOf, tierOn } from '../rules/state.ts';
 import type { ClockMinute, DayState, HabitKind, LocalDate, PlannedReason, TriValue } from '../rules/types.ts';
+import { byOrder } from '../rules/order.ts';
 
 // What Today shows, worked out from the record: which part of the day it is, which rows, in which
 // order, and whether tomorrow is offered as a rest day (in the evening, in advance: D-31). Only today: the morning screen holds nothing from any
@@ -70,7 +71,7 @@ export function todayView(input: RulesInput, model: Model, today: LocalDate, clo
   const day = model.days.get(today);
   const rows = [...input.habits]
     .filter(h => isAsked(h, today))
-    .sort((a, b) => a.order - b.order)
+    .sort(byOrder)
     .map((habit): TodayRow => {
       const obs = lookup(input.index, habit.id, today);
       return {
@@ -88,7 +89,7 @@ export function todayView(input: RulesInput, model: Model, today: LocalDate, clo
   const wakes = !past && clockMinute < boundary
     ? [...input.habits]
       .filter(h => h.kind === 'time' && isAsked(h, next) && askedOn(h, next) === 'morning')
-      .sort((a, b) => a.order - b.order)
+      .sort(byOrder)
       .map((habit): TodayRow => {
         const obs = lookup(input.index, habit.id, next);
         return { habit, focus: tierOn(habit, next) === 'focus', asked: 'morning', state: stateOf(habit, obs, next), value: obs?.value, planned: obs?.planned };

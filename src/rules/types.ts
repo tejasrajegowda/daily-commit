@@ -77,8 +77,9 @@ export interface Observation {
   readonly value?: number | TriValue;
   readonly planned?: PlannedReason;
   /**
-   * On a plan: whether it keeps the habit's run. Decided once, when the plan was saved: marked before
-   * its day began, and within the month's two. Otherwise a planned day counts like a blank one for runs.
+   * On a plan: whether it keeps the habit's run: made before its day began, on a day that is one of the
+   * month's two (counted.ts). The record hands the rules the worked-out answer (D-40), never the value a
+   * device stored when it saved the plan. Otherwise a planned day counts like a blank one for runs.
    */
   readonly keepsRun?: boolean;
 }

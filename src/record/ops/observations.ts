@@ -4,6 +4,7 @@ import { restCounts } from '../../rules/rest.ts';
 import type { Put, RecordCore } from '../core.ts';
 import type { DayRecord, ObservationRecord } from '../model.ts';
 import { dayToParts, defined, observationToParts, restMarks } from '../mapping.ts';
+import { planKeepsRun } from '../counted.ts';
 import { invalid, type Result } from '../results.ts';
 import type { Sheet } from '../time.ts';
 import { validReason, validValue } from '../validate.ts';
@@ -14,6 +15,8 @@ import { judgedNow, sealCheck, storedRow, tombstone } from './common.ts';
 //
 // A plan is judged once, when first saved (D-30, D-31): made before its day began or not, and whether
 // it uses one of the month's two days and so keeps the habit's run. A re-save changes only its reason.
+// The judging reads the counted days worked out from the log (D-40, record/counted.ts), and what it
+// stores in `keeps_run` is a record of that judgement: runs read the worked-out count, never the field.
 // A rest day is taken only in advance and only while its month has one left; a rest day or an advance
 // plan can be taken back until its day begins, and is fixed after that.
 
@@ -133,13 +136,15 @@ export function planDay(core: RecordCore, input: DayPlan): Promise<Result<void>>
       // a day that counts carries every plan made for it in advance (review 1): counting is per day
       const restAfter = day ? day.restDay : before.restDay && before.restInAdvance === true;
       const asked = (o: ObservationRecord) => { const h = s.model.habits.get(o.habitId); return h !== undefined && isAsked(h, o.date); };
+      // a plan already stored counts as worked out from the log; one saved in this write, as just judged
+      const keeps = (o: ObservationRecord) => (s.model.observations.has(`${o.habitId}|${o.date}`) ? planKeepsRun(s.model, o) : o.keepsRun === true);
       const planCounts = [...s.model.observations.values(), ...planned].some(o =>
-        o.date === input.date && o.planned !== undefined && o.keepsRun === true && !goneKeys.has(`${o.habitId}|${o.date}`) && asked(o));
+        o.date === input.date && o.planned !== undefined && keeps(o) && !goneKeys.has(`${o.habitId}|${o.date}`) && asked(o));
       const dayCounts = ahead && (restAfter || planCounts);
       if (dayCounts) {
         for (const o of s.model.observations.values()) {
           const k = `${o.habitId}|${o.date}`;
-          if (o.date !== input.date || o.planned === undefined || o.inAdvance !== true || o.keepsRun === true || goneKeys.has(k)) continue;
+          if (o.date !== input.date || o.planned === undefined || o.inAdvance !== true || planKeepsRun(s.model, o) || goneKeys.has(k)) continue;
           if (!planned.some(p => p.habitId === o.habitId)) planned.push({ ...o, keepsRun: true });
         }
         for (const [i, o] of planned.entries()) if (o.inAdvance === true && o.keepsRun !== true) planned[i] = { ...o, keepsRun: true };

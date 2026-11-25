@@ -18,6 +18,7 @@ import { draft } from './draft.ts';
 import { Horizon } from './Horizon.tsx';
 import { Row, type RowAction } from './Row.tsx';
 import { asksForTime, hm, restOfferWords, shapeRows, shownDay, skyWords, todayView, valueText, wakesAhead, yesterdayOf, type TodayRow } from './todayView.ts';
+import { byOrder } from '../rules/order.ts';
 
 // Today: the morning (what today is going to be), the evening (what it was), and the closed day.
 // Every save goes through the store; a save that didn't go through says so and keeps what was typed.
@@ -314,7 +315,7 @@ export function Today({ asked = '' }: { readonly asked?: string }) {
       );
     };
     // a chip tapped open is drawn as its row again, in its place among the Focus rows, until it is answered or closed
-    const focusRows = [...view.openFocus, ...view.earlier.filter(r => r.habit.id === open)].sort((a, b) => a.habit.order - b.habit.order);
+    const focusRows = [...view.openFocus, ...view.earlier.filter(r => r.habit.id === open)].sort((a, b) => byOrder(a.habit, b.habit));
     const chips = view.earlier.filter(r => r.habit.id !== open);
     const isRest = model.days.get(day)?.restDay === true;
     main = (

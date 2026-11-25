@@ -3,6 +3,7 @@ import type { Cue, CueSettings, CueTimes } from '../rules/cues.ts';
 import { indexObservations, isAsked } from '../rules/state.ts';
 import type { CueRecord, DayRecord, EntryRecord, HabitRecord, Model, NotYetRecord, ObservationRecord, ReviewRecord, Settings } from './model.ts';
 import type { Fields, Opened, Parts, Plain } from './payload.ts';
+import { planKeepsRun, restDayCounts } from './counted.ts';
 
 // The one place stored names meet the rules' names. Rows use snake_case; the app and the rules use
 // their own names and units. Value objects (times, fade, target, the settings' minutes) are stored
@@ -191,16 +192,17 @@ export function withRestDays(
 }
 
 /**
- * The days holding a mark that uses one of the month's two (D-30): rest days marked in advance, and
- * days with a one-habit plan that keeps its run, while that habit is still asked that day (a plan
- * left behind by a schedule change or a retirement uses nothing). A day appears once however many
- * marks it holds. `without`: plans (`<habit id>|<date>`) to leave out, as if already taken back.
+ * The days holding a mark that uses one of the month's two (D-30): rest days that count, and days with
+ * a one-habit plan that keeps its run, while that habit is still asked that day (a plan left behind by
+ * a schedule change or a retirement uses nothing). Which do is worked out from the log (D-40,
+ * record/counted.ts), never read from the stored `keeps_run`. A day appears once however many marks it
+ * holds. `without`: plans (`<habit id>|<date>`) to leave out, as if already taken back.
  */
 export function restMarks(model: Model, without: ReadonlySet<string> = new Set()): LocalDate[] {
   const days = new Set<LocalDate>();
-  for (const d of model.days.values()) if (d.restDay && d.restInAdvance === true) days.add(d.date);
+  for (const d of model.days.values()) if (restDayCounts(model, d)) days.add(d.date);
   for (const o of model.observations.values()) {
-    if (o.planned === undefined || o.keepsRun !== true || without.has(`${o.habitId}|${o.date}`)) continue;
+    if (o.planned === undefined || !planKeepsRun(model, o) || without.has(`${o.habitId}|${o.date}`)) continue;
     const h = model.habits.get(o.habitId);
     if (h && isAsked(h, o.date)) days.add(o.date);
   }

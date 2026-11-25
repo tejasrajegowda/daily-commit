@@ -133,6 +133,8 @@ export interface LogInput {
   readonly stamp: Stamp;
   readonly newId: () => string;
   readonly migrations?: readonly PayloadMigration[];
+  /** where the write's lines are also put, unsealed, so memory can follow them once the write commits */
+  readonly seen?: ChangeLine[];
 }
 
 /**
@@ -179,6 +181,7 @@ export async function changeRows(input: LogInput): Promise<ChangeRow[]> {
         v: CHANGE_LINE_VERSION, kind, ref, table, field_changes: fields, first_logged_at: first, changed_at: stamp.updated_at, device: stamp.updated_by,
       };
       out.push({ id, at: stamp.updated_at, ref, [slot]: await sealLine(cipher, id, slot, line) });
+      if (slot === 'r') input.seen?.push(line);
     }
   }
   return out;

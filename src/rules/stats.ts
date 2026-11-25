@@ -23,8 +23,8 @@ export interface HabitNumbers {
  *
  * A run follows the owner's rule (D-24):
  * - "did" lengthens it; "partly" keeps it alive without lengthening it;
- * - "off" and "outside" days, and plans that keep the run (marked in advance, within the month's
- *   two), are skipped;
+ * - "off" and "outside" days, and plans that keep the run (marked in advance, on one of the month's
+ *   two counted days, as worked out in counted.ts), are skipped;
  * - a quiet day (not today, never answered, or a plan that doesn't keep the run) ends it once the day
  *   has sealed. "Not today" and never answered are always treated the same;
  * - today is never held against a run, and a quiet yesterday holds it: the run stays alive, but

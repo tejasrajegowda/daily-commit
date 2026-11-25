@@ -9,6 +9,8 @@ import { uuidv7 } from './ids.ts';
 import { changeRows, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
 import type { ChangeRow } from './rows.ts';
 import { storeLines } from './seq.ts';
+import type { ChangeLine } from './changes.ts';
+import { noteLines, readCountLines, withDerived } from './counted.ts';
 
 // The record's one way in and out. Writes run one at a time; each one prepares and locks its rows
 // first, then makes all its changes in one transaction that holds nothing but storage calls, so a
@@ -112,6 +114,8 @@ export interface CommitLog {
   readonly wipes?: readonly Wipe[];
   /** a quiet write's commit: it moves no stamp, so it leaves this device's own last write as it was */
   readonly quiet?: boolean;
+  /** collects the write's lines under the record key, unsealed */
+  readonly seen?: ChangeLine[];
 }
 
 export interface RecordDeps {
@@ -174,7 +178,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
       // costs no opening or sealing; it runs again inside the transaction
       const early = await check?.();
       if (early) return early;
-      const input = { db, cipher: log.cipher, puts, stamp: log.stamp, newId: () => uuidv7(now()) };
+      const input = { db, cipher: log.cipher, puts, stamp: log.stamp, newId: () => uuidv7(now()), seen: log.seen };
       const lines = await changeRows(input);
       const wiping = await wipeRows(input);
       wipes = [...wiping.wipes, ...(log.wipes ?? [])];
@@ -225,7 +229,8 @@ export function openRecord(deps: RecordDeps): RecordCore {
         lastWriteMs = await newestStamp(db);
         if (lastWriteMs !== undefined) await db.device.put({ key: OWN_LAST_AT, value: lastWriteMs });
       }
-      const model = await openModel(cipher, raw);
+      // what is worked out from the log after merging (counted days, reopen counts) comes in with the rest
+      const model = withDerived(await openModel(cipher, raw), await readCountLines(db, cipher));
       session = { cipher, backup, model, deviceId: String(device?.value ?? ''), lastWriteMs, changed: false };
     }),
     lock: <T>(beforeDrop?: (session: Session) => Promise<T>) => serial(async (): Promise<T | undefined> => {
@@ -245,7 +250,8 @@ export function openRecord(deps: RecordDeps): RecordCore {
       // a quiet write moves no stamp, so a change to the record in one would never reach a backup
       if (spec.quiet && plan.puts.some(p => !quietPut(p))) throw new Error('a quiet write only adds lines to the log');
       if (plan.puts.length === 0) return saved(plan.value);   // nothing to store: nothing changes, not even the last-write stamp
-      const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true });
+      const seen: ChangeLine[] = [];
+      const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true, seen });
       if (outcome === 'quota-full') return quotaFull();
       if (outcome !== 'committed') return outcome;
       if (!spec.quiet) {
@@ -253,6 +259,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
         s.changed = true;
       }
       plan.apply(s.model);
+      noteLines(s.model, seen);
       return saved(plan.value);
     }),
     serial,

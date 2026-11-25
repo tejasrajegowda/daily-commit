@@ -2,7 +2,7 @@ import type { Asked, DayState, Habit, LocalDate, Observation, ScheduleEntry, Tie
 import { weekdayOf } from './dates.ts';
 
 /** Whether the habit is part of the plan on this day: inside one of its periods. */
-export function inPlan(habit: Habit, date: LocalDate): boolean {
+export function inPlan(habit: Pick<Habit, 'periods'>, date: LocalDate): boolean {
   return habit.periods.some(p => p.from <= date && (p.until === undefined || date < p.until));
 }
 
@@ -12,18 +12,18 @@ export function isRetired(habit: Habit): boolean {
 }
 
 /** The schedule in force on a day: the latest entry starting on or before it, or none before the first. */
-export function scheduleOn(habit: Habit, date: LocalDate): ScheduleEntry | undefined {
+export function scheduleOn(habit: Pick<Habit, 'schedule'>, date: LocalDate): ScheduleEntry | undefined {
   let found: ScheduleEntry | undefined;
   for (const s of habit.schedule) if (s.from <= date) found = s;
   return found;
 }
 
-function onSchedule(habit: Habit, date: LocalDate): boolean {
+function onSchedule(habit: Pick<Habit, 'schedule'>, date: LocalDate): boolean {
   return scheduleOn(habit, date)?.days.includes(weekdayOf(date)) ?? false;
 }
 
 /** Whether the habit is asked on this day at all: part of the plan, and one of that day's weekdays. */
-export function isAsked(habit: Habit, date: LocalDate): boolean {
+export function isAsked(habit: Pick<Habit, 'periods' | 'schedule'>, date: LocalDate): boolean {
   return inPlan(habit, date) && onSchedule(habit, date);
 }
 

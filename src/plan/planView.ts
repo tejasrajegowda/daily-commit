@@ -6,6 +6,8 @@ import { addDays } from '../rules/dates.ts';
 import { restDaysLeft } from '../rules/rest.ts';
 import { askedOn, inPlan, isAsked, isRetired, scheduleOn, tierOn } from '../rules/state.ts';
 import type { Asked, ClockMinute, HabitKind, LocalDate, PlannedReason, ScheduleEntry, Target, Tier, Weekday } from '../rules/types.ts';
+import { byOrder } from '../rules/order.ts';
+import { planKeepsRun } from '../record/counted.ts';
 
 // Plan, the back of house: Focus as three slots you can see, Log beside it, and the editor's form.
 // The form is checked here, before any save, so the screen can say what's missing in words.
@@ -50,7 +52,7 @@ export interface PlanLists {
 }
 
 export function planLists(model: Model, today: LocalDate): PlanLists {
-  const all = [...model.habits.values()].sort((a, b) => a.order - b.order);
+  const all = [...model.habits.values()].sort(byOrder);
   const live = all.filter(h => !isRetired(h) || inPlan(h, today));
   const focus = live.filter(h => tierOn(h, today) === 'focus');
   return {
@@ -172,8 +174,8 @@ export function daysAhead(model: Model, today: LocalDate, count: number = DAYS_A
     const date = addDays(today, i + 1);
     const plans = [...model.observations.values()]
       .filter(o => o.date === date && o.planned !== undefined && o.value === undefined)
-      .sort((a, b) => (model.habits.get(a.habitId)?.order ?? 0) - (model.habits.get(b.habitId)?.order ?? 0))
-      .map(o => ({ habitId: o.habitId, reason: o.planned as PlannedReason, keepsRun: o.keepsRun === true }));
+      .sort((a, b) => byOrder({ order: model.habits.get(a.habitId)?.order ?? 0, id: a.habitId }, { order: model.habits.get(b.habitId)?.order ?? 0, id: b.habitId }))
+      .map(o => ({ habitId: o.habitId, reason: o.planned as PlannedReason, keepsRun: planKeepsRun(model, o) }));
     return { date, rest: model.days.get(date)?.restDay === true, plans, counted: marks.includes(date), left: restDaysLeft(marks, date) };
   });
 }
@@ -188,7 +190,7 @@ export function aheadWords(day: Pick<DayAhead, 'left' | 'counted'>, month: strin
 
 /** The Focus habits asked on a day: the ones a day ahead can mark off one at a time. */
 export function focusOn(model: Model, date: LocalDate): HabitRecord[] {
-  return [...model.habits.values()].filter(h => isAsked(h, date) && tierOn(h, date) === 'focus').sort((a, b) => a.order - b.order);
+  return [...model.habits.values()].filter(h => isAsked(h, date) && tierOn(h, date) === 'focus').sort(byOrder);
 }
 
 const words = (date: LocalDate, o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-GB', { ...o, timeZone: 'UTC' }).format(new Date(`${date}T00:00:00Z`));

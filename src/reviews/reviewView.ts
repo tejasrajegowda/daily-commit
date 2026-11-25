@@ -8,6 +8,7 @@ import { tierOn } from '../rules/state.ts';
 import { doneAndAsked } from '../rules/stats.ts';
 import type { LocalDate } from '../rules/types.ts';
 import { band, bandWords, momentum, type Momentum } from '../rules/words.ts';
+import { byOrder } from '../rules/order.ts';
 
 // The two reviews, in words, never numbers. The Sunday review covers Monday to that Sunday on a
 // Sunday, and the last finished Monday to Sunday on any other day (C-4); the monthly review, from
@@ -60,7 +61,7 @@ export function weekView(input: RulesInput, model: Model, today: LocalDate): Wee
     const b = band(now.done, now.asked);
     return { habit, words: b ? bandWords(b, 'week') : undefined, momentum: scored && addDays(monday, -7) >= start ? momentum(before, now) : undefined };
   };
-  const habits = [...input.habits].filter(h => h.kind !== 'mood').sort((a, b) => a.order - b.order) as HabitRecord[];
+  const habits = [...input.habits].filter(h => h.kind !== 'mood').sort(byOrder) as HabitRecord[];
   return {
     monday, sunday, empty,
     weekNumber: Math.floor((dayNumber(start, sunday) - 1) / 7) + 1,
@@ -94,7 +95,7 @@ export function monthView(input: RulesInput, model: Model, today: LocalDate): Mo
   const name = MON[Number(prevFirst.slice(5, 7)) - 1] ?? '';
   const opensOn = addDays(start, 59);
   if (!hasOpened('monthlyReview', day)) return { open: false, opensOn, name, first: prevFirst, from, to, rows: [], together: [] };
-  const habits = [...input.habits].sort((a, b) => a.order - b.order) as HabitRecord[];
+  const habits = [...input.habits].sort(byOrder) as HabitRecord[];
   const focus = habits.filter(h => h.kind !== 'mood' && tierOn(h, to) === 'focus');
   const rows = focus.map(habit => {
     const { done, asked } = doneAndAsked(habit, input.index, from, to);

@@ -8,6 +8,7 @@ import { lookup, stateOf, tierOn } from '../rules/state.ts';
 import { habitNumbers, type HabitNumbers } from '../rules/stats.ts';
 import type { DayState, LocalDate } from '../rules/types.ts';
 import { countWord } from '../rules/words.ts';
+import { byOrder } from '../rules/order.ts';
 
 // What Look back shows, from the record: evidence cells, the months field, the wake-time trend
 // and the sentence. It counts only up: nothing here can go down, and nothing is shown as a miss.
@@ -31,7 +32,7 @@ export function cellClass(state: DayState): string {
 
 /** The habits in Focus today, and the ones recorded alongside (mood is never scored, so never here). */
 export function tiers(input: RulesInput, today: LocalDate) {
-  const habits = [...input.habits].filter(h => h.kind !== 'mood').sort((a, b) => a.order - b.order);
+  const habits = [...input.habits].filter(h => h.kind !== 'mood').sort(byOrder);
   return {
     focus: habits.filter(h => tierOn(h, today) === 'focus') as HabitRecord[],
     log: habits.filter(h => tierOn(h, today) === 'log') as HabitRecord[],
