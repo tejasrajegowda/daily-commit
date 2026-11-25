@@ -304,3 +304,15 @@ test('property: a day\'s rest state is the same whatever order its concurrent he
     if (!r.rest_day) assert.deepEqual(r, { rest_day: false });
   }), { numRuns: 200 });
 });
+
+test('through the fold: a v2 line touching a habit\'s day is its whole unit, whatever versions it replaced held', () => {
+  // two concurrent heads: a log (dev-a) and a newer advance plan (dev-b); dev-a shows its log, edits the value, and
+  // its line carries the unit it shows. Built from the newest head it named, the plan's members would come back.
+  const log = line({ id: 'l-0', kind: 'create', t: 0, fields: { kind: 'tri', value: 'did', logged_at: WALL } });
+  const plan = line({ id: 'l-1', kind: 'create', device: 'dev-b', t: 10, fields: PLAN });
+  const edit = line({ id: 'l-2', t: 20, fields: { kind: 'tri', value: 'partly', logged_at: WALL + 20 }, base: { [HABIT_DAY]: [at(log), at(plan)] } });
+  const shown = shownEveryOrder('observations', [log, plan, edit]);
+  assert.deepEqual(shown.fields, { kind: 'tri', value: 'partly', logged_at: WALL + 20 });
+  const unit = foldAll([log, plan, edit])!.fields[HABIT_DAY]!.heads.map(h => h.value);
+  assert.deepEqual(unit, [{ kind: 'tri', value: 'partly', logged_at: WALL + 20, alive: true }], 'the stored version holds no plan member');
+});

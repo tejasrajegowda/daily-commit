@@ -6,16 +6,21 @@ import { writeQueue } from './queue.ts';
 import { locked, quotaFull, saved, type Refusal, type Result } from './results.ts';
 import { nextStamp } from './time.ts';
 import { uuidv7 } from './ids.ts';
-import { changeRows, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
+import { changeRows, openLine, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
 import type { ChangeRow } from './rows.ts';
 import { storeLines } from './seq.ts';
 import type { ChangeLine } from './changes.ts';
 import { noteLines, readCountLines, withDerived } from './counted.ts';
+import { hlcRow, lineClock, storedHlc, type LineClock } from './clock.ts';
+import { registerWork } from './registers.ts';
+import type { Hlc } from '../sync/merge/hlc.ts';
 
 // The record's one way in and out. Writes run one at a time; each one prepares and locks its rows
 // first, then makes all its changes in one transaction that holds nothing but storage calls, so a
 // save is all or nothing. Every write also adds its change-log lines to that same transaction
-// (D-25), so no operation can store a change without its line, or a line without its change.
+// (D-25), so no operation can store a change without its line, or a line without its change. The same
+// transaction keeps this device's order clock past the write's lines, and the merge registers of every row a
+// line is about up to date with them (design §5.2, plan ruling P3).
 
 /** The open record: what was decrypted, the cipher that opened it, and this device. */
 export interface Session {
@@ -28,6 +33,8 @@ export interface Session {
   lastWriteMs: number | undefined;
   /** whether a write was stored since unlock; the snapshot at lock needs it when the clock was set back */
   changed: boolean;
+  /** this device's order clock: the last reading a stored line carries (design §5.2); each write's lines tick it */
+  hlc: Hlc | undefined;
 }
 
 /**
@@ -73,8 +80,11 @@ export interface WriteSpec<T> {
    * neither `changed` nor the last-write stamp, and opening and locking the app writes no backup.
    */
   readonly quiet?: boolean;
-  /** checks, computes and locks everything, outside any transaction; or refuses */
-  prepare(session: Session, stamp: Stamp): Promise<Plan<T> | Refusal>;
+  /**
+   * Checks, computes and locks everything, outside any transaction; or refuses. A line it makes itself takes the
+   * next reading of the write's order clock `clock`, as every line the write logs does.
+   */
+  prepare(session: Session, stamp: Stamp, clock: LineClock): Promise<Plan<T> | Refusal>;
 }
 
 export type CommitOutcome = Refusal | 'committed' | 'quota-full';
@@ -116,6 +126,8 @@ export interface CommitLog {
   readonly quiet?: boolean;
   /** collects the write's lines under the record key, unsealed */
   readonly seen?: ChangeLine[];
+  /** the write's order clock; without one (first run), it carries on from the reading kept on this device */
+  readonly clock?: LineClock;
 }
 
 export interface RecordDeps {
@@ -178,12 +190,29 @@ export function openRecord(deps: RecordDeps): RecordCore {
       // costs no opening or sealing; it runs again inside the transaction
       const early = await check?.();
       if (early) return early;
-      const input = { db, cipher: log.cipher, puts, stamp: log.stamp, newId: () => uuidv7(now()), seen: log.seen };
+      const clock = log.clock ?? lineClock(await storedHlc(db), log.stamp.updated_at);
+      const registers = registerWork(db, log.cipher, openLine);
+      // lines the plan made itself (a baseline, a wipe found at unlock) go into their rows' registers first: they
+      // took their readings in prepare, before the lines below
+      for (const p of puts) {
+        const row = p.row as ChangeRow;
+        if (p.table !== 'changes' || row.ref === undefined) continue;
+        await registers.get(row.ref);
+        registers.fold(row.ref, await openLine(log.cipher, row), row.id, row.w ? 'w' : 'r');
+      }
+      const input = { db, cipher: log.cipher, puts, stamp: log.stamp, newId: () => uuidv7(now()), seen: log.seen, clock, registers };
       const lines = await changeRows(input);
       const wiping = await wipeRows(input);
       wipes = [...wiping.wipes, ...(log.wipes ?? [])];
-      puts = [...puts, ...[...lines, ...wiping.lines].map((row): Put => ({ table: 'changes', row }))];
+      const registerPuts = await registers.puts();
+      puts = [...puts, ...[...lines, ...wiping.lines].map((row): Put => ({ table: 'changes', row })), ...registerPuts];
       tables = withLog(tables);
+      if (registerPuts.length > 0 && !tables.includes('registers')) tables = [...tables, 'registers'];
+      // the order clock is kept past every line it gave a reading to, in the same transaction
+      if (clock.moved && clock.last !== undefined) {
+        puts = [...puts, { table: 'device', row: hlcRow(clock.last) }];
+        if (!tables.includes('device')) tables = [...tables, 'device'];
+      }
       // this device's own clock moves with every local change, in the same transaction (design §5.2)
       if (!log.quiet) {
         puts = [...puts, { table: 'device', row: { key: OWN_LAST_AT, value: log.stamp.updated_at } }];
@@ -231,7 +260,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
       }
       // what is worked out from the log after merging (counted days, reopen counts) comes in with the rest
       const model = withDerived(await openModel(cipher, raw), await readCountLines(db, cipher));
-      session = { cipher, backup, model, deviceId: String(device?.value ?? ''), lastWriteMs, changed: false };
+      session = { cipher, backup, model, deviceId: String(device?.value ?? ''), lastWriteMs, changed: false, hlc: await storedHlc(db) };
     }),
     lock: <T>(beforeDrop?: (session: Session) => Promise<T>) => serial(async (): Promise<T | undefined> => {
       const open = session;
@@ -245,15 +274,18 @@ export function openRecord(deps: RecordDeps): RecordCore {
       const s = session;
       if (!s) return locked();
       const stamp: Stamp = { updated_at: nextStamp(now(), s.lastWriteMs), updated_by: s.deviceId };
-      const plan = await spec.prepare(s, stamp);
+      const clock = lineClock(s.hlc, stamp.updated_at);
+      const plan = await spec.prepare(s, stamp, clock);
       if ('kind' in plan) return plan;
       // a quiet write moves no stamp, so a change to the record in one would never reach a backup
       if (spec.quiet && plan.puts.some(p => !quietPut(p))) throw new Error('a quiet write only adds lines to the log');
       if (plan.puts.length === 0) return saved(plan.value);   // nothing to store: nothing changes, not even the last-write stamp
       const seen: ChangeLine[] = [];
-      const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true, seen });
+      const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true, seen, clock });
       if (outcome === 'quota-full') return quotaFull();
       if (outcome !== 'committed') return outcome;
+      // the order clock moves with every stored write, quiet ones too: it orders lines, it says nothing about "today"
+      s.hlc = clock.last;
       if (!spec.quiet) {
         s.lastWriteMs = stamp.updated_at;
         s.changed = true;

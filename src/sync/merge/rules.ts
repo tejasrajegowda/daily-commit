@@ -26,7 +26,10 @@ export type MergeTable = (typeof MERGE_TABLES)[number];
 export const RULE_KINDS = ['lww', 'order', 'firstRecord', 'text', 'alive', 'habitDay', 'restState', 'derived'] as const;
 export type RuleKind = (typeof RULE_KINDS)[number];
 
-/** Each table's locked fields and the rule each merges by. */
+/**
+ * Each table's locked fields and the rule each merges by, and the plain fields a line also carries besides the
+ * row's key (`OTHER_PLAIN`: a page's date, a review's period), which merge like any ordinary field.
+ */
 export const FIELD_RULES: Readonly<Record<MergeTable, Readonly<Record<string, RuleKind>>>> = {
   settings: { value: 'lww' },
   habits: {
@@ -41,12 +44,12 @@ export const FIELD_RULES: Readonly<Record<MergeTable, Readonly<Record<string, Ru
     closed_at: 'lww', lights_out: 'lww', rest_day: 'restState', rest_in_advance: 'restState', rest_marked_on: 'restState',
     reopened_count: 'derived', intent: 'text', remark: 'text', bad_night_note: 'text',
   },
-  entries: { body: 'text', trashed_at: 'lww' },
+  entries: { local_date: 'lww', body: 'text', trashed_at: 'lww' },
   notyet: { text: 'text', why: 'text', started_at: 'lww', trashed_at: 'lww' },
   cues: {
     habit_id: 'lww', kind: 'lww', times: 'lww', fade: 'lww', enabled: 'lww', private: 'lww', created_on: 'lww', text: 'lww',
   },
-  reviews: { answers: 'text', closed_at: 'lww' },
+  reviews: { period_start: 'lww', period_end: 'lww', answers: 'text', closed_at: 'lww' },
 };
 
 /** Each table's fields that are (or can be) under the words key: a wipe drops them for good (§5.3, F10). */

@@ -8,6 +8,11 @@ import { MIGRATIONS, type PayloadMigration } from './migrations.ts';
 import { KEY_FIELDS, LOCKED, OTHER_PLAIN, PAYLOAD_VERSION, openParts, plainOf, rowId, type Fields, type Plain } from './payload.ts';
 import type { ChangeRow, DeviceRow } from './rows.ts';
 import type { BaseRef } from '../sync/merge/hlc.ts';
+import { baseFor, EMPTY } from '../sync/merge/register.ts';
+import { registersTouched } from '../sync/merge/fold.ts';
+import { COMPOSITE_FIELDS } from '../sync/merge/rules.ts';
+import { hlcField, type LineClock } from './clock.ts';
+import type { RegisterWork } from './registers.ts';
 import { gunzip, gzip } from './backup/body.ts';
 import { markRewrite } from './backup/monthLog.ts';
 
@@ -18,8 +23,16 @@ import { markRewrite } from './backup/monthLog.ts';
 // key alone never opens words, past or present. The one exception to "only added" is a delete for
 // good (D-33, D-35): when the trash wipes an item's words, or a reminder is deleted, the log's copies
 // of its words go in the same write.
+//
+// From 0.2.0 every line is v2 (design §5.2): it carries this device's order clock `hlc` (one reading per line,
+// from the write's `LineClock`), the payload version its values were written in, and, on a line about a row, per
+// register it touched, every head of that register this device held (`base`, from the row's merge registers).
+// Each slot's line describes that slot's half only (§5.4), so a field moving between the keys (a reminder made
+// private or public) is logged under both: removed from one, added to the other. A line touching a composite
+// (a habit's day, a day's rest state) carries every member its unit holds, changed or not, so the unit it
+// leaves never depends on which versions another device held when it arrives.
 
-export const CHANGE_LINE_VERSION = 1;
+export const CHANGE_LINE_VERSION = 2;
 
 export type ChangeKind = 'create' | 'update' | 'delete' | 'recreate' | 'baseline' | 'restore' | 'migration' | 'wiped' | 'event';
 
@@ -135,6 +148,15 @@ export interface LogInput {
   readonly migrations?: readonly PayloadMigration[];
   /** where the write's lines are also put, unsealed, so memory can follow them once the write commits */
   readonly seen?: ChangeLine[];
+  /** the write's order clock: each line takes the next reading */
+  readonly clock: LineClock;
+  /** the rows' merge registers: each line names their heads as its base, then is folded into them */
+  readonly registers: RegisterWork;
+}
+
+/** A v2 line's order fields: the next reading, today's payload version, and for a line about a row, its base. */
+function orderFields(clock: LineClock, base?: Readonly<Record<string, readonly BaseRef[]>>): Pick<ChangeLine, 'v' | 'hlc' | 'pv' | 'base'> {
+  return { v: CHANGE_LINE_VERSION, hlc: hlcField(clock.next()), pv: PAYLOAD_VERSION, ...(base !== undefined && { base }) };
 }
 
 /**
@@ -160,27 +182,53 @@ export async function changeRows(input: LogInput): Promise<ChangeRow[]> {
       : next.deleted_at !== undefined ? 'delete'
         : stored.deleted_at !== undefined ? 'recreate' : 'update';
     const [before, after] = await Promise.all([valuesOf(cipher, table, stored, migrations), valuesOf(cipher, table, next, migrations)]);
+    // each slot's line says what changed in that slot's half; a value moving between the keys leaves one and joins the other
     const bySlot: Record<Slot, Record<string, { old?: unknown; new?: unknown }>> = { r: {}, w: {} };
+    const slotOf = (v: { readonly slot: 'p' | Slot }): Slot => (v.slot === 'w' ? 'w' : 'r');
     for (const f of new Set([...before.keys(), ...after.keys()])) {
       const old = before.get(f), now = after.get(f);
+      if (old !== undefined && now !== undefined && slotOf(old) !== slotOf(now)) {
+        bySlot[slotOf(old)][f] = { old: old.value };
+        bySlot[slotOf(now)][f] = { new: now.value };
+        continue;
+      }
       if (JSON.stringify(old?.value) === JSON.stringify(now?.value)) continue;
-      const slot: Slot = old?.slot === 'w' || now?.slot === 'w' ? 'w' : 'r';
+      const slot = slotOf((old ?? now)!);
       bySlot[slot][f] = { ...(old !== undefined && { old: old.value }), ...(now !== undefined && { new: now.value }) };
     }
     if (Object.keys(bySlot.r).length === 0 && Object.keys(bySlot.w).length === 0) continue;
+    // a line touching a composite carries its whole unit: the members it didn't change as they stand
+    if (kind !== 'delete') {
+      const members = table === 'observations' ? COMPOSITE_FIELDS.habitDay : table === 'days' ? COMPOSITE_FIELDS.restState : [];
+      if (members.some(f => f in bySlot.r)) {
+        for (const f of members) {
+          const now = after.get(f);
+          if (!(f in bySlot.r) && now !== undefined) bySlot.r[f] = { old: now.value, new: now.value };
+        }
+      }
+    }
     const first = kind === 'create'
       ? stamp.updated_at
       : ((await db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).first())?.at ?? null);
     // a wiped row's old words are not written down again: its `wiped` line says how many went
     const wiped = isWiped(table, next);
+    const halves = await input.registers.get(ref);
     for (const slot of ['r', 'w'] as const) {
       const fields = bySlot[slot];
       if (Object.keys(fields).length === 0 || (slot === 'w' && wiped)) continue;
       const id = input.newId();
+      // what this line replaced: every head of each register it touches, in its own key's half
+      const held = halves[slot]?.fields ?? {};
+      const base: Record<string, readonly BaseRef[]> = {};
+      for (const name of registersTouched(table, kind, Object.keys(fields))) {
+        const heads = baseFor(held[name] ?? EMPTY);
+        if (heads.length > 0) base[name] = heads;
+      }
       const line: ChangeLine = {
-        v: CHANGE_LINE_VERSION, kind, ref, table, field_changes: fields, first_logged_at: first, changed_at: stamp.updated_at, device: stamp.updated_by,
+        ...orderFields(input.clock, base), kind, ref, table, field_changes: fields, first_logged_at: first, changed_at: stamp.updated_at, device: stamp.updated_by,
       };
       out.push({ id, at: stamp.updated_at, ref, [slot]: await sealLine(cipher, id, slot, line) });
+      input.registers.fold(ref, line, id, slot);
       if (slot === 'r') input.seen?.push(line);
     }
   }
@@ -230,9 +278,13 @@ export async function wipeRows(input: LogInput): Promise<{ readonly wipes: reado
     // nothing was there to wipe; a reminder holds words only while private, and then it has words lines
     if (words.length === 0 && (stored === undefined || stored.deleted_at !== undefined || !TRASH_TABLES.includes(table))) continue;
     wipes.push({ ref, ids: words.map(l => l.id), ats: words.flatMap(l => (typeof l.at === 'number' ? [l.at] : [])), all: true });
-    lines.push(await soloLine(cipher, input.newId(), {
-      v: CHANGE_LINE_VERSION, kind: 'wiped', ref, table, changed_at: stamp.updated_at, device: stamp.updated_by, detail: { lines: words.length },
-    }));
+    const line: ChangeLine = {
+      ...orderFields(input.clock, {}), kind: 'wiped', ref, table, changed_at: stamp.updated_at, device: stamp.updated_by, detail: { lines: words.length },
+    };
+    const id = input.newId();
+    await input.registers.get(ref);
+    lines.push(await soloLine(cipher, id, line));
+    input.registers.fold(ref, line, id, 'r');
   }
   return { wipes, lines };
 }
@@ -284,7 +336,7 @@ export async function cleanWiped(core: RecordCore): Promise<number> {
   if ((await db.device.get(LOG_WIPE_CHECK))?.value === LOG_WIPE_CHECKED) return 0;
   const result = await core.write({
     tables: ['changes'],
-    async prepare(s, stamp) {
+    async prepare(s, stamp, clock) {
       const tombstoned = new Set<string>();
       const lines: ChangeRow[] = [];
       for (const table of WIPE_TABLES) {
@@ -314,7 +366,7 @@ export async function cleanWiped(core: RecordCore): Promise<number> {
       for (const [ref, rows] of byRef) {
         wipes.push({ ref, ids: rows.map(l => l.id), ats: rows.flatMap(l => (typeof l.at === 'number' ? [l.at] : [])), all: tombstoned.has(ref) });
         puts.push({ table: 'changes', row: await soloLine(s.cipher, core.newId(), {
-          v: CHANGE_LINE_VERSION, kind: 'wiped', ref, table: ref.slice(0, ref.indexOf('|')) as LockedTable,
+          ...orderFields(clock, {}), kind: 'wiped', ref, table: ref.slice(0, ref.indexOf('|')) as LockedTable,
           changed_at: stamp.updated_at, device: stamp.updated_by, detail: { lines: rows.length },
         }) });
       }
@@ -340,9 +392,9 @@ async function soloLine(cipher: RowCipher, id: string, line: ChangeLine): Promis
 }
 
 /** A migration batch's one line: which migration and how many rows, never the values (design §2.3). */
-export function migrationLine(cipher: RowCipher, input: { readonly id: string; readonly migration: string; readonly rows: number; readonly at: number; readonly device: string }): Promise<ChangeRow> {
+export function migrationLine(cipher: RowCipher, input: { readonly id: string; readonly migration: string; readonly rows: number; readonly at: number; readonly device: string; readonly clock: LineClock }): Promise<ChangeRow> {
   return soloLine(cipher, input.id, {
-    v: CHANGE_LINE_VERSION, kind: 'migration', changed_at: input.at, device: input.device, detail: { migration: input.migration, rows: input.rows },
+    ...orderFields(input.clock), kind: 'migration', changed_at: input.at, device: input.device, detail: { migration: input.migration, rows: input.rows },
   });
 }
 
@@ -353,13 +405,13 @@ export function migrationLine(cipher: RowCipher, input: { readonly id: string; r
 export function finishRestore(core: RecordCore): Promise<unknown> {
   return core.write({
     tables: ['device'],
-    async prepare(s, stamp) {
+    async prepare(s, stamp, clock) {
       const marker = await core.db.device.get(PENDING_RESTORE);
       if (typeof marker?.value !== 'string' || marker.value === '') return { puts: [], apply: () => {}, value: undefined };
       let detail: Record<string, number> = {};
       try { detail = JSON.parse(marker.value) as Record<string, number>; } catch { /* a marker that won't read still gets its line, without facts */ }
       const line = await soloLine(s.cipher, core.newId(), {
-        v: CHANGE_LINE_VERSION, kind: 'restore', changed_at: stamp.updated_at, device: stamp.updated_by, detail,
+        ...orderFields(clock), kind: 'restore', changed_at: stamp.updated_at, device: stamp.updated_by, detail,
       });
       const cleared: DeviceRow = { key: PENDING_RESTORE, value: '' };
       return { puts: [{ table: 'changes', row: line }, { table: 'device', row: cleared }], apply: () => {}, value: undefined };
@@ -388,7 +440,7 @@ export async function runBaseline(core: RecordCore, batch: number = BASELINE_BAT
     const part = missing.slice(i, i + batch);
     const result = await core.write({
       tables: ['changes'],
-      async prepare(s, stamp) {
+      async prepare(s, stamp, clock) {
         const puts: Put[] = [];
         for (const { table, row } of part) {
           const ref = refOf(table, plainOf(table, row));
@@ -397,8 +449,9 @@ export async function runBaseline(core: RecordCore, batch: number = BASELINE_BAT
           const fields = Object.fromEntries([...values].map(([f, v]) => [f, { new: v.value }]));
           const loggedAt = values.get('logged_at')?.value;
           const id = core.newId();
-          const line: ChangeLine = {
-            v: CHANGE_LINE_VERSION, kind: 'baseline', ref, table, field_changes: fields,
+          // a baseline starts the row's history: it replaced nothing
+          let line: ChangeLine = {
+            ...orderFields(clock, {}), kind: 'baseline', ref, table, field_changes: fields,
             first_logged_at: typeof loggedAt === 'number' ? loggedAt : null, changed_at: stamp.updated_at, device: stamp.updated_by,
           };
           // words stay under the words key here too
@@ -409,6 +462,7 @@ export async function runBaseline(core: RecordCore, batch: number = BASELINE_BAT
             if (Object.keys(r).length > 0) {
               const rid = core.newId();
               puts.push({ table: 'changes', row: { id: rid, at: stamp.updated_at, ref, r: await sealLine(s.cipher, rid, 'r', { ...line, field_changes: r }) } });
+              line = { ...line, hlc: hlcField(clock.next()) };   // its words line is a line of its own: the next reading
             }
             puts.push({ table: 'changes', row: { id, at: stamp.updated_at, ref, w: await sealLine(s.cipher, id, 'w', { ...line, field_changes: w }) } });
           } else {
@@ -429,11 +483,11 @@ export async function runBaseline(core: RecordCore, batch: number = BASELINE_BAT
  * Usage events as log lines (D-26, U6b Task 9): each sealed under `r` with a random id (a time-ordered id would
  * carry the moment in plain sight) and no plain time or ref. Only ops/usage.ts writes them, in a quiet write.
  */
-export async function eventRows(cipher: RowCipher, events: readonly object[], stamp: Stamp): Promise<Put[]> {
+export async function eventRows(cipher: RowCipher, events: readonly object[], stamp: Stamp, clock: LineClock): Promise<Put[]> {
   const puts: Put[] = [];
   for (const event of events) {
     const id = crypto.randomUUID();
-    const r = await sealLine(cipher, id, 'r', { v: CHANGE_LINE_VERSION, kind: 'event', changed_at: stamp.updated_at, device: stamp.updated_by, event });
+    const r = await sealLine(cipher, id, 'r', { ...orderFields(clock), kind: 'event', changed_at: stamp.updated_at, device: stamp.updated_by, event });
     puts.push({ table: 'changes', row: { id, r } });
   }
   return puts;

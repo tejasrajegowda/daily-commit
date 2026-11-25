@@ -5,6 +5,7 @@ import { OWN_LAST_AT, newestStamp, type RecordCore } from './core.ts';
 import { nextStamp } from './time.ts';
 import { KEY_FIELDS, plainOf, rowId, type Fields } from './payload.ts';
 import { migrationLine } from './changes.ts';
+import { hlcRow, lineClock, storedHlc } from './clock.ts';
 import { uuidv7 } from './ids.ts';
 import { storeLines } from './seq.ts';
 
@@ -55,15 +56,19 @@ async function migrateBatch(core: RecordCore, cipher: RowCipher, m: PayloadMigra
   // one line per batch that changed anything: which migration and how many rows, never the values;
   // stamped after everything stored, so a clock set back can't put it before the month files' cursor
   const at = nextStamp(core.now(), await newestStamp(db));
+  // its order-clock reading follows this device's clock: the open session's when there is one, else the one kept
+  const clock = lineClock(core.session?.hlc ?? await storedHlc(db), at);
   const line = puts.length === 0 ? undefined
-    : await migrationLine(cipher, { id: uuidv7(at), migration: m.id, rows: puts.length, at, device: String((await db.device.get('device_id'))?.value ?? '') });
+    : await migrationLine(cipher, { id: uuidv7(at), migration: m.id, rows: puts.length, at, device: String((await db.device.get('device_id'))?.value ?? ''), clock });
   await db.transaction('rw', [table, db.migrations, db.changes, db.device], async () => {
     for (const row of puts) await table.put(row);
     if (line) await storeLines(db, [line]);                    // numbered in this transaction
     // the batch's line is this device's own change: its stamp is the own clock now (design §5.2)
     if (line) await db.device.put({ key: OWN_LAST_AT, value: at });
+    if (line && clock.last) await db.device.put(hlcRow(clock.last));
     await db.migrations.put(done || last === undefined ? { id: m.id, done_at: core.now() } : { id: m.id, cursor: JSON.stringify(primaryKey(m.table, last)) });
   });
+  if (line && core.session) core.session.hlc = clock.last;
   return { changed: puts.length, done };
 }
 

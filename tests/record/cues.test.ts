@@ -6,6 +6,9 @@ import { openParts } from '../../src/record/payload.ts';
 import { openedRecord } from './helpers.ts';
 import { stubCipher } from './stubCipher.ts';
 import { guarded } from './txGuard.ts';
+import { openLine, type ChangeLine } from '../../src/record/changes.ts';
+import type { RecordCore } from '../../src/record/core.ts';
+import { foldLine, newValues, shownRow, type RowState } from '../../src/sync/merge/fold.ts';
 
 const cue: CueSave = { id: 'c1', habitId: 'h-walk', kind: 'cue', text: 'Stand up and stretch', times: { at: [600] }, enabled: true, private: false };
 
@@ -44,4 +47,73 @@ test('deleting a reminder leaves a tombstone with nothing locked', async () => {
   assert.equal(row?.w, undefined);
   assert.ok(row?.deleted_at !== undefined);
   assert.equal(core.session?.model.cues.has('c1'), false);
+});
+
+// §5.4 (F13): a reminder's text moves between the keys when it is made private or public; the move is logged under
+// both, so a device holding only the record key (and its lines) never keeps showing a text that went private.
+
+/** A reminder's lines, opened, in storing order, each with the key it is under. */
+async function cueLines(core: RecordCore, id: string): Promise<(ChangeLine & { readonly id: string; readonly slot: 'r' | 'w' })[]> {
+  const rows = (await core.db.changes.where('ref').equals(`cues|${id}`).toArray()).sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+  const out = [];
+  for (const row of rows) out.push({ ...(await openLine(core.session!.cipher, row)), id: row.id, slot: row.w ? 'w' as const : 'r' as const });
+  return out;
+}
+
+/** What a fold of only the record-key lines shows: what a device without the words key would show. */
+function recordKeyView(lines: readonly (ChangeLine & { readonly id: string; readonly slot: 'r' | 'w' })[]) {
+  let row: RowState | undefined;
+  for (const l of lines.filter(x => x.slot === 'r')) {
+    const out = foldLine(row, l, newValues(l));
+    if ('kind' in out) throw new Error(out.kind);
+    row = out.row;
+  }
+  return shownRow('cues', row!).fields;
+}
+
+test('a reminder made private writes a words line and a record line removing its text', async () => {
+  const { core } = await withHabit();
+  await saveCue(core, { ...cue, text: 'Stand up and stretch' });
+  const before = (await cueLines(core, 'c1')).length;
+  await saveCue(core, { ...cue, text: 'CANARY-TEST private', private: true });
+  const flip = (await cueLines(core, 'c1')).slice(before);
+  assert.deepEqual(flip.map(l => l.slot).sort(), ['r', 'w']);
+  const r = flip.find(l => l.slot === 'r')!, w = flip.find(l => l.slot === 'w')!;
+  assert.deepEqual(r.field_changes?.text, { old: 'Stand up and stretch' }, 'the record line removes the record text');
+  assert.deepEqual(r.field_changes?.private, { old: false, new: true });
+  assert.deepEqual(w.field_changes?.text, { new: 'CANARY-TEST private' });
+  assert.equal(recordKeyView(await cueLines(core, 'c1')).text, undefined, 'the record key alone shows no text');
+  assert.equal(recordKeyView(await cueLines(core, 'c1')).private, true);
+});
+
+test('a reminder made private with the same text still moves it: the record key stops showing it', async () => {
+  const { core } = await withHabit();
+  await saveCue(core, cue);
+  await saveCue(core, { ...cue, private: true });
+  const lines = await cueLines(core, 'c1');
+  assert.equal(recordKeyView(lines).text, undefined);
+  assert.ok(lines.some(l => l.slot === 'w' && l.field_changes?.text?.new === cue.text));
+});
+
+test('a reminder made public writes a words line removing its text and a record line adding the new one', async () => {
+  const { core } = await withHabit();
+  await saveCue(core, { ...cue, text: 'CANARY-TEST private', private: true });
+  const before = (await cueLines(core, 'c1')).length;
+  await saveCue(core, { ...cue, text: 'Stand up and stretch', private: false });
+  const flip = (await cueLines(core, 'c1')).slice(before);
+  assert.deepEqual(flip.map(l => l.slot).sort(), ['r', 'w']);
+  assert.deepEqual(flip.find(l => l.slot === 'w')?.field_changes?.text, { old: 'CANARY-TEST private' });
+  assert.deepEqual(flip.find(l => l.slot === 'r')?.field_changes?.text, { new: 'Stand up and stretch' });
+  assert.equal(recordKeyView(await cueLines(core, 'c1')).text, 'Stand up and stretch');
+  for (const l of await cueLines(core, 'c1')) if (l.slot === 'r') assert.ok(!JSON.stringify(l).includes('CANARY-TEST'), 'a private text reached a record line');
+});
+
+test('editing a private reminder\'s text writes only a words line', async () => {
+  const { core } = await withHabit();
+  await saveCue(core, { ...cue, text: 'CANARY-TEST private', private: true });
+  const before = (await cueLines(core, 'c1')).length;
+  await saveCue(core, { ...cue, text: 'CANARY-TEST private two', private: true });
+  const edit = (await cueLines(core, 'c1')).slice(before);
+  assert.deepEqual(edit.map(l => l.slot), ['w']);
+  assert.deepEqual(edit[0]?.field_changes?.text, { old: 'CANARY-TEST private', new: 'CANARY-TEST private two' });
 });

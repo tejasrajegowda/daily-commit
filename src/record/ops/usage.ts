@@ -30,8 +30,8 @@ export async function writeUsage(core: RecordCore, events: readonly UsageEvent[]
     const result = await core.write({
       tables: ['changes', 'device'],
       quiet: true,
-      async prepare(s, stamp) {
-        const puts: Put[] = await eventRows(s.cipher, events, stamp);
+      async prepare(s, stamp, clock) {
+        const puts: Put[] = await eventRows(s.cipher, events, stamp, clock);
         if (loggedTo !== undefined) puts.push({ table: 'device', row: { key: EVENTS_LOGGED_TO, value: loggedTo } });
         return { puts, apply: () => {}, value: undefined };
       },

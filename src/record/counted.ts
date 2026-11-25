@@ -70,15 +70,20 @@ function eventsOf(line: ChangeLine): CountEvent[] {
 /** A line's place in the order: its clock, or for a v1 line from before sync, its wall time. */
 const atOf = (line: ChangeLine): readonly [number, number] => line.hlc ?? [line.changed_at, 0];
 
-/** The count's writes from change lines: lines with one clock reading and device are one write. */
+/**
+ * The count's writes from change lines: lines with one stamp (`changed_at`) and device are one write, since every
+ * write stamps all its lines alike and a device's write stamps strictly increase. A write sits in the order at its
+ * first line's clock reading (each v2 line takes its own reading; a v1 line's is its stamp).
+ */
 export function countWrites(lines: readonly ChangeLine[]): CountWrite[] {
   const byWrite = new Map<string, { at: readonly [number, number]; device: string; events: CountEvent[] }>();
   for (const line of lines) {
     const events = eventsOf(line);
     if (events.length === 0) continue;
     const at = atOf(line);
-    const k = `${at[0]}|${at[1]}|${line.device}`;
+    const k = `${line.changed_at}|${line.device}`;
     const w = byWrite.get(k) ?? { at, device: line.device, events: [] };
+    if (at[0] < w.at[0] || (at[0] === w.at[0] && at[1] < w.at[1])) w.at = at;
     w.events.push(...events);
     byWrite.set(k, w);
   }

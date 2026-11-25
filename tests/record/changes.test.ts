@@ -159,16 +159,17 @@ test('review 4 #4: a line moved in time by its plain time refuses to open', asyn
   await assert.rejects(openLine(core.session!.cipher, { ...row, at: 1 }), { name: 'CipherError' });
 });
 
-test('review 4 #6: a reminder going private and back logs its text only under the words key', async () => {
+test('review 4 #6: a reminder going private and back never logs its private text under the record key', async () => {
   const { core } = await openedRecord();
-  await createHabit(core, { ...walk, cues: [{ id: 'c-1', text: 'CANARY-TEST cue', times: { at: [600] }, private: false }] });
+  await createHabit(core, { ...walk, cues: [{ id: 'c-1', text: 'Stand up', times: { at: [600] }, private: false }] });
   const cue = core.session!.model.cues.get('c-1')!;
   await saveCue(core, { id: cue.id, habitId: cue.habitId, kind: cue.kind, text: 'CANARY-TEST cue', times: cue.times, fade: cue.fade, enabled: cue.enabled, private: true });
-  await saveCue(core, { id: cue.id, habitId: cue.habitId, kind: cue.kind, text: 'CANARY-TEST cue two', times: cue.times, fade: cue.fade, enabled: cue.enabled, private: false });
-  // made public, its text was stored (and logged) under the record key; each flip touches the words key, so its text goes there
+  await saveCue(core, { id: cue.id, habitId: cue.habitId, kind: cue.kind, text: 'Stand up again', times: cue.times, fade: cue.fade, enabled: cue.enabled, private: false });
+  // each flip moves the text between the keys and is logged under both (design §5.4): the words line holds the
+  // private text, the record line only the public one (removed going private, added going public)
   const flips = (await about(core, 'cues|c-1')).filter(x => x.kind === 'update');
   assert.ok(flips.some(l => l.slot === 'w' && 'text' in (l.field_changes ?? {})));
-  for (const l of flips.filter(x => x.slot === 'r')) assert.ok(!('text' in (l.field_changes ?? {})), 'a cue text reached an r line');
+  for (const l of flips.filter(x => x.slot === 'r')) assert.ok(!JSON.stringify(l).includes('CANARY-TEST'), 'a private cue text reached an r line');
 });
 
 test('review 4 #6: a page deleted from the trash leaves its words only in words-key lines', async () => {

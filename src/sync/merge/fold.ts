@@ -129,17 +129,34 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
     if (name === undefined) continue;                         // derived: worked out after merging
     const value = Object.hasOwn(opened, f) ? opened[f] : undefined;
     if (name === composite) {
-      unit ??= { ...startOf(line.kind, regs[name], baseIn(stamp, name, regs[name] ?? EMPTY)) };
+      unit ??= { ...startOf(line.kind, stamp, regs[name], baseIn(stamp, name, regs[name] ?? EMPTY)) };
       if (value === undefined) delete unit[f]; else unit[f] = value;
     } else {
       put(name, value);
     }
   }
   if (composite !== undefined && (unit !== undefined || (STARTS.has(line.kind) && composite === HABIT_DAY))) {
-    unit ??= { ...startOf(line.kind, regs[composite], baseIn(stamp, composite, regs[composite] ?? EMPTY)) };
+    unit ??= { ...startOf(line.kind, stamp, regs[composite], baseIn(stamp, composite, regs[composite] ?? EMPTY)) };
     put(composite, { ...unit, alive: unit.alive ?? true });
   }
   return { row: { fields: regs, wiped: state.wiped } };
+}
+
+/**
+ * The registers a line about a row adds a version to, by name: what its `base` is keyed by. A local line names,
+ * for each, every head this device held (record/changes.ts). Its first-logged time is not one: the lowest stamp
+ * decides it, never a base. None for a wipe or a line not about a row.
+ */
+export function registersTouched(table: MergeTable, kind: string, changed: readonly string[]): string[] {
+  if (kind === 'wiped' || NOT_ABOUT_A_ROW.has(kind)) return [];
+  if (kind === 'delete') return [table === 'observations' ? HABIT_DAY : ALIVE];
+  const out = new Set<string>();
+  if (STARTS.has(kind)) out.add(table === 'observations' ? HABIT_DAY : ALIVE);
+  for (const f of changed) {
+    const name = registerOf(table, f);
+    if (name !== undefined) out.add(name);
+  }
+  return [...out];
 }
 
 /** Whether a delete of a habit's day took back a recorded value (its line says the value it removed), not a plan. */
@@ -150,12 +167,12 @@ function tookBackValue(line: FoldLine): boolean {
 
 /**
  * The state a composite version starts from before the line's own changes: nothing for a line that starts a
- * life (create, baseline, recreate: a clear and a redo is a new life), else the newest held version the line
- * replaced. A v2 line touching a composite writes every member (Task 1.7), so its unit never depends on what
- * this device happened to hold; a v1 line follows its own device's previous one.
+ * life (create, baseline, recreate: a clear and a redo is a new life), and nothing for a v2 line, which writes
+ * every member its unit holds (record/changes.ts), so its unit never depends on which versions this device
+ * happened to hold when it arrived. A v1 line (one device, in order) follows the newest version it replaced.
  */
-function startOf(kind: string, reg: Register<unknown> | undefined, base: readonly BaseRef[]): Composite {
-  if (STARTS.has(kind) || reg === undefined) return { alive: true };
+function startOf(kind: string, stamp: LineStamp, reg: Register<unknown> | undefined, base: readonly BaseRef[]): Composite {
+  if (STARTS.has(kind) || stamp.base !== undefined || reg === undefined) return { alive: true };
   let from: Version<unknown> | undefined;
   for (const h of reg.heads) {
     if (!base.some(b => b[0] === h.at.t && b[1] === h.at.c && b[2] === h.device)) continue;

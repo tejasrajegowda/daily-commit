@@ -9,7 +9,7 @@ import {
 } from '../../src/sync/merge/rules.ts';
 import { CHANGE_LINE_VERSION } from '../../src/record/changes.ts';
 import { SYNCED } from '../../src/record/db.ts';
-import { LOCKED, PAYLOAD_VERSION } from '../../src/record/payload.ts';
+import { LOCKED, OTHER_PLAIN, PAYLOAD_VERSION } from '../../src/record/payload.ts';
 import { TABLE_TAGS, type LockedTable } from '../../src/vault/tags.ts';
 
 // The merge rules as data (design §5.3, Ruling P4): every locked field of every synced table has exactly one
@@ -28,9 +28,9 @@ test('the merge names exactly the synced tables', () => {
   assert.deepEqual([...MERGE_TABLES].sort(), Object.keys(TABLE_TAGS).sort());
 });
 
-test('FIELD_RULES rules every locked field of every table, and nothing else', () => {
+test('FIELD_RULES rules every locked field of every table, and every other plain field a line carries, and nothing else', () => {
   for (const table of MERGE_TABLES) {
-    const locked = [...new Set([...LOCKED[table].r, ...LOCKED[table].w])].sort();
+    const locked = [...new Set([...LOCKED[table].r, ...LOCKED[table].w, ...OTHER_PLAIN[table]])].sort();
     assert.deepEqual(Object.keys(FIELD_RULES[table]).sort(), locked, table);
     for (const [field, kind] of Object.entries(FIELD_RULES[table])) {
       assert.ok(RULE_KINDS.includes(kind), `${table}.${field}: ${kind}`);

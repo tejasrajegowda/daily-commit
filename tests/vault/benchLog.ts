@@ -11,7 +11,9 @@ import { dayToParts, entryToParts, observationToParts } from '../../src/record/m
 import type { ObservationRecord } from '../../src/record/model.ts';
 import { bodyJson, gzip, readRaw } from '../../src/record/backup/body.ts';
 import { jsonBytes } from '../../src/record/bytes.ts';
-import { changeRows } from '../../src/record/changes.ts';
+import { changeRows, openLine } from '../../src/record/changes.ts';
+import { lineClock } from '../../src/record/clock.ts';
+import { registerWork } from '../../src/record/registers.ts';
 import { addDays, datesFrom } from '../../src/rules/dates.ts';
 import type { TriValue } from '../../src/rules/types.ts';
 import { createVault } from '../../src/vault/keys.ts';
@@ -91,7 +93,10 @@ for (let i = 0; i < 40; i++) {
   const o: ObservationRecord = { habitId: 'bench-habit-0', date: addDays(firstNew, MONTH - 1), kind: 'tri', value: i % 2 ? 'did' : 'not', loggedAt: clock.now(), isBackfill: false, editedAfterClose: false };
   const row = await storedRow(cipher, 'observations', observationToParts(o), { updated_at: clock.now(), updated_by: 'bench' });
   const t = performance.now();
-  await changeRows({ db, cipher, puts: [{ table: 'observations', row }], stamp: { updated_at: clock.now(), updated_by: 'bench' }, newId: () => crypto.randomUUID() });
+  await changeRows({
+    db, cipher, puts: [{ table: 'observations', row }], stamp: { updated_at: clock.now(), updated_by: 'bench' }, newId: () => crypto.randomUUID(),
+    clock: lineClock(undefined, clock.now()), registers: registerWork(db, cipher, openLine),
+  });
   logMs.push(performance.now() - t);
 }
 if (!sample) throw new Error('no sample row');

@@ -15,6 +15,9 @@ export const TABLE_TAGS = Object.freeze({
 /** The tag bound into every line of the change log. Frozen like the others. */
 export const CHANGE_TAG = 'chg';
 
+/** The tag bound into a row's merge registers (schema 3), kept only on this device. Frozen like the others. */
+export const REGISTER_TAG = 'reg';
+
 /** A table that holds locked values. */
 export type LockedTable = keyof typeof TABLE_TAGS;
-export type TableTag = (typeof TABLE_TAGS)[LockedTable] | typeof CHANGE_TAG;
+export type TableTag = (typeof TABLE_TAGS)[LockedTable] | typeof CHANGE_TAG | typeof REGISTER_TAG;
