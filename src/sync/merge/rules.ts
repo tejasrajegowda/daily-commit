@@ -1,6 +1,7 @@
 import type { Register, Version } from './register.ts';
 import { compareAt } from './hlc.ts';
 import { newestHead } from './register.ts';
+import { HABIT_DAY_FIELDS, REST_STATE_FIELDS, resolveHabitDay, resolveRestState, type HabitDayState, type RestState } from './composite.ts';
 
 // The merge rules as data (design §5.3, Ruling P4). Every locked field of every synced table has exactly one
 // rule kind here; a table or field missing from it stops the merge for the device that sent the line (§5.5
@@ -18,7 +19,8 @@ export type MergeTable = (typeof MERGE_TABLES)[number];
  * - `firstRecord`: the head with the lowest stamp; a later line can't change when something first happened.
  * - `text`: the newest head shows, and the other concurrent texts are kept beside it (D-39) until an edit saw them.
  * - `alive`: the row's alive-or-deleted register; the newest head shows.
- * - `habitDay`, `restState`: a member of a composite register, merged as one unit (Task 1.5 adds the set rule).
+ * - `habitDay`, `restState`: a member of a composite register, merged as one unit (composite.ts): among
+ *   concurrent heads of a habit's day a recorded value beats a plan or an unplan; a day's rest state: the newest.
  * - `derived`: not merged at all; worked out from the merged record (Task 1.6).
  */
 export const RULE_KINDS = ['lww', 'order', 'firstRecord', 'text', 'alive', 'habitDay', 'restState', 'derived'] as const;
@@ -55,8 +57,8 @@ export const WORD_FIELDS: Readonly<Record<MergeTable, readonly string[]>> = {
 
 /** The fields each composite register holds, merged as one unit (§5.3, F5, F6). */
 export const COMPOSITE_FIELDS: { readonly habitDay: readonly string[]; readonly restState: readonly string[] } = {
-  habitDay: ['value', 'planned', 'in_advance', 'marked_on', 'keeps_run', 'logged_at', 'kind'],
-  restState: ['rest_day', 'rest_in_advance', 'rest_marked_on'],
+  habitDay: HABIT_DAY_FIELDS,
+  restState: REST_STATE_FIELDS,
 };
 
 // Registers that aren't one field each are named with a leading "_", which no field name has. A line's `base`
@@ -102,8 +104,9 @@ function oldestHead<V>(reg: Register<V>): Version<V> | undefined {
 
 /**
  * What a register shows under a rule. Heads are already decided by `base` (register.ts), so every rule chooses
- * among the heads only. The composites show their newest head until Task 1.5 gives them the set rule; a derived
- * field is never merged, so its register (there is none) resolves to nothing.
+ * among the heads only. The composites resolve as whole units by their set rules (composite.ts); a register
+ * holding nothing resolves to nothing. A derived field is never merged, so its register (there is none)
+ * resolves to nothing.
  */
 export function resolve<V>(kind: RuleKind, reg: Register<V>): Resolved<V | undefined> {
   switch (kind) {
@@ -123,7 +126,11 @@ export function resolve<V>(kind: RuleKind, reg: Register<V>): Resolved<V | undef
       }
       return also.length === 0 ? { value: shown } : { value: shown, also };
     }
-    case 'lww': case 'order': case 'alive': case 'habitDay': case 'restState':
+    case 'habitDay':
+      return { value: reg.heads.length === 0 ? undefined : resolveHabitDay(reg as Register<unknown> as Register<HabitDayState>) as V };
+    case 'restState':
+      return { value: reg.heads.length === 0 ? undefined : resolveRestState(reg as Register<unknown> as Register<RestState>) as V };
+    case 'lww': case 'order': case 'alive':
       return { value: newestHead(reg)?.value };
   }
 }

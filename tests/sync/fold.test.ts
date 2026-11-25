@@ -205,7 +205,8 @@ test('a day\'s rest state folds as one unit beside the day\'s other fields', () 
   const create = line({ id: 'l-0', v: 1, kind: 'create', t: 0, fields: { rest_day: true, rest_in_advance: true, rest_marked_on: '2026-01-04', lights_out: 1380 } });
   const unmark = line({ id: 'l-1', v: 1, t: 10, fields: { rest_day: REMOVED, rest_in_advance: REMOVED, rest_marked_on: REMOVED } });
   assert.deepEqual(shownRow('days', foldAll([create])!).fields, { rest_day: true, rest_in_advance: true, rest_marked_on: '2026-01-04', lights_out: 1380 });
-  assert.deepEqual(shownRow('days', foldAll([create, unmark])!).fields, { lights_out: 1380 });
+  // the unit resolves as a whole: an unmarked day says so, with no mark left from the life before
+  assert.deepEqual(shownRow('days', foldAll([create, unmark])!).fields, { rest_day: false, lights_out: 1380 });
 });
 
 // ---- property: every arrival order of a concurrent set gives one shown row ----

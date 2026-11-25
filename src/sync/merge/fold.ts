@@ -114,8 +114,10 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
 
   const composite = table === 'observations' ? HABIT_DAY : table === 'days' ? REST_STATE : undefined;
   if (line.kind === 'delete') {
-    // a delete changes only whether the row is alive; its field registers stay as they were (§5.3, F11)
-    put(table === 'observations' ? HABIT_DAY : ALIVE, table === 'observations' ? { alive: false } : false);
+    // a delete changes only whether the row is alive; its field registers stay as they were (§5.3, F11).
+    // A habit's day keeps what the delete took back, a recorded value or a plan, for the set rule (composite.ts)
+    if (table === 'observations') put(HABIT_DAY, { alive: false, cleared: tookBackValue(line) ? 'log' : 'plan' });
+    else put(ALIVE, false);
     return { row: { fields: regs, wiped: state.wiped } };
   }
 
@@ -138,6 +140,12 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
     put(composite, { ...unit, alive: unit.alive ?? true });
   }
   return { row: { fields: regs, wiped: state.wiped } };
+}
+
+/** Whether a delete of a habit's day took back a recorded value (its line says the value it removed), not a plan. */
+function tookBackValue(line: FoldLine): boolean {
+  const change = line.field_changes?.value;
+  return change !== undefined && Object.hasOwn(change, 'old') && change.old !== undefined;
 }
 
 /**
