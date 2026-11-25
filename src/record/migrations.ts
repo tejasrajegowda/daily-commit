@@ -1,7 +1,7 @@
 import type { Envelope, RowCipher, Slot } from '../vault/cipher.ts';
 import { TABLE_TAGS, type LockedTable } from '../vault/tags.ts';
 import { jsonBytes, parseJsonBytes } from './bytes.ts';
-import { newestStamp, type RecordCore } from './core.ts';
+import { OWN_LAST_AT, newestStamp, type RecordCore } from './core.ts';
 import { nextStamp } from './time.ts';
 import { KEY_FIELDS, plainOf, rowId, type Fields } from './payload.ts';
 import { migrationLine } from './changes.ts';
@@ -56,9 +56,11 @@ async function migrateBatch(core: RecordCore, cipher: RowCipher, m: PayloadMigra
   const at = nextStamp(core.now(), await newestStamp(db));
   const line = puts.length === 0 ? undefined
     : await migrationLine(cipher, { id: uuidv7(at), migration: m.id, rows: puts.length, at, device: String((await db.device.get('device_id'))?.value ?? '') });
-  await db.transaction('rw', [table, db.migrations, db.changes], async () => {
+  await db.transaction('rw', [table, db.migrations, db.changes, db.device], async () => {
     for (const row of puts) await table.put(row);
     if (line) await db.changes.add(line);
+    // the batch's line is this device's own change: its stamp is the own clock now (design §5.2)
+    if (line) await db.device.put({ key: OWN_LAST_AT, value: at });
     await db.migrations.put(done || last === undefined ? { id: m.id, done_at: core.now() } : { id: m.id, cursor: JSON.stringify(primaryKey(m.table, last)) });
   });
   return { changed: puts.length, done };

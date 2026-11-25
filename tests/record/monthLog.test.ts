@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fc from 'fast-check';
 import { BackupError } from '../../src/vault/cipher.ts';
-import { openRecord, type RecordCore } from '../../src/record/core.ts';
+import { OWN_LAST_AT, openRecord, type RecordCore } from '../../src/record/core.ts';
 import type { RecordDb } from '../../src/record/db.ts';
 import { CHANGE_LINE_VERSION, openLine, sealLine } from '../../src/record/changes.ts';
 import { closeSession, openSession } from '../../src/record/ops/session.ts';
@@ -94,10 +94,11 @@ test('a clock set back into the archived month: a new change\'s line is stamped 
   assert.ok(newest && (await idsIn(m.store.get(LATEST))).includes(newest));
 });
 
-test('a line newer than every row (a restore\'s or baseline\'s) still sets the floor: the next stamp comes after it', async () => {
+test('a restored line newer than every row still sets the floor: the next stamp comes after it', async () => {
   const { core, db, clock } = await filledRecord();
   const ahead = clock.now() + 30 * 86_400_000;
   await db.changes.add({ id: 'CANARY-line', at: ahead });   // only its time matters here
+  await db.device.delete(OWN_LAST_AT);                      // as a restore leaves it: no own clock until the next unlock
   await core.lock();
   await reopen(core);
   assert.equal(core.session?.lastWriteMs, ahead);

@@ -26,6 +26,19 @@ function specsIn(src: string): string[] {
 function imports(file: string): string[] {
   return specsIn(readFileSync(file, 'utf8'));
 }
+// each import with whether it is erased at build (`import type` / `export type`): only those name another area's types without running its code
+function importsWithKind(src: string): { readonly spec: string; readonly typeOnly: boolean }[] {
+  return [...src.matchAll(/(import|export)(\s+type\b)?[^'"]*?from\s*['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g)]
+    .map(m => ({ spec: m[3] ?? m[4] ?? '', typeOnly: m[2] !== undefined }));
+}
+// where a relative import lands, as a path under src/ with forward slashes
+function landing(file: string, spec: string): string {
+  return relative(SRC, join(file, '..', spec)).split(sep).join('/');
+}
+// the first two levels of a file's place in src/, such as `sync/merge`
+function sub(file: string): string {
+  return relative(SRC, file).split(sep).slice(0, 2).join('/');
+}
 // Backup code copies rows exactly as stored and never sees inside one: it may not import the
 // plaintext read side, name what opens a single row, or reach for the session's row cipher.
 const BACKUP_FORBIDDEN = /\b(?:openParts|openModel|rulesInput|RowCipher)\b|\.cipher\b/g;
@@ -140,8 +153,67 @@ describe('dependency rule', () => {
     for (const f of backup) assert.deepEqual(backupBreaks(f, readFileSync(f, 'utf8')), [], relative(SRC, f));
   });
 
+  // sync/ (the merge, the file format, the keys, the engine). sync/merge/ is pure like rules/: the merge must
+  // be provable without storage. The rest of sync/ may use vault/ and the merge, and names record/ only as
+  // types: the engine reaches storage through what it is handed, never by importing it. No sync/ file uses
+  // React, Dexie, Capacitor or Tauri.
+  const SYNC_LIBRARY = /^(?:react(?:-dom)?(?:\/|$)|dexie(?:\/|$)|@capacitor\/|@tauri-apps\/)/;
+  function syncBreaks(file: string, src: string): string[] {
+    const merge = sub(file) === 'sync/merge';
+    return importsWithKind(src).filter(({ spec, typeOnly }) => {
+      if (!spec.startsWith('.')) return merge || SYNC_LIBRARY.test(spec);
+      const to = landing(file, spec);
+      if (merge) return !to.startsWith('sync/merge/');
+      if (to.startsWith('sync/') || to.startsWith('vault/')) return false;
+      return !(to.startsWith('record/') && typeOnly);
+    }).map(({ spec }) => `imports ${spec}`);
+  }
+  // record/ may use the merge and the file format (to apply received lines and keep the registers), nothing else of sync/
+  function recordSyncBreaks(file: string, src: string): string[] {
+    return importsWithKind(src).filter(({ spec }) => {
+      if (!spec.startsWith('.')) return false;
+      const to = landing(file, spec);
+      return to.startsWith('sync/') && !(to.startsWith('sync/merge/') || to.startsWith('sync/format/'));
+    }).map(({ spec }) => `imports ${spec}`);
+  }
+
+  it('the import reader tells a type-only import from one that runs code', () => {
+    assert.deepEqual(importsWithKind("import type { A } from './a.ts';\nimport { type B, c } from './b.ts';\nexport type { D } from './d.ts';\nconst e = await import('./e.ts');"),
+      [{ spec: './a.ts', typeOnly: true }, { spec: './b.ts', typeOnly: false }, { spec: './d.ts', typeOnly: true }, { spec: './e.ts', typeOnly: false }]);
+  });
+
+  it('sync/merge/ is pure: it imports only itself, and no library', () => {
+    const sample = join(SRC, 'sync', 'merge', 'sample.ts');
+    assert.deepEqual(syncBreaks(sample, "import { x } from './hlc.ts';\nimport type { ChangeLine } from '../../record/changes.ts';\nimport { y } from '../format/sealed.ts';\nimport fc from 'fast-check';"),
+      ['imports ../../record/changes.ts', 'imports ../format/sealed.ts', 'imports fast-check']);
+    for (const f of all.filter(f => sub(f) === 'sync/merge')) assert.deepEqual(syncBreaks(f, readFileSync(f, 'utf8')), [], relative(SRC, f));
+  });
+
+  it('the rest of sync/ uses vault/ and sync/, names record/ only as types, and no React, Dexie, Capacitor or Tauri', () => {
+    const sample = join(SRC, 'sync', 'engine', 'sample.ts');
+    assert.deepEqual(syncBreaks(sample, [
+      "import { tick } from '../merge/hlc.ts';", "import { seal } from '../format/sealed.ts';", "import type { Envelope } from '../../vault/cipher.ts';",
+      "import type { RecordDb } from '../../record/db.ts';", "import { openRecord } from '../../record/core.ts';", "import { todayOf } from '../../rules/x.ts';",
+      "import Dexie from 'dexie';", "import { useState } from 'react';", "import { App } from '@capacitor/app';", "import { invoke } from '@tauri-apps/api/core';",
+    ].join('\n')), ['imports ../../record/core.ts', 'imports ../../rules/x.ts', 'imports dexie', 'imports react', 'imports @capacitor/app', 'imports @tauri-apps/api/core']);
+    for (const f of all.filter(f => area(f) === 'sync' && sub(f) !== 'sync/merge')) assert.deepEqual(syncBreaks(f, readFileSync(f, 'utf8')), [], relative(SRC, f));
+  });
+
+  it('record/ imports from sync/ only the merge and the file format', () => {
+    const sample = join(SRC, 'record', 'sample.ts');
+    assert.deepEqual(recordSyncBreaks(sample, "import { tick } from '../sync/merge/hlc.ts';\nimport { open } from '../sync/format/sealed.ts';\nimport { push } from '../sync/engine/push.ts';\nimport type { Cert } from '../sync/keys/cert.ts';"),
+      ['imports ../sync/engine/push.ts', 'imports ../sync/keys/cert.ts']);
+    for (const f of all.filter(f => area(f) === 'record')) assert.deepEqual(recordSyncBreaks(f, readFileSync(f, 'utf8')), [], relative(SRC, f));
+  });
+
+  it('only device/ imports Tauri (the one boundary to the PC)', () => {
+    const tauri = (src: string) => importsWithKind(src).filter(({ spec }) => spec.startsWith('@tauri-apps/')).map(({ spec }) => `imports ${spec}`);
+    assert.deepEqual(tauri("import { invoke } from '@tauri-apps/api/core';\nimport { x } from './x.ts';"), ['imports @tauri-apps/api/core']);
+    for (const f of all.filter(f => area(f) !== 'device')) assert.deepEqual(tauri(readFileSync(f, 'utf8')), [], relative(SRC, f));
+  });
+
   it('src/ has only the agreed top-level areas', () => {
-    const allowed = new Set([...FEATURES, 'rules', 'record', 'vault', 'ui', 'device', 'app']);
+    const allowed = new Set([...FEATURES, 'rules', 'record', 'vault', 'ui', 'device', 'app', 'sync']);
     for (const f of all) {
       const a = area(f);
       if (a.includes('.')) continue; // top-level files such as main.tsx

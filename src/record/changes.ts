@@ -7,6 +7,7 @@ import { SYNCED, type RecordDb } from './db.ts';
 import { MIGRATIONS, type PayloadMigration } from './migrations.ts';
 import { KEY_FIELDS, LOCKED, OTHER_PLAIN, PAYLOAD_VERSION, openParts, plainOf, rowId, type Fields, type Plain } from './payload.ts';
 import type { ChangeRow, DeviceRow } from './rows.ts';
+import type { BaseRef } from '../sync/merge/hlc.ts';
 import { gunzip, gzip } from './backup/body.ts';
 import { markRewrite } from './backup/monthLog.ts';
 
@@ -23,7 +24,8 @@ export const CHANGE_LINE_VERSION = 1;
 export type ChangeKind = 'create' | 'update' | 'delete' | 'recreate' | 'baseline' | 'restore' | 'migration' | 'wiped' | 'event';
 
 export interface ChangeLine {
-  readonly v: typeof CHANGE_LINE_VERSION;
+  /** 1 before sync; 2 adds `hlc`, `base` and `pv` (design §5.2), read by sync/merge/lineV2.ts */
+  readonly v: 1 | 2;
   readonly kind: ChangeKind;
   /** the row it is about, also kept plain on the stored line; none on an event */
   readonly ref?: string;
@@ -38,6 +40,12 @@ export interface ChangeLine {
   readonly event?: object;
   /** what a restore, a migration batch or a wipe was about: counts and versions, never values */
   readonly detail?: Readonly<Record<string, string | number>>;
+  /** v2: the order clock as [t, c]; order only, `changed_at` stays the real wall time */
+  readonly hlc?: readonly [t: number, c: number];
+  /** v2: per changed field, the value it replaced by (hlc, device), or null when it replaced nothing */
+  readonly base?: Readonly<Record<string, BaseRef | null>>;
+  /** v2: the payload version the line's values were written in */
+  readonly pv?: number;
 }
 
 /** The row a line is about: `<table>|<its primary key as text>`. */

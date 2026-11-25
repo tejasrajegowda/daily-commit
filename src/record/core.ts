@@ -20,7 +20,7 @@ export interface Session {
   readonly backup?: BackupCipher;
   readonly model: Model;
   readonly deviceId: string;
-  /** the newest change stamp; never stored, worked out at unlock */
+  /** the newest change stamp made on this device: from its own-clock device row at unlock, then each write */
   lastWriteMs: number | undefined;
   /** whether a write was stored since unlock; the snapshot at lock needs it when the clock was set back */
   changed: boolean;
@@ -108,6 +108,8 @@ export interface CommitLog {
   readonly cipher: RowCipher;
   readonly stamp: Stamp;
   readonly wipes?: readonly Wipe[];
+  /** a quiet write's commit: it moves no stamp, so it leaves this device's own last write as it was */
+  readonly quiet?: boolean;
 }
 
 export interface RecordDeps {
@@ -128,9 +130,24 @@ export const isQuotaFull = (e: unknown): boolean =>
   e instanceof Error && (e.name === 'QuotaExceededError' || (e as { inner?: { name?: string } }).inner?.name === 'QuotaExceededError');
 
 /**
+ * Device row: the stamp of the last write made on this device (design §5.2). Stored in every local
+ * write's own transaction; lines and rows received from another device never move it, so their clock
+ * can't move this device's "today" or its stamps. A restore removes it: the record it brings is then
+ * this device's history, and the next unlock takes its newest stamp.
+ */
+export const OWN_LAST_AT = 'own_last_at';
+
+/** The stamp of the last write made on this device, or undefined when none is stored. */
+export async function ownLastStamp(db: RecordDb): Promise<number | undefined> {
+  const value = (await db.device.get(OWN_LAST_AT))?.value;
+  return typeof value === 'number' ? value : undefined;
+}
+
+/**
  * The newest change stamp in storage: one lookup on each table's updated_at index and on the log's
  * `at`, nothing decrypted. The log counts too, so a later stamp is always after every line, and the
- * month files' cursor (lines before it are archived) is never passed by a new line.
+ * month files' cursor (lines before it are archived) is never passed by a new line. Unlock takes it
+ * only once, for a record with no own last write stored yet (one from before it, or just restored).
  */
 export async function newestStamp(db: RecordDb): Promise<number | undefined> {
   let latest: number | undefined;
@@ -161,6 +178,11 @@ export function openRecord(deps: RecordDeps): RecordCore {
       wipes = [...wiping.wipes, ...(log.wipes ?? [])];
       puts = [...puts, ...[...lines, ...wiping.lines].map((row): Put => ({ table: 'changes', row }))];
       tables = withLog(tables);
+      // this device's own clock moves with every local change, in the same transaction (design §5.2)
+      if (!log.quiet) {
+        puts = [...puts, { table: 'device', row: { key: OWN_LAST_AT, value: log.stamp.updated_at } }];
+        if (!tables.includes('device')) tables = [...tables, 'device'];
+      }
       // a wipe marks the month files holding the wiped lines, in the cursor on this device
       if (wipes.length > 0 && !tables.includes('device')) tables = [...tables, 'device'];
     }
@@ -191,7 +213,12 @@ export function openRecord(deps: RecordDeps): RecordCore {
       const raw = await db.transaction('r', SYNCED.map(t => db.table(t)), async () =>
         Object.fromEntries(await Promise.all(SYNCED.map(async t => [t, await db.table(t).toArray()] as const))) as unknown as RawTables);
       const device = await db.device.get('device_id');
-      const lastWriteMs = await newestStamp(db);
+      let lastWriteMs = await ownLastStamp(db);
+      if (lastWriteMs === undefined) {
+        // a record with no own clock yet: everything in it was made or restored here, so its newest stamp, once
+        lastWriteMs = await newestStamp(db);
+        if (lastWriteMs !== undefined) await db.device.put({ key: OWN_LAST_AT, value: lastWriteMs });
+      }
       const model = await openModel(cipher, raw);
       session = { cipher, backup, model, deviceId: String(device?.value ?? ''), lastWriteMs, changed: false };
     }),
@@ -212,7 +239,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
       // a quiet write moves no stamp, so a change to the record in one would never reach a backup
       if (spec.quiet && plan.puts.some(p => !quietPut(p))) throw new Error('a quiet write only adds lines to the log');
       if (plan.puts.length === 0) return saved(plan.value);   // nothing to store: nothing changes, not even the last-write stamp
-      const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes });
+      const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true });
       if (outcome === 'quota-full') return quotaFull();
       if (outcome !== 'committed') return outcome;
       if (!spec.quiet) {

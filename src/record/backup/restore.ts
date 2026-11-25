@@ -1,6 +1,6 @@
 import { BackupError, CipherError, type BackupCipher, type BackupFailure, type Envelope, type EnvelopeContext, type Secret } from '../../vault/cipher.ts';
 import { CHANGE_TAG, TABLE_TAGS, type LockedTable } from '../../vault/tags.ts';
-import { isQuotaFull, type RecordCore } from '../core.ts';
+import { OWN_LAST_AT, isQuotaFull, type RecordCore } from '../core.ts';
 import { jsonBytes } from '../bytes.ts';
 import type { RecordDb, Schema } from '../db.ts';
 import { upgradeTables } from '../upgrade.ts';
@@ -320,6 +320,8 @@ async function replaceAll(core: RecordCore, header: BackupHeader, tables: Stored
       await db.device.put({ key: LOG_BASELINE, value: '' });
       await db.device.put({ key: LOG_WIPE_CHECK, value: '' });
       await db.device.put({ key: LOG_ARCHIVE, value: cursorValue(cursor) });
+      // the restored record is this device's history now: the next unlock takes its newest stamp as the own clock
+      await db.device.delete(OWN_LAST_AT);
       return { kind: 'Restored' };
     });
   } catch (e) {

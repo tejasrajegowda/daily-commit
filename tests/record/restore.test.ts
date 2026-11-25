@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Secret } from '../../src/vault/cipher.ts';
-import { openRecord, type RecordCore } from '../../src/record/core.ts';
+import { OWN_LAST_AT, openRecord, type RecordCore } from '../../src/record/core.ts';
 import { SYNCED, type RecordDb } from '../../src/record/db.ts';
 import { jsonBytes } from '../../src/record/bytes.ts';
 import { firstRun } from '../../src/record/ops/firstRun.ts';
@@ -122,6 +122,7 @@ test('"replace everything" keeps a safety copy first, then replaces every row an
   assert.equal(c.core.session, undefined);
   assert.deepEqual(await rowsOf(c.db), await rowsOf(a.db));
   assert.deepEqual(await c.db.device.get('device_id'), device);
+  assert.equal(await c.db.device.get(OWN_LAST_AT), undefined);   // the next unlock takes the restored record's newest stamp
   const copies = [...m.store.keys()].filter(p => p.startsWith('safety/'));
   assert.deepEqual([...m.store.keys()].filter(p => !p.startsWith('safety/')), [LATEST]);   // the restored file is the latest snapshot
   assert.equal(copies.length, 1);
