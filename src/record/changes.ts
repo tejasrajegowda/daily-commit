@@ -258,8 +258,8 @@ export const withLog = <T extends string>(tables: readonly T[]): readonly (T | '
 export interface Wipe {
   readonly ref: string;
   readonly ids: readonly string[];
-  /** their plain times: the month files holding any of them are sealed again */
-  readonly ats: readonly number[];
+  /** their storing numbers: the month files holding any of them are sealed again */
+  readonly seqs: readonly number[];
   /** every words line the row has (the sweep), not only those older than its wipe */
   readonly all: boolean;
 }
@@ -289,7 +289,7 @@ export async function wipeRows(input: LogInput): Promise<{ readonly wipes: reado
     const stored = (await db.table(table).get(keyOf(table, next) as never)) as Record<string, unknown> | undefined;
     // nothing was there to wipe; a reminder holds words only while private, and then it has words lines
     if (words.length === 0 && (stored === undefined || stored.deleted_at !== undefined || !TRASH_TABLES.includes(table))) continue;
-    wipes.push({ ref, ids: words.map(l => l.id), ats: words.flatMap(l => (typeof l.at === 'number' ? [l.at] : [])), all: true });
+    wipes.push({ ref, ids: words.map(l => l.id), seqs: words.flatMap(l => (typeof l.seq === 'number' ? [l.seq] : [])), all: true });
     const line: ChangeLine = {
       ...orderFields(input.clock, {}), kind: 'wiped', ref, table, changed_at: stamp.updated_at, device: stamp.updated_by, detail: { lines: words.length },
     };
@@ -312,7 +312,7 @@ export async function wipeLines(db: RecordDb, wipes: readonly Wipe[]): Promise<v
     if (wipe.ids.some(id => !now.has(id)) || (wipe.all && now.size !== wipe.ids.length)) throw new Error('the log changed while a wipe was prepared');
     await db.changes.bulkDelete([...wipe.ids]);
   }
-  await markRewrite(db, wipes.flatMap(w => w.ats));
+  await markRewrite(db, wipes.flatMap(w => w.seqs));
 }
 
 /**
@@ -376,7 +376,7 @@ export async function cleanWiped(core: RecordCore): Promise<number> {
       }
       const wipes: Wipe[] = [], puts: Put[] = [];
       for (const [ref, rows] of byRef) {
-        wipes.push({ ref, ids: rows.map(l => l.id), ats: rows.flatMap(l => (typeof l.at === 'number' ? [l.at] : [])), all: tombstoned.has(ref) });
+        wipes.push({ ref, ids: rows.map(l => l.id), seqs: rows.flatMap(l => (typeof l.seq === 'number' ? [l.seq] : [])), all: tombstoned.has(ref) });
         puts.push({ table: 'changes', row: await soloLine(s.cipher, core.newId(), {
           ...orderFields(clock, {}), kind: 'wiped', ref, table: ref.slice(0, ref.indexOf('|')) as LockedTable,
           changed_at: stamp.updated_at, device: stamp.updated_by, detail: { lines: rows.length },

@@ -3,7 +3,7 @@ import type { RecordCore, Session } from '../core.ts';
 import type { SnapshotFiles } from '../files.ts';
 import { MIGRATIONS, runMigrations, type PayloadMigration } from '../migrations.ts';
 import type { BackupOptions } from '../backup/export.ts';
-import { SNAPSHOT_CAP_MS, sealSnapshot, writeSnapshot, type SealedSnapshot, type SnapshotOutcome } from '../backup/snapshot.ts';
+import { SNAPSHOT_CAP_MS, SNAPSHOT_SEQ, sealSnapshot, writeSnapshot, type SealedSnapshot, type SnapshotOutcome } from '../backup/snapshot.ts';
 import { sweepTrash } from './words.ts';
 import { cleanWiped, finishRestore, runBaseline } from '../changes.ts';
 import { LOG_ARCHIVE, monthWork, removeRetired, writeMonths, type MonthWork } from '../backup/monthLog.ts';
@@ -59,6 +59,8 @@ export async function closeSession(core: RecordCore, deps: CloseDeps): Promise<S
     } catch {
       return 'failed';
     }
+    // lines stored from here on make the next lock seal again, received ones included
+    if (held.next !== undefined) await core.db.device.put({ key: SNAPSHOT_SEQ, value: held.next }).catch(() => {});
     // only now does no latest name the files rewrites replaced
     await removeRetired(core, deps.files).catch(() => {});
     return 'written';

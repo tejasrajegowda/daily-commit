@@ -24,16 +24,18 @@ export interface SealedBackup {
 
 /**
  * Seals a backup of everything now in storage. The caller already holds a turn in the write
- * queue, so no write lands while it reads. With `log`, the change log is cut to the lines from
- * `log.from` on (and any line with no plain time), and the header names the month files that hold
- * the rest: the automatic copy. The manual export leaves it out and carries every line.
+ * queue, so no write lands while it reads. With `log`, the change log is cut to the lines stored from
+ * storing number `log.from` on (and any line with no plain time, which no month file holds, or with no
+ * storing number), and the header names the month files that hold the rest: the automatic copy. The
+ * manual export leaves it out and carries every line.
  */
 export async function sealBackup(db: RecordDb, session: Session, now: number, options: BackupOptions, log?: { readonly from: number; readonly files: readonly LogFile[] }): Promise<SealedBackup> {
   const backup = session.backup;
   if (!backup) throw new Error('this session has no backup key');
   const all = await readRaw(db);
+  const inLatest = (line: ChangeRow) => line.at === undefined || line.seq === undefined || line.seq >= (log?.from ?? -Infinity);
   const raw = log === undefined ? all
-    : { ...all, tables: { ...all.tables, changes: (all.tables.changes as readonly ChangeRow[]).filter(line => line.at === undefined || line.at >= log.from) } };
+    : { ...all, tables: { ...all.tables, changes: (all.tables.changes as readonly ChangeRow[]).filter(inLatest) } };
   const vault = raw.tables.vault[0] as VaultRow | undefined;
   const passphrase = raw.wrappers.find(w => w.method === 'passphrase');
   const recovery = raw.wrappers.find(w => w.method === 'recovery');

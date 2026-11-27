@@ -1,13 +1,14 @@
 import type { Transaction } from 'dexie';
 import type { RecordDb } from './db.ts';
 import type { ChangeRow } from './rows.ts';
+import { LOG_ARCHIVE, turnCursor } from './backup/cursor.ts';
 
 // The storing sequence (schema 3, sync design §5.5 step 6): every change line gets a plain number
 // when this device stores it, 1, 2, 3, … whatever the line's own time, so a line received late with
 // an old time still sorts after every line stored before it. The next number is kept in the device
 // row `seq_next`, written in the same transaction as the lines, so a number is never given twice,
-// not even after the newest line was wiped. This file only knows types of the rest of record/, so
-// the schema list in db.ts can name its upgrade without a loop between the modules.
+// not even after the newest line was wiped. This file only knows types of the rest of record/ (and the
+// month files' cursor, a leaf), so the schema list in db.ts can name its upgrade without a loop.
 
 /** Device row: the number the next stored line gets. */
 export const SEQ_NEXT = 'seq_next';
@@ -51,6 +52,58 @@ export async function storeLines(db: SeqDb, rows: readonly ChangeRow[]): Promise
   await db.device.put({ key: SEQ_NEXT, value: seq });
 }
 
+/**
+ * Lines in the order the device that numbered them stored them, when each carries its own number and no
+ * two share one; otherwise in storing order (by plain time), as the upgrade numbers a log.
+ */
+function keptOrder(lines: readonly ChangeRow[]): ChangeRow[] {
+  const seqs = new Set<number>();
+  for (const { seq } of lines) {
+    if (!isSeq(seq) || seqs.has(seq)) return storingOrder(lines);
+    seqs.add(seq);
+  }
+  return [...lines].sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+}
+
+/**
+ * A restore of the phone's own copy with month files joined: each file's lines first, file by file in
+ * the order given, each file's in storing order, a line two files hold going with the first; then every
+ * other line in the order the copy's device stored them (a line received late with an old time stays
+ * after the lines stored before it), or in storing order when the copy's lines carry no numbers. So each file's lines take one run of numbers, and every line no file
+ * holds (one received late with an old time included) comes after all of them. `spans` gives, per file,
+ * the run that covers every line it holds (empty when none is kept); `rest` is the first number after
+ * the files' lines.
+ */
+export function numberJoined(lines: readonly ChangeRow[], files: readonly ReadonlySet<string>[]): {
+  readonly lines: readonly ChangeRow[];
+  readonly next: number;
+  readonly spans: readonly { readonly from: number; readonly before: number }[];
+  readonly rest: number;
+} {
+  const placed = new Set<string>();
+  const ordered: ChangeRow[] = [];
+  for (const ids of files) {
+    const mine = lines.filter(l => ids.has(l.id) && !placed.has(l.id));
+    for (const l of storingOrder(mine)) {
+      placed.add(l.id);
+      ordered.push(l);
+    }
+  }
+  const rest = ordered.length + 1;
+  ordered.push(...keptOrder(lines.filter(l => !placed.has(l.id))));
+  const numbered = ordered.map((row, i) => ({ ...row, seq: i + 1 }));
+  const spans = files.map(ids => {
+    let from = Infinity, last = -Infinity;
+    for (const l of numbered) {
+      if (!ids.has(l.id)) continue;
+      if (l.seq < from) from = l.seq;
+      if (l.seq > last) last = l.seq;
+    }
+    return from === Infinity ? { from: 0, before: 0 } : { from, before: last + 1 };
+  });
+  return { lines: numbered, next: numbered.length + 1, spans, rest };
+}
+
 const isSeq = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
 
 /**
@@ -77,10 +130,14 @@ export function numberRestored(lines: readonly ChangeRow[]): { readonly lines: r
 /**
  * Schema 3's upgrade: numbers every line already stored, in storing order, a batch at a time, and
  * sets the counter past them. Only the plain `seq` is added; every other field stays as stored.
- * Reads only ids to work out the order, so memory holds one batch of lines at a time.
+ * Reads only ids to work out the order, so memory holds one batch of lines at a time. The month
+ * files' cursor, kept by plain time until now, is turned into one by these numbers in the same
+ * transaction, so every file already sealed stays exactly as it is (§5.5 step 6).
  */
 export async function numberStoredLines(tx: Transaction): Promise<void> {
   const changes = tx.table<ChangeRow, string>('changes');
+  const device = tx.table<{ key: string; value: unknown }, string>('device');
+  const turn = turnCursor((await device.get(LOG_ARCHIVE))?.value);
   const timed = await changes.orderBy('at').primaryKeys();            // by time, ties by id
   const seen = new Set(timed);
   const untimed = (await changes.toCollection().primaryKeys()).filter(id => !seen.has(id));
@@ -89,8 +146,13 @@ export async function numberStoredLines(tx: Transaction): Promise<void> {
   for (let i = 0; i < order.length; i += SEQ_BATCH) {
     const rows = await changes.bulkGet(order.slice(i, i + SEQ_BATCH));
     const numbered: ChangeRow[] = [];
-    for (const row of rows) if (row) numbered.push({ ...row, seq: seq++ });
+    for (const row of rows) {
+      if (!row) continue;
+      turn?.see(row.at, seq);
+      numbered.push({ ...row, seq: seq++ });
+    }
     await changes.bulkPut(numbered);
   }
-  await tx.table('device').put({ key: SEQ_NEXT, value: seq });
+  await device.put({ key: SEQ_NEXT, value: seq });
+  if (turn) await device.put({ key: LOG_ARCHIVE, value: turn.value() });
 }

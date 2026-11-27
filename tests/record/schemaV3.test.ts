@@ -17,6 +17,7 @@ import { frame, readFrame } from '../../src/record/backup/format.ts';
 import { exportBackup } from '../../src/record/backup/export.ts';
 import { checkBackup, restore } from '../../src/record/backup/restore.ts';
 import { sealSnapshot } from '../../src/record/backup/snapshot.ts';
+import { LOG_ARCHIVE, parseCursor } from '../../src/record/backup/monthLog.ts';
 import { openSession } from '../../src/record/ops/session.ts';
 import { logObservation } from '../../src/record/ops/observations.ts';
 import { saveNotYet } from '../../src/record/ops/words.ts';
@@ -111,6 +112,37 @@ test('the upgrade numbers lines with no plain time after every timed line, and w
   assert.deepEqual(numbered.slice(-2).map(l => l.id), ['e-1', 'e-2']);
   assert.equal(await db.changes.where('seq').aboveOrEqual(1).count(), many.length);   // every line is on the index
   assert.equal((await db.device.get(SEQ_NEXT))?.value, many.length + 1);
+  db.close();
+});
+
+test('the upgrade turns the month files\' cursor from plain times into storing numbers: each file keeps exactly its lines, and the copy\'s lines start at the first line in no file', async () => {
+  const JAN = Date.UTC(2026, 0, 1, 4), FEB = Date.UTC(2026, 1, 1, 4), MAR = Date.UTC(2026, 2, 1, 4);
+  const lines: ChangeRow[] = [
+    { id: 'j-3', at: JAN + 30, r: ENV }, { id: 'j-1', at: JAN + 10, r: ENV }, { id: 'j-2', at: JAN + 10, r: ENV },
+    { id: 'f-1', at: FEB + 5, r: ENV }, { id: 'f-2', at: MAR - 1, r: ENV },
+    { id: 'm-1', at: MAR, r: ENV }, { id: 'u-1', r: ENV },
+  ];
+  const old = {
+    gen: 'g-1', before: MAR,
+    ranges: [{ name: '2026-01.dclog', from: JAN + 10, before: JAN + 31, sha256: 'x' }, { name: '2026-02.dclog', from: FEB + 5, before: MAR, sha256: 'y' }],
+    rewrite: ['2026-02.dclog'], retired: ['2025-12.dclog'], unremoved: [],
+  };
+  const { db } = await upgraded({ changes: lines, device: [{ key: LOG_ARCHIVE, value: JSON.stringify(old) }] });
+  const seqOf = new Map((await db.changes.toArray()).map(l => [l.id, l.seq]));
+  assert.deepEqual(['j-1', 'j-2', 'j-3', 'f-1', 'f-2', 'm-1', 'u-1'].map(id => seqOf.get(id)), [1, 2, 3, 4, 5, 6, 7]);
+  const raw = (await db.device.get(LOG_ARCHIVE))?.value;
+  assert.equal(JSON.parse(String(raw)).by, 'seq');
+  assert.deepEqual(parseCursor(raw), {
+    gen: 'g-1', before: 6,
+    ranges: [{ name: '2026-01.dclog', from: 1, before: 4, sha256: 'x' }, { name: '2026-02.dclog', from: 4, before: 6, sha256: 'y' }],
+    rewrite: ['2026-02.dclog'], retired: ['2025-12.dclog'], unremoved: [],
+  });
+  db.close();
+});
+
+test('the upgrade leaves a device with no month files without a cursor', async () => {
+  const { db } = await upgraded({ changes: [{ id: 'a', at: 5, r: ENV }] });
+  assert.equal(await db.device.get(LOG_ARCHIVE), undefined);
   db.close();
 });
 

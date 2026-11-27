@@ -7,77 +7,37 @@ import { jsonBytes, parseJsonBytes, toBase64url } from '../bytes.ts';
 import { appDay, todayOf } from '../time.ts';
 import { gzip } from './body.ts';
 import { REPLACED } from './copies.ts';
+import { LOG_ARCHIVE, NO_CURSOR, cursorValue, parseCursor, type LogCursor, type LogRange } from './cursor.ts';
 import type { BackupOptions } from './export.ts';
-import { FORMAT_VERSION, LOG_FORMAT, frame, headerBytes, type BackupHeader, type LogFile } from './format.ts';
+import { LOG_FORMAT, LOG_FORMAT_VERSION, frame, headerBytes, type BackupHeader, type LogFile } from './format.ts';
+
+export { LOG_ARCHIVE, NO_CURSOR, cursorValue, parseCursor, type LogCursor, type LogRange } from './cursor.ts';
 
 // The change log, month by month (design §2.4). The database keeps every line; a month file in
-// backup/log/ is a sealed copy of the lines in one `at` range, so it is never opened again: when
-// one is missing it is simply made again from the database. A plain cursor on this device says
-// which ranges are in files (`ranges`) and where the lines the automatic copy carries begin
-// (`before`). A new line is always stamped after every stored one, so it never falls behind it.
-// What the phone's copy relies on is bound into its header: each month file's name and digest.
-// When the trash wipes words a month file holds (D-33), that file is sealed again from the database
-// under a new name; the old one is removed once a latest naming the new one is on disk, so the
-// phone's copy never names a file that is gone.
+// backup/log/ is a sealed copy of the timed lines in one run of storing numbers (sync design §5.5
+// step 6), so it is never opened again: when one is missing it is simply made again from the database.
+// A plain cursor on this device says which runs are in files (`ranges`) and where the lines the
+// automatic copy carries begin (`before`). Every line, one received late with an old time included, is
+// numbered after every line stored before it, so it never falls behind the cursor: it is in latest until
+// a later file takes it, and no file is ever sealed again for it. The cursor never compares plain times;
+// they only name a file and say when a month is over. What the phone's copy relies on is bound into its
+// header: each month file's name and digest. When the trash wipes words a month file holds (D-33), that
+// file is sealed again from the database under a new name; the old one is removed once a latest naming
+// the new one is on disk, so the phone's copy never names a file that is gone.
 
 export const LOG_DIR = 'backup/log';
-/** Device row: the cursor, as JSON. */
-export const LOG_ARCHIVE = 'log_archive';
 /** At most this many month files are sealed at one lock, so a lock always fits its time. */
 export const MONTHS_A_LOCK = 3;
 const TMP = 'tmp/month.dclog';
 const NAME = /^\d{4}-\d{2}(?:\.\d+)?\.dclog$/;
 
-export interface LogRange {
-  readonly name: string;
-  /** its lines are those with `from <= at < before` */
-  readonly from: number;
-  readonly before: number;
-  readonly sha256: string;
-}
-
-export interface LogCursor {
-  /** new at every restore, so a lock sealed before it can tell the record was replaced */
-  readonly gen: string;
-  /** lines with `at` before this are in month files; null: none are */
-  readonly before: number | null;
-  readonly ranges: readonly LogRange[];
-  /** listed files that still hold words a delete for good wiped: each is sealed again under a new name */
-  readonly rewrite: readonly string[];
-  /** files a rewrite replaced: removed once a latest naming their replacements is written */
-  readonly retired: readonly string[];
-  /** retired files whose removal failed: tried again after each latest written, never a reason to write one */
-  readonly unremoved: readonly string[];
-}
-
-export const NO_CURSOR: LogCursor = { gen: '', before: null, ranges: [], rewrite: [], retired: [], unremoved: [] };
-
-const names = (x: unknown): readonly string[] | undefined =>
-  x === undefined ? [] : Array.isArray(x) && x.every(s => typeof s === 'string') ? x : undefined;
-
-export function parseCursor(raw: unknown): LogCursor {
-  if (typeof raw !== 'string') return NO_CURSOR;
-  try {
-    const c = JSON.parse(raw) as Partial<LogCursor>;
-    const ranges = Array.isArray(c.ranges) && c.ranges.every(r => typeof r?.name === 'string' && typeof r.from === 'number' && typeof r.before === 'number' && typeof r.sha256 === 'string') ? c.ranges : undefined;
-    const rewrite = names(c.rewrite), retired = names(c.retired), unremoved = names(c.unremoved);
-    if (typeof c.gen !== 'string' || !(c.before === null || typeof c.before === 'number') || !ranges || !rewrite || !retired || !unremoved) return NO_CURSOR;
-    return { gen: c.gen, before: c.before, ranges, rewrite, retired, unremoved };
-  } catch {
-    return NO_CURSOR;
-  }
-}
-
-export const cursorValue = (c: LogCursor): string =>
-  JSON.stringify({ gen: c.gen, before: c.before, ranges: c.ranges, rewrite: c.rewrite, retired: c.retired, unremoved: c.unremoved });
-
 /** Files that may hold wiped words, so they are removed, never kept aside: waiting to be sealed again, replaced, or not yet removed. */
 const wordyFiles = (c: LogCursor): readonly string[] => [...c.rewrite, ...c.retired, ...c.unremoved];
 
-/** Inside a wipe's transaction: the listed month files holding a line at any of these times are to be sealed again. */
-export async function markRewrite(db: RecordDb, ats: readonly number[]): Promise<void> {
+/** Inside a wipe's transaction: the listed month files holding a line of any of these storing numbers are to be sealed again. */
+export async function markRewrite(db: RecordDb, seqs: readonly number[]): Promise<void> {
   const c = parseCursor((await db.device.get(LOG_ARCHIVE))?.value);
-  const add = c.ranges.filter(r => !c.rewrite.includes(r.name) && ats.some(at => r.from <= at && at < r.before)).map(r => r.name);
+  const add = c.ranges.filter(r => !c.rewrite.includes(r.name) && seqs.some(seq => r.from <= seq && seq < r.before)).map(r => r.name);
   if (add.length > 0) await db.device.put({ key: LOG_ARCHIVE, value: cursorValue({ ...c, rewrite: [...c.rewrite, ...add] }) });
 }
 
@@ -111,11 +71,20 @@ export const digestOf = async (bytes: Uint8Array): Promise<string> =>
 
 const byId = (a: ChangeRow, b: ChangeRow) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
+type Timed = ChangeRow & { readonly at: number; readonly seq: number };
+const isTimed = (l: ChangeRow): l is Timed => typeof l.at === 'number' && typeof l.seq === 'number';
+
+/** The timed lines of a run of storing numbers, as its file holds them. */
+async function linesOf(db: RecordDb, r: LogRange): Promise<ChangeRow[]> {
+  if (!(r.from < r.before)) return [];
+  return (await db.changes.where('seq').between(r.from, r.before, true, false).toArray()).filter(isTimed).sort(byId);
+}
+
 /**
  * At a lock that seals a snapshot: seals up to three month files (first any listed file that has gone,
- * then any that still holds wiped words, then the finished app months not yet in a file, oldest
- * first), and says where the snapshot's lines start and which files its header names, as they will be
- * once these are written.
+ * then any that still holds wiped words, then the lines stored before this app month's first line, in
+ * storing order, a file per month), and says where the snapshot's lines start (a storing number) and
+ * which files its header names, as they will be once these are written.
  */
 export async function sealMonths(db: RecordDb, session: Session, files: SnapshotFiles, now: number, options: BackupOptions, work: MonthWork): Promise<{ readonly from: number; readonly files: readonly LogFile[] }> {
   const raw = (await db.device.get(LOG_ARCHIVE))?.value;
@@ -130,12 +99,11 @@ export async function sealMonths(db: RecordDb, session: Session, files: Snapshot
   }
   let budget = MONTHS_A_LOCK;
   let ranges = new Map(base.ranges.map(r => [r.name, r]));
-  const linesOf = async (r: LogRange) => (await db.changes.where('at').between(r.from, r.before, true, false).toArray()).sort(byId);
-  let unbuilt = Infinity;                                   // the oldest listed range still missing after this lock
+  let unbuilt = Infinity;                                   // the first listed run still missing after this lock
   for (const r of base.ranges.filter(r => !names.has(r.name)).sort((a, b) => a.from - b.from)) {
     if (budget === 0) { unbuilt = Math.min(unbuilt, r.from); continue; }
     budget--;
-    const lines = await linesOf(r);
+    const lines = await linesOf(db, r);
     if (lines.length === 0) {
       ranges.delete(r.name);
       work.sealed.push({ kind: 'drop', replaces: r.name });
@@ -153,7 +121,7 @@ export async function sealMonths(db: RecordDb, session: Session, files: Snapshot
     const r = ranges.get(name);
     if (budget === 0 || !r || !names.has(name)) continue;  // one that has gone was just made again from the database
     budget--;
-    const lines = await linesOf(r);
+    const lines = await linesOf(db, r);
     if (lines.length === 0) {                               // the wiped words were all it held
       ranges.delete(name);
       work.sealed.push({ kind: 'drop', replaces: name });
@@ -166,36 +134,76 @@ export async function sealMonths(db: RecordDb, session: Session, files: Snapshot
     ranges = new Map([...ranges].map(([k, v]) => (k === name ? [fresh, range] : [k, v])));
     work.sealed.push({ range, bytes: sealed.bytes, kind: 'rewrite', replaces: name });
   }
-  // the finished months not yet in a file: under one day rule a later instant is never in an earlier
-  // month, so each month's end is found by a binary search, a dozen date lookups, not one per line
+  // the lines stored since the cursor, in storing order, filed while they come before this app month's first
   let before = base.before;
   const current = todayOf(now, session.lastWriteMs, session.model.settings).slice(0, 7);
   const monthOf = (at: number) => appDay(at, session.model.settings).slice(0, 7);
-  const first = await db.changes.where('at').aboveOrEqual(before ?? -Infinity).first();
-  if (budget > 0 && first?.at !== undefined && monthOf(first.at) < current) {
-    // whole rows, oldest first: reading only the keys is far slower in some stores
-    const since = await db.changes.where('at').aboveOrEqual(before ?? -Infinity).toArray();
-    for (let i = 0; budget > 0 && i < since.length && monthOf(since[i]?.at ?? 0) < current; budget--) {
-      const month = monthOf(since[i]?.at ?? 0);
-      let lo = i + 1, hi = since.length;                    // since[i..lo) are this month or earlier
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (monthOf(since[mid]?.at ?? 0) <= month) lo = mid + 1;
-        else hi = mid;
-      }
-      const group = since.slice(i, lo);
-      const name = freeName(month, taken);
+  const since = () => db.changes.where('seq').aboveOrEqual(before ?? -Infinity);
+  const first = budget > 0 ? await since().filter(isTimed).first() : undefined;
+  if (first !== undefined && isTimed(first) && monthOf(first.at) !== current) {
+    // whole rows, in storing order: reading only the keys is far slower in some stores
+    const timed = (await since().toArray()).filter(isTimed);
+    for (const group of monthGroups(timed, current, monthOf, budget)) {
+      const lines = timed.slice(group.start, group.end);
+      const head = lines[0], tail = lines[lines.length - 1];
+      if (!head || !tail) continue;
+      const name = freeName(group.month ?? monthOf(head.at), taken);
       taken.add(name);
-      const end = (group[group.length - 1]?.at ?? 0) + 1;
-      const sealed = await sealLines(db, session, group.sort(byId), options);
-      const range: LogRange = { name, from: since[i]?.at ?? 0, before: end, sha256: sealed.sha256 };
+      const sealed = await sealLines(db, session, [...lines].sort(byId), options);
+      const range: LogRange = { name, from: head.seq, before: tail.seq + 1, sha256: sealed.sha256 };
       ranges.set(name, range);
       work.sealed.push({ range, bytes: sealed.bytes, kind: 'archive' });
-      before = end;
-      i = lo;
+      before = range.before;
     }
   }
   return { from: Math.min(before ?? -Infinity, unbuilt), files: [...ranges.values()].map(r => ({ name: r.name, sha256: r.sha256 })) };
+}
+
+/** One file to seal: the timed lines `[start, end)` in storing order, named by `month` when it has one. */
+export interface MonthGroup {
+  readonly start: number;
+  readonly end: number;
+  readonly month: string | undefined;
+}
+
+/**
+ * The files to seal from timed lines in storing order: runs `[start, end)`, at most `budget` of them,
+ * ending before the first line of the current app month (that one and every line after it stay in
+ * latest). A line of a later month than its run's starts a new run; a line of an earlier month (one
+ * received late) joins the run it was stored in, and so does one dated after the current month (another
+ * device's clock running ahead), which neither names a file nor holds the archive back. A run is named by
+ * the latest month among its lines. Under one day rule a later instant is never in an earlier month, so
+ * each stretch whose times only go up (a device stamps its own lines in order) is cut by binary search: a
+ * few dozen date lookups, not one per line.
+ */
+export function monthGroups(timed: readonly { readonly at: number }[], current: string, monthOf: (at: number) => string, budget: number): MonthGroup[] {
+  const n = timed.length;
+  const rising = new Array<number>(n);                     // where the stretch from i whose times only go up ends
+  for (let i = n - 1; i >= 0; i--) rising[i] = i + 1 < n && (timed[i + 1]?.at ?? 0) >= (timed[i]?.at ?? 0) ? (rising[i + 1] ?? n) : i + 1;
+  const out: MonthGroup[] = [];
+  let open: { readonly start: number; month: string | undefined } | undefined;
+  let i = 0;
+  while (i < n) {
+    const month = monthOf(timed[i]?.at ?? 0);
+    if (month === current) break;
+    let lo = i + 1, hi = rising[i] ?? n;                     // timed[i..lo) are all of this month
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (monthOf(timed[mid]?.at ?? 0) <= month) lo = mid + 1;
+      else hi = mid;
+    }
+    if (month > current) open ??= { start: i, month: undefined };
+    else if (open && (open.month === undefined || month <= open.month)) open.month ??= month;
+    else {
+      if (open) out.push({ start: open.start, end: i, month: open.month });
+      open = undefined;
+      if (out.length >= budget) return out;
+      open = { start: i, month };
+    }
+    i = lo;
+  }
+  if (open && out.length < budget) out.push({ start: open.start, end: i, month: open.month });
+  return out;
 }
 
 /** `YYYY-MM.dclog`, or `YYYY-MM.2.dclog` and on when that name is taken (a clock that jumped, a changed day rule). */
@@ -216,7 +224,7 @@ async function sealLines(db: RecordDb, session: Session, lines: readonly ChangeR
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const header: BackupHeader = {
     // no time in the plain header: when each month was sealed would say when the app was first used that month
-    format: LOG_FORMAT, format_version: FORMAT_VERSION, schema_version: SCHEMA_VERSION, app_version: options.appVersion, exported_at: 0,
+    format: LOG_FORMAT, format_version: LOG_FORMAT_VERSION, schema_version: SCHEMA_VERSION, app_version: options.appVersion, exported_at: 0,
     vault_id: vault.vault_id, kid: vault.kid, generation: vault.generation, iv: toBase64url(iv),
     wrappers: { passphrase, recovery },
   };

@@ -12,6 +12,12 @@ export const FORMAT = 'daily-commit-backup';
 /** A month of change-log lines (backup/log/): the same frame and header, a body of lines only, never a record. */
 export const LOG_FORMAT = 'daily-commit-log';
 export const FORMAT_VERSION = 1;
+/**
+ * A month file's format. 1: the lines of one range of plain times. 2 (sync design §5.5 step 6): the timed
+ * lines of one run of this device's storing numbers, whatever their times, so one file may hold lines of
+ * any month. Both are read the same way: a restore takes each file's lines by id, never by their times.
+ */
+export const LOG_FORMAT_VERSION = 2;
 const TAG_BYTES = 16;
 const IV_BYTES = 12;
 
@@ -111,8 +117,9 @@ export function readFrame(file: Uint8Array, format: BackupHeader['format'] = FOR
   if (!isObject(h) || h.format !== format) throw damaged();
   const formatVersion = h.format_version, schemaVersion = h.schema_version;
   if (typeof formatVersion !== 'number' || typeof schemaVersion !== 'number') throw damaged();
-  if (formatVersion > FORMAT_VERSION || schemaVersion > SCHEMA_VERSION) throw new BackupError('newer-app');
-  if (formatVersion !== FORMAT_VERSION || !Number.isInteger(schemaVersion) || schemaVersion < 1) throw damaged();
+  const newest = format === LOG_FORMAT ? LOG_FORMAT_VERSION : FORMAT_VERSION;
+  if (formatVersion > newest || schemaVersion > SCHEMA_VERSION) throw new BackupError('newer-app');
+  if (!Number.isInteger(formatVersion) || formatVersion < 1 || !Number.isInteger(schemaVersion) || schemaVersion < 1) throw damaged();
   const w = h.wrappers;
   if (typeof h.app_version !== 'string' || typeof h.exported_at !== 'number' || typeof h.vault_id !== 'string'
     || typeof h.kid !== 'string' || typeof h.generation !== 'number'

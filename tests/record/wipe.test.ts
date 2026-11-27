@@ -103,7 +103,8 @@ test('the next lock\'s latest holds none of the wiped lines, and January\'s file
   const jan = await idsIn(m.store.get(`${LOG_DIR}/2026-01.2.dclog`), LOG_FORMAT);
   for (const id of words) assert.ok(!jan.includes(id));
   const range = (await cursorOf(db)).ranges[0];
-  assert.deepEqual(jan, await ids(db, l => range !== undefined && (l.at ?? 0) >= range.from && (l.at ?? 0) < range.before));
+  // a range is a run of storing numbers; its file holds the timed lines in it
+  assert.deepEqual(jan, await ids(db, l => range !== undefined && l.at !== undefined && (l.seq ?? 0) >= range.from && (l.seq ?? 0) < range.before));
   for (const id of words) assert.ok(!(await idsIn(m.store.get(LATEST))).includes(id));
   assert.deepEqual(readFrame(m.store.get(LATEST) ?? new Uint8Array()).header.log_files?.map(f => f.name), ['2026-01.2.dclog']);
   assert.deepEqual([...await recoverable(m)].sort(), await ids(db));
@@ -337,7 +338,7 @@ test('"replace everything" with a file still holding wiped words: the record get
 test('a wipe whose lines changed after they were read aborts the whole write', async () => {
   const { db } = await trashedPage();
   const before = await db.changes.count();
-  await assert.rejects(db.transaction('rw', [db.changes, db.device], () => wipeLines(db, [{ ref: PAGE, ids: ['CANARY-not-there'], ats: [], all: true }])), /the log changed/);
+  await assert.rejects(db.transaction('rw', [db.changes, db.device], () => wipeLines(db, [{ ref: PAGE, ids: ['CANARY-not-there'], seqs: [], all: true }])), /the log changed/);
   assert.equal(await db.changes.count(), before);
 });
 

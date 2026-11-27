@@ -207,7 +207,7 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
   const wipes: Wipe[] = [];
   for (const ref of wipedRefs) {
     const words = (await db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).toArray()).filter(l => l.w !== undefined);
-    if (words.length > 0) wipes.push({ ref, ids: words.map(l => l.id), ats: words.flatMap(l => (typeof l.at === 'number' ? [l.at] : [])), all: true });
+    if (words.length > 0) wipes.push({ ref, ids: words.map(l => l.id), seqs: words.flatMap(l => (typeof l.seq === 'number' ? [l.seq] : [])), all: true });
   }
 
   // the order clock follows every stored line, no further than a day past this device's wall clock

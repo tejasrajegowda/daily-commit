@@ -8,13 +8,13 @@ import type { SnapshotFiles } from '../files.ts';
 import { plainOf, rowId } from '../payload.ts';
 import { LOG_BASELINE, LOG_WIPE_CHECK, PENDING_RESTORE, wipedLeftovers } from '../changes.ts';
 import type { ChangeRow, VaultRow } from '../rows.ts';
-import { SEQ_NEXT, numberRestored } from '../seq.ts';
+import { SEQ_NEXT, numberJoined, numberRestored } from '../seq.ts';
 import { BODY_TABLES, gunzip, gzip, parseBody, readRaw, type StoredRows } from './body.ts';
 import { SAFETY, keepCopy } from './copies.ts';
 import { sealBackup, type SealedBackup } from './export.ts';
 import { LOG_FORMAT, readFrame, type BackupHeader, type LogFile } from './format.ts';
 import { LOG_ARCHIVE, LOG_DIR, NO_CURSOR, cursorValue, digestOf, moveStrays, parseCursor, parseMonth, removeWordy, type LogCursor, type LogRange } from './monthLog.ts';
-import { LATEST, writeSnapshot } from './snapshot.ts';
+import { LATEST, SNAPSHOT_SEQ, writeSnapshot } from './snapshot.ts';
 
 // Restore, in two phases. First everything is checked, outside any transaction: the file opens
 // with the secret, its header agrees with its vault, and every locked value inside opens under the
@@ -25,10 +25,15 @@ export interface CheckedBackup {
   readonly header: BackupHeader;
   /** the file's rows, its change log joined by the lines of every month file that checked out */
   readonly tables: StoredRows;
-  /** the month files joined, each as the range of lines it holds */
-  readonly joined: readonly LogRange[];
-  /** the oldest plain time among the file's own lines, if any has one */
-  readonly ownFrom: number | undefined;
+  /** the month files joined, in the order the header names them, each with the ids of the lines it holds */
+  readonly joined: readonly JoinedMonth[];
+}
+
+/** A month file joined to a restore: which lines it holds, by id, never by their times (log format 1 or 2). */
+export interface JoinedMonth {
+  readonly name: string;
+  readonly sha256: string;
+  readonly ids: ReadonlySet<string>;
 }
 
 /** A month file the backup's header names, read from this phone with a matching digest. */
@@ -103,7 +108,7 @@ export async function checkBackup(file: Uint8Array, secret: Secret, backupCipher
   const own = tables.changes as readonly ChangeRow[];
   const lines = [...own];
   const seen = new Set(lines.map(l => l.id));
-  const joined: LogRange[] = [];
+  const joined: JoinedMonth[] = [];
   for (const month of monthFiles) {
     try {
       const f = readFrame(month.bytes, LOG_FORMAT);
@@ -116,24 +121,12 @@ export async function checkBackup(file: Uint8Array, secret: Secret, backupCipher
         seen.add(row.id);
         lines.push(row);
       }
-      const span = spanOf(body);
-      if (span) joined.push({ name: month.name, from: span.from, before: span.to + 1, sha256: month.sha256 });
+      joined.push({ name: month.name, sha256: month.sha256, ids: new Set(body.map(row => row.id)) });
     } catch {
       // left out: the restore line counts it with the missing ones
     }
   }
-  return { header, tables: monthFiles.length === 0 ? tables : { ...tables, changes: lines }, joined, ownFrom: spanOf(own)?.from };
-}
-
-/** The oldest and newest plain time among some lines, if any has one. */
-function spanOf(lines: readonly ChangeRow[]): { readonly from: number; readonly to: number } | undefined {
-  let from: number | undefined, to: number | undefined;
-  for (const { at } of lines) {
-    if (typeof at !== 'number') continue;
-    if (from === undefined || at < from) from = at;
-    if (to === undefined || at > to) to = at;
-  }
-  return from === undefined || to === undefined ? undefined : { from, to };
+  return { header, tables: monthFiles.length === 0 ? tables : { ...tables, changes: lines }, joined };
 }
 
 /**
@@ -250,16 +243,24 @@ export async function restore(core: RecordCore, input: RestoreInput): Promise<Re
     ...(gone.size > 0 && { wiped_left_out: gone.size }),
   };
   // the cursor starts over with a new gen, so a lock sealed before this can't write its files after it.
-  // The phone's own copy keeps the month files it joined: the copy's own lines begin where they end;
-  // a joined file that held wiped words is sealed again at the first lock.
-  const lastJoined = checked.joined.reduce<number | null>((n, r) => (n === null || r.before > n ? r.before : n), null);
-  const holdsLeftover = (r: LogRange) => leftovers.some(l => typeof l.at === 'number' && r.from <= l.at && l.at < r.before);
-  const cursor: LogCursor = fromPhone
-    ? { ...NO_CURSOR, gen: core.newId(), before: checked.ownFrom ?? lastJoined, ranges: checked.joined, rewrite: checked.joined.filter(holdsLeftover).map(r => r.name) }
-    : { ...NO_CURSOR, gen: core.newId() };
+  // The phone's own copy keeps the month files it joined: their lines are numbered first, file by file,
+  // so each file's lines take one run of storing numbers, and the copy's own lines come after them all,
+  // whatever their times (a line received late included); a joined file that held wiped words is
+  // sealed again at the first lock. Any other restore numbers its lines as the backup gives them.
+  const upgraded = upgradeTables(tables, checked.header.schema_version, input.schemas);
+  const lines = upgraded.changes as readonly ChangeRow[];
+  let numbered: { readonly lines: readonly ChangeRow[]; readonly next: number };
+  let cursor: LogCursor = { ...NO_CURSOR, gen: core.newId() };
+  if (fromPhone && checked.joined.length > 0) {
+    const joined = numberJoined(lines, checked.joined.map(j => j.ids));
+    const ranges: LogRange[] = checked.joined.map((j, i) => ({ name: j.name, ...(joined.spans[i] ?? { from: 0, before: 0 }), sha256: j.sha256 }));
+    const rewrite = checked.joined.filter(j => leftovers.some(l => j.ids.has(l.id))).map(j => j.name);
+    cursor = { ...cursor, before: joined.rest, ranges, rewrite };
+    numbered = joined;
+  } else numbered = numberRestored(lines);
   return core.serial(async () => {
     const old = parseCursor((await core.db.device.get(LOG_ARCHIVE))?.value);
-    const result = await replaceAll(core, checked.header, upgradeTables(tables, checked.header.schema_version, input.schemas), replace !== undefined, detail, cursor);
+    const result = await replaceAll(core, checked.header, { ...upgraded, changes: numbered.lines }, numbered.next, replace !== undefined, detail, cursor);
     if (result.kind !== 'Restored') return result;
     // every other month file belongs to the record that was replaced: those that may hold wiped words are
     // removed, the rest moved aside for 7 days
@@ -301,27 +302,29 @@ async function becomeLatest(files: SnapshotFiles, file: Uint8Array): Promise<voi
   }
 }
 
-/** Phase 2: one transaction that clears and adds. A failed add is never caught, so it undoes everything. */
-async function replaceAll(core: RecordCore, header: BackupHeader, tables: StoredRows, replacing: boolean, detail: Readonly<Record<string, number>>, cursor: LogCursor): Promise<RestoreResult> {
+/**
+ * Phase 2: one transaction that clears and adds. A failed add is never caught, so it undoes everything.
+ * The lines come numbered; `seqNext` is the counter past them.
+ */
+async function replaceAll(core: RecordCore, header: BackupHeader, stored: StoredRows, seqNext: number, replacing: boolean, detail: Readonly<Record<string, number>>, cursor: LogCursor): Promise<RestoreResult> {
   const { db } = core;
   const deviceId = core.newId();
   // the registers are derived from the log they replace: they go with it, and are rebuilt from the new one
   const cleared = [...BODY_TABLES, 'wrappers', 'migrations', 'registers'] as const;
-  // the lines keep the numbers the backup gives them, or are numbered afresh in storing order; the counter goes past them
-  const numbered = numberRestored(tables.changes as readonly ChangeRow[]);
-  const stored: StoredRows = { ...tables, changes: numbered.lines };
   try {
     return await db.transaction('rw', [...cleared, 'device'].map(t => db.table(t)), async (): Promise<RestoreResult> => {
       const now = await db.vault.get('main');
       if (now && !replacing) return { kind: 'HasData', otherVault: now.vault_id !== header.vault_id };
       for (const t of cleared) await db.table(t).clear();
       for (const t of BODY_TABLES) await db.table(t).bulkAdd([...stored[t]]);
-      await db.device.put({ key: SEQ_NEXT, value: numbered.next });
+      await db.device.put({ key: SEQ_NEXT, value: seqNext });
+      // the lines are numbered afresh: the next lock seals a snapshot whatever was sealed before
+      await db.device.delete(SNAPSHOT_SEQ);
       await db.wrappers.bulkAdd([header.wrappers.passphrase, header.wrappers.recovery]);
       if (!(await db.device.get('device_id'))) await db.device.add({ key: 'device_id', value: deviceId });
       // restore runs locked, with no key to seal a line with: a plain marker waits for the next unlock,
       // and the baseline runs again for any row the file brought without a line (design §2.3)
-      const rows = BODY_TABLES.reduce((n, t) => n + tables[t].length, 0);
+      const rows = BODY_TABLES.reduce((n, t) => n + stored[t].length, 0);
       await db.device.put({ key: PENDING_RESTORE, value: JSON.stringify({ schema_version: header.schema_version, rows, ...detail }) });
       await db.device.put({ key: LOG_BASELINE, value: '' });
       await db.device.put({ key: LOG_WIPE_CHECK, value: '' });

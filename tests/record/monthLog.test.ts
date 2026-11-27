@@ -1,20 +1,26 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import fc from 'fast-check';
 import { BackupError } from '../../src/vault/cipher.ts';
 import { OWN_LAST_AT, openRecord, type RecordCore } from '../../src/record/core.ts';
 import type { RecordDb } from '../../src/record/db.ts';
+import type { ChangeRow } from '../../src/record/rows.ts';
+import { jsonBytes, parseJsonBytes } from '../../src/record/bytes.ts';
 import { CHANGE_LINE_VERSION, openLine, sealLine } from '../../src/record/changes.ts';
 import { closeSession, openSession } from '../../src/record/ops/session.ts';
 import { setSetting } from '../../src/record/ops/settings.ts';
+import { createHabit } from '../../src/record/ops/habits.ts';
 import { saveEntry, trashEntry } from '../../src/record/ops/words.ts';
+import { gunzip, gzip } from '../../src/record/backup/body.ts';
 import { REPLACED } from '../../src/record/backup/copies.ts';
 import { exportBackup } from '../../src/record/backup/export.ts';
-import { LOG_FORMAT, readFrame } from '../../src/record/backup/format.ts';
-import { LOG_ARCHIVE, LOG_DIR, MONTHS_A_LOCK, NO_CURSOR, digestOf } from '../../src/record/backup/monthLog.ts';
+import { FORMAT, LOG_FORMAT, LOG_FORMAT_VERSION, frame, readFrame, type BackupHeader } from '../../src/record/backup/format.ts';
+import { LOG_ARCHIVE, LOG_DIR, MONTHS_A_LOCK, NO_CURSOR, digestOf, parseCursor, type LogRange } from '../../src/record/backup/monthLog.ts';
 import { restore } from '../../src/record/backup/restore.ts';
 import { LATEST } from '../../src/record/backup/snapshot.ts';
-import { filledRecord, freshDb } from './helpers.ts';
+import { filledRecord, freshDb, openedRecord } from './helpers.ts';
 import { PASS, changer, close, cursorOf, ids, idsIn, monthFiles, never, recoverable, reopen } from './logFiles.ts';
 import { memoryFiles } from './memoryFiles.ts';
 import { stubBackup } from './stubBackup.ts';
@@ -248,7 +254,10 @@ test('restoring the phone\'s own copy joins the month files it names, keeps them
   assert.equal([...m.store.keys()].filter(k => k.startsWith(`${REPLACED}/`)).length, 1);
   const cursor = await cursorOf(b);
   assert.deepEqual(cursor.ranges.map(r => r.name), ['2026-01.dclog', '2026-02.dclog']);
-  assert.ok(cursor.before !== null && cursor.before >= MAR_STARTS - 86_400_000);
+  await rangesMatchFiles(b, m);
+  // the lines before the cursor are exactly the files' lines; the copy's own come after them
+  const filed = new Set([...await idsIn(m.store.get(JAN), LOG_FORMAT), ...await idsIn(m.store.get(FEB), LOG_FORMAT)]);
+  assert.deepEqual(await ids(b, l => (l.seq ?? 0) < (cursor.before ?? 0)), [...filed].sort());
   const lines = await restoreLines(b, bCore);
   assert.deepEqual(lines.filter(l => l.kind === 'restore').map(l => [l.detail?.months, l.detail?.months_missing]), [[2, 0]]);
   // the next lock carries on: no month filed again, latest small
@@ -294,6 +303,173 @@ test('a month file is never taken for a backup, nor a backup for a month file', 
   assert.throws(() => readFrame(m.store.get(JAN) ?? new Uint8Array()), damaged);
   assert.throws(() => readFrame(m.store.get(LATEST) ?? new Uint8Array(), LOG_FORMAT), damaged);
   assert.equal(readFrame(m.store.get(JAN) ?? new Uint8Array(), LOG_FORMAT).header.exported_at, 0);   // no time in a month file's plain header
+});
+
+// The archive by storing sequence (sync design §5.5 step 6, F8): a line received from another device can
+// carry any time, one inside a month already sealed included. It is stored after every line before it, so
+// it is in latest until it is filed, and nothing already sealed is sealed again.
+
+/** Another device of the same vault, its clock at `iso`: the lines one new habit of its makes, as they travel. */
+async function linesFrom(iso: string, id: string): Promise<{ readonly rows: ChangeRow[]; readonly device: string }> {
+  const d = await openedRecord(iso);
+  const from = (await d.db.changes.orderBy('seq').last())?.seq ?? 0;
+  const made = await createHabit(d.core, { id, name: 'CANARY-TEST read', kind: 'tri', days: [0, 1, 2, 3, 4, 5, 6], asked: 'evening', target: {}, tier: 'log' });
+  assert.equal(made.kind, 'Saved');
+  const rows = (await d.db.changes.toArray()).filter(r => (r.seq ?? 0) > from).sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0));
+  return { rows: rows.map(({ seq: _seq, ...row }) => row), device: d.core.session?.deviceId ?? '' };
+}
+
+/** Applies received lines on an open record; every one must be stored. */
+async function receive(core: RecordCore, from: { readonly rows: readonly ChangeRow[]; readonly device: string }): Promise<void> {
+  const result = await core.apply(from.rows, { originOf: () => ({ wordsOn: true }), expect: { kind: 'relay' }, originDevice: from.device });
+  assert.equal(result.kind, 'Saved');
+  if (result.kind === 'Saved') assert.deepEqual(result.value, { kind: 'applied', stored: from.rows.length, skipped: 0, refused: 0 });
+}
+
+/** The timed lines whose storing number lies in a cursor range: what the range says its file holds. */
+const inRange = async (db: RecordDb, r: LogRange) =>
+  ids(db, l => l.at !== undefined && l.seq !== undefined && r.from <= l.seq && l.seq < r.before);
+
+/** Each listed range holds exactly the lines of its file (the ones still stored: a wipe takes some away). */
+async function rangesMatchFiles(db: RecordDb, m: ReturnType<typeof memoryFiles>): Promise<void> {
+  const stored = new Set(await ids(db));
+  for (const r of (await cursorOf(db)).ranges) {
+    const held = (await idsIn(m.store.get(`${LOG_DIR}/${r.name}`), LOG_FORMAT)).filter(id => stored.has(id));
+    assert.deepEqual(await inRange(db, r), held, `${r.name} and its range`);
+  }
+}
+
+test('lines received with times inside a month already sealed: the next lock\'s latest holds them though nothing changed here, no month file is sealed again, and the next month\'s file takes them', async () => {
+  const { core, db, clock, m, change } = await intoFebruary();
+  assert.equal(await close(core, m), 'written');              // January filed
+  const jan = m.store.get(JAN);
+  const late = await linesFrom('2026-01-03T10:00:00Z', 'h-late');         // offline since January
+  const ahead = await linesFrom('2026-09-10T10:00:00Z', 'h-ahead');       // a device whose clock runs months ahead
+  await reopen(core);
+  await receive(core, late);
+  await receive(core, ahead);
+  assert.equal(core.session?.changed, false);
+  const received = [...late.rows, ...ahead.rows].map(r => r.id).sort();
+  m.log.length = 0;
+  assert.equal(await close(core, m), 'written', 'received lines alone make a new latest');
+  assert.deepEqual(m.log.filter(c => c.includes('.dclog') && !c.startsWith('list')), [], 'nothing is sealed again');
+  assert.deepEqual(m.store.get(JAN), jan);
+  const latest = new Set(await idsIn(m.store.get(LATEST)));
+  for (const id of received) assert.ok(latest.has(id), `received line ${id} is in latest`);
+  assert.deepEqual([...await recoverable(m)].sort(), await ids(db));
+  await rangesMatchFiles(db, m);
+  // a lock with nothing new after them writes nothing
+  await reopen(core);
+  assert.equal(await close(core, m), 'unchanged');
+  // in March, February's file takes them: they were stored in February, whatever their own times
+  clock.set('2026-03-03T10:00:00Z');
+  await change();
+  assert.equal(await close(core, m), 'written');
+  assert.deepEqual(m.store.get(JAN), jan);
+  assert.deepEqual(monthFiles(m), [JAN, FEB]);
+  const feb = new Set(await idsIn(m.store.get(FEB), LOG_FORMAT));
+  for (const id of received) assert.ok(feb.has(id), `received line ${id} is in February's file`);
+  const after = new Set(await idsIn(m.store.get(LATEST)));
+  for (const id of received) assert.ok(!after.has(id), `received line ${id} left latest once filed`);
+  assert.deepEqual([...await recoverable(m)].sort(), await ids(db));
+  await rangesMatchFiles(db, m);
+});
+
+test('restoring the phone\'s copy after received lines: each file\'s lines take one run of storing numbers, every other line comes after them, and the next lock files nothing again', async () => {
+  const { core, db, clock, m } = await intoFebruary();
+  assert.equal(await close(core, m), 'written');
+  await reopen(core);
+  await receive(core, await linesFrom('2026-01-03T10:00:00Z', 'h-late'));
+  assert.equal(await close(core, m), 'written');
+  const b = freshDb();
+  const bCore = openRecord({ db: b, now: clock.now });
+  assert.deepEqual(await restore(bCore, { file: m.store.get(LATEST) ?? new Uint8Array(), secret: PASS, backupCipher: guardedBackup(stubBackup()), log: { files: m.files, months: true } }), { kind: 'Restored' });
+  assert.deepEqual(await ids(b), await ids(db));
+  const cursor = await cursorOf(b);
+  assert.deepEqual(cursor.ranges.map(r => r.name), ['2026-01.dclog']);
+  await rangesMatchFiles(b, m);
+  const janIds = new Set(await idsIn(m.store.get(JAN), LOG_FORMAT));
+  for (const l of await b.changes.toArray()) {
+    assert.ok(typeof l.seq === 'number');
+    assert.equal(janIds.has(l.id), (l.seq ?? 0) < (cursor.before ?? 0), `${l.id}: in January's file exactly when before the cursor`);
+  }
+  await restoreLines(b, bCore);
+  m.log.length = 0;
+  assert.equal(await close(bCore, m), 'written');
+  assert.deepEqual(m.log.filter(c => c.includes('.dclog') && !c.startsWith('list')), []);
+  assert.deepEqual([...await recoverable(m)].sort(), await ids(b));
+});
+
+/** Opens a month file or a backup with the stand-in, lets a test change its lines and header, and seals it again. */
+async function resealed(file: Uint8Array | undefined, format: BackupHeader['format'], edit: (lines: Record<string, unknown>[], header: Record<string, unknown>) => void): Promise<Uint8Array> {
+  if (!file) throw new Error('no such file');
+  const f = readFrame(file, format);
+  const opened = await stubBackup().openBody(f.headerBytes, f.iv, f.ct, f.header.wrappers, PASS);
+  const body = structuredClone(parseJsonBytes(await gunzip(opened.body))) as { changes?: Record<string, unknown>[]; tables?: { changes: Record<string, unknown>[] } };
+  const header = structuredClone(f.header) as unknown as Record<string, unknown>;
+  edit(body.changes ?? body.tables?.changes ?? [], header);
+  const head = jsonBytes(header);
+  return frame(head, await stubBackup().sealBody(await gzip(jsonBytes(body)), head, f.iv));
+}
+
+test('a phone\'s copy made before the archive went by storing number (its month files of format 1, no line numbered) restores: every line numbered, file by file, and the next lock files nothing again', async () => {
+  const { db, clock, m } = await intoMarch();
+  const all = await ids(db);
+  const strip = (lines: Record<string, unknown>[]) => { for (const l of lines) delete l.seq; };
+  const named: { name: string; sha256: string }[] = [];
+  for (const path of [JAN, FEB]) {
+    const old = await resealed(m.store.get(path), LOG_FORMAT, (lines, header) => { strip(lines); header.format_version = 1; header.schema_version = 2; });
+    m.store.set(path, old);
+    named.push({ name: path.slice(LOG_DIR.length + 1), sha256: await digestOf(old) });
+  }
+  const latest = await resealed(m.store.get(LATEST), FORMAT, (lines, header) => { strip(lines); header.schema_version = 2; header.log_files = named; });
+  assert.equal(readFrame(m.store.get(JAN) ?? new Uint8Array(), LOG_FORMAT).header.format_version, 1);
+  const b = freshDb();
+  const bCore = openRecord({ db: b, now: clock.now });
+  assert.deepEqual(await restore(bCore, { file: latest, secret: PASS, backupCipher: guardedBackup(stubBackup()), log: { files: m.files, months: true } }), { kind: 'Restored' });
+  assert.deepEqual(await ids(b), all);
+  assert.deepEqual((await b.changes.toArray()).map(l => l.seq).sort((x, y) => (x ?? 0) - (y ?? 0)), all.map((_, i) => i + 1));
+  assert.deepEqual((await cursorOf(b)).ranges.map(r => r.name), ['2026-01.dclog', '2026-02.dclog']);
+  await rangesMatchFiles(b, m);
+  await restoreLines(b, bCore);
+  m.log.length = 0;
+  assert.equal(await close(bCore, m), 'written');
+  assert.deepEqual(m.log.filter(c => c.includes('.dclog') && !c.startsWith('list')), []);
+  assert.deepEqual([...await recoverable(m)].sort(), await ids(b));
+});
+
+test('month files are sealed as log format 2; format 1 still reads, a later one needs a newer app', async () => {
+  const { core, m } = await intoFebruary();
+  await close(core, m);
+  assert.equal(LOG_FORMAT_VERSION, 2);
+  assert.equal(readFrame(m.store.get(JAN) ?? new Uint8Array(), LOG_FORMAT).header.format_version, 2);
+  const at = async (v: number) => resealed(m.store.get(JAN), LOG_FORMAT, (_, header) => { header.format_version = v; });
+  assert.equal(readFrame(await at(1), LOG_FORMAT).header.format_version, 1);
+  const later = await at(3);
+  assert.throws(() => readFrame(later, LOG_FORMAT), (e: unknown) => e instanceof BackupError && e.reason === 'newer-app');
+  // a backup's own format is unchanged: version 1
+  assert.equal(readFrame(m.store.get(LATEST) ?? new Uint8Array()).header.format_version, 1);
+});
+
+test('a cursor kept by plain time, found after the upgrade, is not trusted: no range kept, every file it named replaced once a latest no longer names it, and every line still recoverable', async () => {
+  const old = { gen: 'g-old', before: MAR_STARTS, ranges: [{ name: '2026-01.dclog', from: 0, before: FEB_STARTS, sha256: 'x' }, { name: '2026-02.dclog', from: FEB_STARTS, before: MAR_STARTS, sha256: 'y' }], rewrite: ['2026-02.dclog'], retired: [], unremoved: ['2025-12.dclog'] };
+  assert.deepEqual(parseCursor(JSON.stringify(old)), { gen: 'g-old', before: null, ranges: [], rewrite: [], retired: ['2026-01.dclog', '2026-02.dclog', '2025-12.dclog'], unremoved: [] });
+  const { core, db, m, change } = await intoMarch();
+  const kept = await cursorOf(db);
+  await db.device.put({ key: LOG_ARCHIVE, value: JSON.stringify({ ...old, ranges: kept.ranges.map((r, i) => ({ ...r, from: i === 0 ? 0 : FEB_STARTS, before: i === 0 ? FEB_STARTS : MAR_STARTS })), unremoved: [] }) });
+  await change();
+  assert.equal(await close(core, m), 'written');
+  assert.deepEqual(monthFiles(m), ['2026-01.2.dclog', '2026-02.2.dclog'].map(n => `${LOG_DIR}/${n}`));
+  assert.deepEqual([...await recoverable(m)].sort(), await ids(db));
+  await rangesMatchFiles(db, m);
+});
+
+test('the cursor and the copy\'s cut never read the plain-time index: the archive goes by storing number only', () => {
+  for (const name of ['monthLog.ts', 'cursor.ts', 'export.ts', 'snapshot.ts', 'restore.ts']) {
+    const src = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'record', 'backup', name), 'utf8');
+    assert.ok(!/where\(\s*['"]at['"]\s*\)/.test(src), `${name} reads lines by plain time`);
+    assert.ok(!/orderBy\(\s*['"]at['"]\s*\)/.test(src), `${name} orders lines by plain time`);
+  }
 });
 
 const FAILS = ['', 'write tmp/month.dclog', 'rename tmp/month.dclog', 'write tmp/snapshot.dcbak', 'rename tmp/snapshot.dcbak', 'remove backup/log'] as const;
