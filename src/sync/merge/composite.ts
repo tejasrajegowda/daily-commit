@@ -11,7 +11,10 @@ import { newestHead, type Register, type Version } from './register.ts';
 // every device holding the same versions shows the same unit.
 
 /** The members of a habit's day, as the observations table names them. */
-export const HABIT_DAY_FIELDS = ['value', 'planned', 'in_advance', 'marked_on', 'keeps_run', 'logged_at', 'kind'] as const;
+// `keeps_run` is not a member (review R1 M3): it is bookkeeping, the saving device's judgement, never read by the
+// count; as a member, a carry (`keeps_run` → true) would be a whole "planned" version able to bring back a plan
+// another device took back (F11). It merges as its own field.
+export const HABIT_DAY_FIELDS = ['value', 'planned', 'in_advance', 'marked_on', 'logged_at', 'kind'] as const;
 /** The members of a day's rest state, as the days table names them. */
 export const REST_STATE_FIELDS = ['rest_day', 'rest_in_advance', 'rest_marked_on'] as const;
 
@@ -21,7 +24,6 @@ export interface HabitDayState {
   readonly planned?: string;
   readonly in_advance?: boolean;
   readonly marked_on?: string;
-  readonly keeps_run?: boolean;
   readonly logged_at?: number;
   readonly kind?: string;
   readonly alive: boolean;

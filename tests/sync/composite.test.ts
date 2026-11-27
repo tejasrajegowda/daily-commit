@@ -48,14 +48,14 @@ function onlyResult<V, R>(versions: readonly Version<V>[], resolveIt: (reg: Regi
 const did: HabitDayState = { kind: 'tri', value: 'did', logged_at: WALL, alive: true };
 const partly: HabitDayState = { kind: 'tri', value: 'partly', logged_at: WALL + 7, alive: true };
 const advanceNotToday: HabitDayState = {
-  kind: 'tri', planned: 'travelling', in_advance: true, marked_on: '2026-01-03', keeps_run: true, logged_at: WALL - DAY, alive: true,
+  kind: 'tri', planned: 'travelling', in_advance: true, marked_on: '2026-01-03', logged_at: WALL - DAY, alive: true,
 };
-const sameDayNotToday: HabitDayState = { kind: 'tri', planned: 'unwell', in_advance: false, marked_on: '2026-01-05', keeps_run: false, logged_at: WALL, alive: true };
+const sameDayNotToday: HabitDayState = { kind: 'tri', planned: 'unwell', in_advance: false, marked_on: '2026-01-05', logged_at: WALL, alive: true };
 const clearOfLog: HabitDayState = { alive: false, cleared: 'log' };
 const unplan: HabitDayState = { alive: false, cleared: 'plan' };
 
 test('the unit\'s members are the ones the rules table names', () => {
-  assert.deepEqual([...HABIT_DAY_FIELDS].sort(), ['in_advance', 'keeps_run', 'kind', 'logged_at', 'marked_on', 'planned', 'value']);
+  assert.deepEqual([...HABIT_DAY_FIELDS].sort(), ['in_advance', 'kind', 'logged_at', 'marked_on', 'planned', 'value']);
   assert.deepEqual([...REST_STATE_FIELDS].sort(), ['rest_day', 'rest_in_advance', 'rest_marked_on']);
   assert.equal(COMPOSITE_FIELDS.habitDay, HABIT_DAY_FIELDS);
   assert.equal(COMPOSITE_FIELDS.restState, REST_STATE_FIELDS);
@@ -249,7 +249,7 @@ const head = (kind: HabitKind): fc.Arbitrary<HabitDayState> => fc.oneof(
     .map(r => ({ kind, value: r.value, logged_at: WALL + r.logged_at, alive: true })),
   fc.record({
     planned: fc.constantFrom(...REASONS), in_advance: fc.boolean(), marked_on: fc.constantFrom('2026-01-01', '2026-01-03', '2026-01-05'),
-    keeps_run: fc.boolean(), logged_at: fc.integer({ min: 0, max: 9 * DAY }),
+    logged_at: fc.integer({ min: 0, max: 9 * DAY }),
   }).map(r => ({ kind, ...r, logged_at: WALL + r.logged_at, alive: true })),
   fc.constant<HabitDayState>({ alive: false, cleared: 'log' }),
   fc.constant<HabitDayState>({ alive: false, cleared: 'plan' }),

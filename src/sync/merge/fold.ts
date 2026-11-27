@@ -210,6 +210,8 @@ export function shownRow(table: MergeTable, row: RowState): {
     if (name === HABIT_DAY) unitAlive = unit.alive;
     for (const [f, value] of Object.entries(unit)) if (f !== 'alive' && value !== undefined) fields[f] = value;
   }
+  // whether a plan keeps its run belongs to a plan: it shows only while the habit's day shows one
+  if (table === 'observations' && fields.planned === undefined) delete fields.keeps_run;
   // a private reminder keeps its text under the words key only (§5.4): a record-key text edit made concurrently with
   // the switch to private (reminder text is ruled lww, so it may be the newest head) never shows while it is private
   if (table === 'cues' && fields.private === true) delete fields.text;

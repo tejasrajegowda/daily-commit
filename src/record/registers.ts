@@ -100,7 +100,20 @@ export interface FoldItem {
  * can't read, says nothing here, as at unlock.
  */
 export function foldInOrder(items: readonly FoldItem[]): Halves {
-  const placed: { readonly item: FoldItem; readonly at: { t: number; c: number }; readonly device: string }[] = [];
+  let halves: Halves = {};
+  for (const item of inMadeOrder(items)) {
+    try {
+      halves = foldInto(halves, item.line, item.id, item.slot);
+    } catch {
+      // a line the merge can't apply is left out of what it holds
+    }
+  }
+  return halves;
+}
+
+/** Lines in the order they were made: by (clock, device), then line id; a line whose order fields make no sense is left out. */
+export function inMadeOrder<T extends FoldItem>(items: readonly T[]): T[] {
+  const placed: { readonly item: T; readonly at: { t: number; c: number }; readonly device: string }[] = [];
   for (const item of items) {
     try {
       const stamp = stampOf(item.line);
@@ -110,15 +123,7 @@ export function foldInOrder(items: readonly FoldItem[]): Halves {
     }
   }
   placed.sort((a, b) => compareAt(a.at, a.device, b.at, b.device) || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
-  let halves: Halves = {};
-  for (const { item } of placed) {
-    try {
-      halves = foldInto(halves, item.line, item.id, item.slot);
-    } catch {
-      // a line the merge can't apply is left out of what it holds
-    }
-  }
-  return halves;
+  return placed.map(p => p.item);
 }
 
 /**

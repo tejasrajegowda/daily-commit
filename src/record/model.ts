@@ -1,7 +1,7 @@
 import type { ClockMinute, DayMinute, Habit, HabitKind, LocalDate, Observation } from '../rules/types.ts';
 import type { Cue } from '../rules/cues.ts';
 import type { DayShapes } from '../rules/dayLine.ts';
-import type { CountWrite } from '../rules/counted.ts';
+import type { StoredLine } from './changes.ts';
 
 // The record as the app works with it once unlocked: the rules' own shapes and units, plus the
 // words and bookkeeping the rules never see. Held in memory only while unlocked.
@@ -106,8 +106,9 @@ export interface Model {
   readonly cues: Map<string, CueRecord>;
   readonly reviews: Map<string, ReviewRecord>;
   /**
-   * The marks and take-backs the change log holds, for working out counted days (record/counted.ts); read at
-   * unlock and added to by each local write. Absent on a record built in memory, whose marks count as stored.
+   * The change log's record-key lines about habits, observations and days, for working out counted days
+   * (record/counted.ts); read at unlock and added to by each local write and each received batch. Absent on a
+   * record built in memory, whose marks count as stored.
    */
-  readonly countLog?: CountWrite[];
+  readonly countLog?: StoredLine[];
 }

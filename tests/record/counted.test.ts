@@ -8,7 +8,7 @@ import { openSession } from '../../src/record/ops/session.ts';
 import { restMarks } from '../../src/record/mapping.ts';
 import { rulesInput } from '../../src/record/read.ts';
 import { countWrites, planKeepsRun, reopenCounts, restDayCounts } from '../../src/record/counted.ts';
-import type { ChangeLine } from '../../src/record/changes.ts';
+import type { ChangeLine, StoredLine } from '../../src/record/changes.ts';
 import type { Model } from '../../src/record/model.ts';
 import { isAsked } from '../../src/rules/state.ts';
 import { countedDays } from '../../src/rules/counted.ts';
@@ -169,15 +169,16 @@ test('the log read at unlock gives the same counted days as the live log', async
   await createHabit(core, habit());
   await planDay(core, { date: '2026-01-10', restDay: true, plans: [{ habitId: 'h-walk', reason: 'chose' }] });
   await planDay(core, { date: '2026-01-12', plans: [{ habitId: 'h-walk', reason: 'meeting' }] });
-  const live = [...countedDays(core.session!.model.countLog ?? [])].sort();
+  const live = [...countedDays(countWrites(core.session!.model.countLog ?? []))].sort();
   const model = await reopen(core);
-  assert.deepEqual([...countedDays(model.countLog ?? [])].sort(), live);
+  assert.deepEqual([...countedDays(countWrites(model.countLog ?? []))].sort(), live);
   assert.deepEqual(live, ['2026-01-10', '2026-01-12']);
 });
 
 test('lines become count events: a plan, a carry, a take-back by a value, a rest day and its take-back, a habit\'s days', () => {
-  const at = (t: number, device = 'phone') => ({ v: 1 as const, changed_at: t, device });
-  const lines: ChangeLine[] = [
+  let n = 0;
+  const at = (t: number, device = 'phone') => ({ v: 1 as const, changed_at: t, device, id: `line-${++n}` });
+  const lines: StoredLine[] = [
     { ...at(1), kind: 'create', ref: 'habits|h-walk', table: 'habits', field_changes: { periods: { new: [{ from: '2026-01-01' }] }, schedule: { new: [{ from: '2026-01-01', days: [0, 1, 2, 3, 4, 5, 6], asked: 'evening' }] }, order: { new: 0 } } },
     { ...at(2), kind: 'create', ref: 'observations|h-walk|2026-01-12', table: 'observations', field_changes: { planned: { new: 'chose' }, in_advance: { new: true }, keeps_run: { new: false } } },
     { ...at(3), kind: 'update', ref: 'observations|h-walk|2026-01-12', table: 'observations', field_changes: { keeps_run: { old: false, new: true } } },

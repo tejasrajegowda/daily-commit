@@ -62,13 +62,13 @@ test('the other kinds sit where §5.3 puts them', () => {
 
 test('the composite registers hold the fields whose rule names them, and each field names its register', () => {
   assert.deepEqual([...COMPOSITE_FIELDS.habitDay].sort(),
-    ['in_advance', 'keeps_run', 'kind', 'logged_at', 'marked_on', 'planned', 'value']);
+    ['in_advance', 'kind', 'logged_at', 'marked_on', 'planned', 'value']);
   assert.deepEqual([...COMPOSITE_FIELDS.restState].sort(), ['rest_day', 'rest_in_advance', 'rest_marked_on']);
   const ruled = (kind: RuleKind) => MERGE_TABLES.flatMap(t => Object.entries(FIELD_RULES[t]).filter(([, k]) => k === kind).map(([f]) => f));
   assert.deepEqual(ruled('habitDay').sort(), [...COMPOSITE_FIELDS.habitDay].sort());
   assert.deepEqual(ruled('restState').sort(), [...COMPOSITE_FIELDS.restState].sort());
   assert.equal(registerOf('observations', 'value'), '_habitDay');
-  assert.equal(registerOf('observations', 'keeps_run'), '_habitDay');
+  assert.equal(registerOf('observations', 'keeps_run'), 'keeps_run', 'bookkeeping merges on its own (review R1 M3)');
   assert.equal(registerOf('days', 'rest_marked_on'), '_restState');
   assert.equal(registerOf('days', 'intent'), 'intent');
   assert.equal(registerOf('days', 'reopened_count'), undefined, 'a derived field has no register');

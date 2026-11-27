@@ -38,7 +38,7 @@ export const FIELD_RULES: Readonly<Record<MergeTable, Readonly<Record<string, Ru
   },
   observations: {
     kind: 'habitDay', value: 'habitDay', planned: 'habitDay', logged_at: 'habitDay', in_advance: 'habitDay',
-    marked_on: 'habitDay', keeps_run: 'habitDay', is_backfill: 'lww', edited_after_close: 'lww',
+    marked_on: 'habitDay', keeps_run: 'lww', is_backfill: 'lww', edited_after_close: 'lww',
   },
   days: {
     closed_at: 'lww', lights_out: 'lww', rest_day: 'restState', rest_in_advance: 'restState', rest_marked_on: 'restState',

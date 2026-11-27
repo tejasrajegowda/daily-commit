@@ -245,7 +245,7 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
   const outcome: ApplyOutcome = stop
     ? { kind: 'stopped', stop, stored, skipped, refused }
     : { kind: 'applied', stored, skipped, refused };
-  const counted = keep.filter(t => t.slot === 'r').map(t => t.line);
+  const counted = keep.filter(t => t.slot === 'r').map(t => ({ ...t.line, id: t.row.id }));
   return {
     lines: keep.map(t => t.row),
     puts,
@@ -255,7 +255,7 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
     outcome,
     apply: model => {
       for (const b of built) followRow(model, b);
-      // received marks join the count, which replays them in clock order with this device's own (D-40a)
+      // received lines join the count, which folds each row's lines in clock order with this device's own (D-40a)
       noteLines(model, counted);
     },
   };

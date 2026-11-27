@@ -9,7 +9,7 @@ import { uuidv7 } from './ids.ts';
 import { changeRows, openLine, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
 import type { ChangeRow } from './rows.ts';
 import { storeLines } from './seq.ts';
-import type { ChangeLine } from './changes.ts';
+import type { StoredLine } from './changes.ts';
 import { noteLines, readCountLines, withDerived } from './counted.ts';
 import { hlcRow, lineClock, storedHlc, type LineClock } from './clock.ts';
 import { registerWork } from './registers.ts';
@@ -141,7 +141,7 @@ export interface CommitLog {
   /** a quiet write's commit: it moves no stamp, so it leaves this device's own last write as it was */
   readonly quiet?: boolean;
   /** collects the write's lines under the record key, unsealed */
-  readonly seen?: ChangeLine[];
+  readonly seen?: StoredLine[];
   /** the write's order clock; without one (first run), it carries on from the reading kept on this device */
   readonly clock?: LineClock;
 }
@@ -300,7 +300,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
       // a quiet write moves no stamp, so a change to the record in one would never reach a backup
       if (spec.quiet && plan.puts.some(p => !quietPut(p))) throw new Error('a quiet write only adds lines to the log');
       if (plan.puts.length === 0) return saved(plan.value);   // nothing to store: nothing changes, not even the last-write stamp
-      const seen: ChangeLine[] = [];
+      const seen: StoredLine[] = [];
       const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true, seen, clock });
       if (outcome === 'quota-full') return quotaFull();
       if (outcome !== 'committed') return outcome;

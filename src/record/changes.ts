@@ -36,6 +36,9 @@ export const CHANGE_LINE_VERSION = 2;
 
 export type ChangeKind = 'create' | 'update' | 'delete' | 'recreate' | 'baseline' | 'restore' | 'migration' | 'wiped' | 'event';
 
+/** A change line with the id it is stored under. */
+export type StoredLine = ChangeLine & { readonly id: string };
+
 export interface ChangeLine {
   /** 1 before sync; 2 adds `hlc`, `base` and `pv` (design §5.2), read by sync/merge/lineV2.ts */
   readonly v: 1 | 2;
@@ -159,7 +162,7 @@ export interface LogInput {
   readonly newId: () => string;
   readonly migrations?: readonly PayloadMigration[];
   /** where the write's lines are also put, unsealed, so memory can follow them once the write commits */
-  readonly seen?: ChangeLine[];
+  readonly seen?: StoredLine[];
   /** the write's order clock: each line takes the next reading */
   readonly clock: LineClock;
   /** the rows' merge registers: each line names their heads as its base, then is folded into them */
@@ -241,7 +244,7 @@ export async function changeRows(input: LogInput): Promise<ChangeRow[]> {
       };
       out.push({ id, at: stamp.updated_at, ref, [slot]: await sealLine(cipher, id, slot, line) });
       input.registers.fold(ref, line, id, slot);
-      if (slot === 'r') input.seen?.push(line);
+      if (slot === 'r') input.seen?.push({ ...line, id });
     }
   }
   return out;

@@ -189,9 +189,9 @@ test('a derived field is never merged or shown; the line\'s other fields are', (
 test('a habit\'s day folds as one unit: a clear makes it not alive, a redo brings it back with only the redo\'s state', () => {
   const t = 'observations';
   const did = line({ id: 'l-0', v: 1, kind: 'create', table: t, t: 0, fields: { kind: 'log', value: 'did', logged_at: WALL } });
-  const run = line({ id: 'l-1', v: 1, table: t, t: 5, fields: { keeps_run: true } });
+  const run = line({ id: 'l-1', v: 1, table: t, t: 5, fields: { logged_at: WALL + 5 } });   // a v1 patch: one member
   assert.deepEqual(shownRow(t, foldAll([did, run])!), {
-    fields: { kind: 'log', value: 'did', logged_at: WALL, keeps_run: true }, also: {}, alive: true, firstLoggedAt: WALL,
+    fields: { kind: 'log', value: 'did', logged_at: WALL + 5 }, also: {}, alive: true, firstLoggedAt: WALL,
   });
   const clear = line({ id: 'l-2', v: 1, kind: 'delete', table: t, t: 10, fields: { kind: REMOVED, value: REMOVED, logged_at: REMOVED, keeps_run: REMOVED } });
   const cleared = shownRow(t, foldAll([did, run, clear])!);
