@@ -30,3 +30,38 @@ export function failAtRow(n: number, error: () => Error = () => new Error('injec
     }),
   };
 }
+
+/**
+ * Storage that fails once armed: `arm(n)` makes the Nth row written after it fail with the given error, once.
+ * For showing that a write made after some setup leaves nothing behind.
+ */
+export function armedFailure(error: () => Error = () => new Error('injected failure')): { readonly middleware: Middleware<DBCore>; arm(n: number): void } {
+  let left: number | undefined;
+  return {
+    arm(n) { left = n; },
+    middleware: {
+      stack: 'dbcore',
+      name: 'armedFailure',
+      create: down => ({
+        ...down,
+        table: name => {
+          const table = down.table(name);
+          return {
+            ...table,
+            mutate: req => {
+              const count = req.type === 'add' || req.type === 'put' ? req.values.length : 0;
+              if (left !== undefined && count > 0) {
+                if (count >= left) {
+                  left = undefined;
+                  throw error();
+                }
+                left -= count;
+              }
+              return table.mutate(req);
+            },
+          };
+        },
+      }),
+    },
+  };
+}

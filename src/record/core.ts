@@ -14,13 +14,15 @@ import { noteLines, readCountLines, withDerived } from './counted.ts';
 import { hlcRow, lineClock, storedHlc, type LineClock } from './clock.ts';
 import { registerWork } from './registers.ts';
 import type { Hlc } from '../sync/merge/hlc.ts';
+import { prepareApply, type ApplyOptions, type ApplyOutcome } from './apply.ts';
 
 // The record's one way in and out. Writes run one at a time; each one prepares and locks its rows
 // first, then makes all its changes in one transaction that holds nothing but storage calls, so a
 // save is all or nothing. Every write also adds its change-log lines to that same transaction
 // (D-25), so no operation can store a change without its line, or a line without its change. The same
 // transaction keeps this device's order clock past the write's lines, and the merge registers of every row a
-// line is about up to date with them (design §5.2, plan ruling P3).
+// line is about up to date with them (design §5.2, plan ruling P3). Lines received from another device come in by
+// a third kind, `apply` (record/apply.ts): stored once, merged into the rows, never logged again as this device's.
 
 /** The open record: what was decrypted, the cipher that opened it, and this device. */
 export interface Session {
@@ -35,6 +37,14 @@ export interface Session {
   changed: boolean;
   /** this device's order clock: the last reading a stored line carries (design §5.2); each write's lines tick it */
   hlc: Hlc | undefined;
+  /** a device that keeps only the record key (design §3.3): it stores no words, received or its own */
+  readonly wordsOff?: boolean;
+}
+
+/** How a record is opened. */
+export interface UnlockOptions {
+  /** opened with the record key only (design §3.3, §5.4) */
+  readonly wordsOff?: boolean;
 }
 
 /**
@@ -99,7 +109,7 @@ export interface RecordCore {
   /** whether first run finished; plain, so it is known before unlock */
   hasVault(): Promise<boolean>;
   /** opens everything into memory, decrypting after the read has finished */
-  unlock(cipher: RowCipher, backup?: BackupCipher): Promise<void>;
+  unlock(cipher: RowCipher, backup?: BackupCipher, opts?: UnlockOptions): Promise<void>;
   /**
    * Drops everything from memory, once any write already started has finished. `beforeDrop` runs
    * first, with the keys still there; the keys drop even if it fails. Resolves to what it returned,
@@ -108,6 +118,12 @@ export interface RecordCore {
   lock<T = void>(beforeDrop?: (session: Session) => Promise<T>): Promise<T | undefined>;
   /** one write, for the operations in record/ */
   write<T>(spec: WriteSpec<T>): Promise<Result<T>>;
+  /**
+   * Lines received from another device (design §5.5, F17): each stored once, as it came, skipping ids already
+   * stored; merged into the rows; never logged again here. Rows, registers and lines in one transaction. Moves
+   * neither this device's own clock nor `changed`; stops at a line this app can't read, keeping what came before.
+   */
+  apply(rows: readonly ChangeRow[], opts: ApplyOptions): Promise<Result<ApplyOutcome>>;
   /** runs a job in the write queue; for record/'s own first run and restore */
   serial<T>(job: () => Promise<T>): Promise<T>;
   /**
@@ -247,7 +263,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
     get session() { return session; },
     newId: () => uuidv7(now()),
     hasVault: async () => (await db.vault.count()) > 0,
-    unlock: (cipher, backup) => serial(async () => {
+    unlock: (cipher, backup, opts) => serial(async () => {
       if ((await db.vault.count()) === 0) throw new Error('nothing to unlock: first run has not finished');
       const raw = await db.transaction('r', SYNCED.map(t => db.table(t)), async () =>
         Object.fromEntries(await Promise.all(SYNCED.map(async t => [t, await db.table(t).toArray()] as const))) as unknown as RawTables);
@@ -260,7 +276,10 @@ export function openRecord(deps: RecordDeps): RecordCore {
       }
       // what is worked out from the log after merging (counted days, reopen counts) comes in with the rest
       const model = withDerived(await openModel(cipher, raw), await readCountLines(db, cipher));
-      session = { cipher, backup, model, deviceId: String(device?.value ?? ''), lastWriteMs, changed: false, hlc: await storedHlc(db) };
+      session = {
+        cipher, backup, model, deviceId: String(device?.value ?? ''), lastWriteMs, changed: false, hlc: await storedHlc(db),
+        ...(opts?.wordsOff === true && { wordsOff: true }),
+      };
     }),
     lock: <T>(beforeDrop?: (session: Session) => Promise<T>) => serial(async (): Promise<T | undefined> => {
       const open = session;
@@ -293,6 +312,31 @@ export function openRecord(deps: RecordDeps): RecordCore {
       plan.apply(s.model);
       noteLines(s.model, seen);
       return saved(plan.value);
+    }),
+    apply: (rows, opts) => serial(async (): Promise<Result<ApplyOutcome>> => {
+      const s = session;
+      if (!s) return locked();
+      const prepared = await prepareApply(db, now(), s, rows, opts);
+      if (prepared.lines.length > 0) {
+        try {
+          await db.transaction('rw', prepared.tables.map(t => db.table(t)), async () => {
+            // the write queue kept the log as it was read; a line stored since would mean it didn't
+            for (const row of prepared.lines) {
+              if ((await db.changes.get(row.id)) !== undefined) throw new Error('the log changed while received lines were prepared');
+            }
+            for (const p of prepared.puts) await db.table(p.table).put(p.row);
+            await storeLines(db, prepared.lines);
+            if (prepared.wipes.length > 0) await wipeLines(db, prepared.wipes);
+          });
+        } catch (e) {
+          if (isQuotaFull(e)) return quotaFull();
+          throw e;
+        }
+        // the order clock follows what it saw; this device's own clock and `changed` stay as they were (F7)
+        s.hlc = prepared.hlc;
+        prepared.apply(s.model);
+      }
+      return saved(prepared.outcome);
     }),
     serial,
     commit,

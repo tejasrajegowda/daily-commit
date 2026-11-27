@@ -97,6 +97,18 @@ function currentShape(table: LockedTable, slot: Slot, fields: Fields, migrations
   return out;
 }
 
+/**
+ * A line's new values brought to today's payload shape (design §5.2, F18): what the merge folds. A line written at
+ * an older payload version goes through the migrations from its own `pv` (a v1 line's is 1), so a new shape never
+ * reads as a change; one at a newer version stops the merge before its values are read (sync/merge/fold.ts).
+ */
+export function lineValues(line: ChangeLine, slot: Slot, migrations: readonly PayloadMigration[] = MIGRATIONS): Fields {
+  const values: Record<string, unknown> = {};
+  for (const [f, change] of Object.entries(line.field_changes ?? {})) if ('new' in change) values[f] = change.new;
+  if (line.table === undefined || !isSynced(line.table)) return values;
+  return currentShape(line.table, slot, { ...values, pv: line.pv ?? 1 }, migrations);
+}
+
 /** A row's values by field, each with the slot it is stored in: `p` plain, or `r` / `w`. */
 async function valuesOf(cipher: RowCipher, table: LockedTable, row: Readonly<Record<string, unknown>> | undefined, migrations: readonly PayloadMigration[]) {
   const out = new Map<string, { readonly value: unknown; readonly slot: 'p' | Slot }>();

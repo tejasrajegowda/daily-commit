@@ -170,6 +170,7 @@ function failableCore(core: RecordCore): { readonly core: RecordCore; failNext()
         return core.serial(job);
       },
       commit: core.commit,
+      apply: core.apply,
     },
     failNext: () => { failing = true; },
     failNextSerial: () => { failingSerial = true; },

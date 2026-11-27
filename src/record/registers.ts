@@ -1,11 +1,11 @@
 import Dexie from 'dexie';
 import type { RowCipher, Slot } from '../vault/cipher.ts';
 import { REGISTER_TAG } from '../vault/tags.ts';
-import { foldLine, newValues, type FoldLine, type RowState } from '../sync/merge/fold.ts';
+import { foldLine, type FoldLine, type RowState, type Stop } from '../sync/merge/fold.ts';
 import { jsonBytes, parseJsonBytes } from './bytes.ts';
 import { gunzip, gzip } from './backup/body.ts';
-import type { ChangeLine } from './changes.ts';
-import type { Put } from './core.ts';
+import { lineValues, openLine, type ChangeLine } from './changes.ts';
+import type { Put, RecordCore } from './core.ts';
 import type { RecordDb } from './db.ts';
 import type { ChangeRow, RegisterRow } from './rows.ts';
 
@@ -50,25 +50,32 @@ export async function openRegister(cipher: RowCipher, row: RegisterRow): Promise
   return { ...(r && { r }), ...(w && { w }) };
 }
 
+/** Whether a fold step stopped: the merge can't apply the line (a newer app's, or about something it has no rule for). */
+export const isStop = (out: Halves | Stop): out is Stop => 'kind' in out;
+
 /**
- * Folds one line into a row's registers: into the half of its own key, a wipe into both. `id` is the stored line's.
- * Throws when the merge can't read the line (it stops, or the line is damaged): a line this app writes always reads.
+ * Folds one line into a row's registers: into the half of its own key, a wipe into the record half (taking the
+ * words half away). `id` is the stored line's. The line's values are brought to today's payload shape first. Returns
+ * why the merge stopped instead, changing nothing; throws `LineError` for a line whose order fields make no sense.
  */
-export function foldInto(halves: Halves, line: ChangeLine, id: string, slot: Slot): Halves {
-  const fold = (row: RowState | undefined): RowState | undefined => {
-    const l: FoldLine = { ...line, id };
-    // every line this app holds is at today's payload version (MIGRATIONS is empty; Task 1.8 brings older shapes up)
-    const out = foldLine(row, l, newValues(l));
-    if ('kind' in out) throw new Error(`the merge stopped on a line: ${out.kind}`);
-    return out.row;
-  };
+export function foldStep(halves: Halves, line: ChangeLine, id: string, slot: Slot): Halves | Stop {
+  const fold = (row: RowState | undefined) => foldLine(row, { ...line, id } satisfies FoldLine, lineValues(line, slot));
   if (line.kind === 'wiped') {
     // the wipe takes the row's words lines out of the log, so the half folded from them goes too
-    const r = fold(halves.r);
-    return r ? { r } : {};
+    const out = fold(halves.r);
+    if ('kind' in out) return out;
+    return out.row ? { r: out.row } : {};
   }
-  const next = fold(halves[slot]);
-  return { ...halves, ...(next && { [slot]: next }) };
+  const out = fold(halves[slot]);
+  if ('kind' in out) return out;
+  return { ...halves, ...(out.row && { [slot]: out.row }) };
+}
+
+/** `foldStep` for a line this app wrote itself, which always reads: a stop throws. */
+export function foldInto(halves: Halves, line: ChangeLine, id: string, slot: Slot): Halves {
+  const out = foldStep(halves, line, id, slot);
+  if (isStop(out)) throw new Error(`the merge stopped on a line: ${out.kind}`);
+  return out;
 }
 
 /** A ref's lines in the order this device stored them. */
@@ -103,6 +110,8 @@ export interface RegisterWork {
   get(ref: string): Promise<Halves>;
   /** folds a line of this write into its row's registers (the row's registers must have been got first) */
   fold(ref: string, line: ChangeLine, id: string, slot: Slot): void;
+  /** the same for a received line: folds it, or returns why the merge stopped and changes nothing */
+  step(ref: string, line: ChangeLine, id: string, slot: Slot): Stop | undefined;
   /** the puts for every row a line was folded into */
   puts(): Promise<Put[]>;
 }
@@ -133,8 +142,48 @@ export function registerWork(db: RecordDb, cipher: RowCipher, openLine: (cipher:
       held.set(ref, foldInto(halves, line, id, slot));
       touched.add(ref);
     },
+    step(ref, line, id, slot) {
+      const halves = held.get(ref);
+      if (halves === undefined) throw new Error('a row\'s registers folded before they were read');
+      const out = foldStep(halves, line, id, slot);
+      if (isStop(out)) return out;
+      held.set(ref, out);
+      touched.add(ref);
+      return undefined;
+    },
     async puts() {
       return Promise.all([...touched].map(async ref => registerPut(await sealRegister(cipher, ref, held.get(ref) ?? {}))));
     },
   };
+}
+
+/** How many rows' registers `rebuildRegisters` seals and stores at a time. */
+export const REBUILD_BATCH = 50;
+
+/**
+ * Throws every stored register away and works each one out again from the change log (plan ruling P3: they are
+ * derived, so a wrong or damaged register can always be rebuilt). Runs in the write queue, with the record open;
+ * a batch at a time, each in its own transaction, so a stop part-way leaves rows whose registers are simply missing,
+ * and those are folded from their lines at their next touch. Returns how many rows' registers it stored.
+ */
+export function rebuildRegisters(core: RecordCore): Promise<number> {
+  return core.serial(async () => {
+    const s = core.session;
+    if (!s) throw new Error('the record is locked');
+    const { db } = core;
+    const refs = [...new Set((await db.changes.orderBy('[ref+at]').keys()).map(k => String((k as unknown as [string, number])[0])))];
+    await db.transaction('rw', db.registers, () => db.registers.clear());
+    let written = 0;
+    for (let i = 0; i < refs.length; i += REBUILD_BATCH) {
+      const rows: RegisterRow[] = [];
+      for (const ref of refs.slice(i, i + REBUILD_BATCH)) {
+        const halves = await foldFromLog(db, s.cipher, ref, openLine);
+        if (halves.r === undefined && halves.w === undefined) continue;
+        rows.push(await sealRegister(s.cipher, ref, halves));
+      }
+      await db.transaction('rw', db.registers, () => db.registers.bulkPut(rows));
+      written += rows.length;
+    }
+    return written;
+  });
 }
