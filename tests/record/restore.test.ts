@@ -110,7 +110,7 @@ test('a record with data is refused unless "replace everything", saying when the
   assert.equal((await empty.db.vault.get('main'))?.vault_id, 'another-vault-id');
 });
 
-test('"replace everything" keeps a safety copy first, then replaces every row and keeps this device', async () => {
+test('"replace everything" keeps a safety copy first, then replaces every row and starts this device as a new writer', async () => {
   const a = await filledRecord();
   const file = await exportOf(a.core);
   const c = await filledRecord();
@@ -121,7 +121,8 @@ test('"replace everything" keeps a safety copy first, then replaces every row an
   assert.deepEqual(await restore(c.core, { file, secret: PASS, backupCipher: opener(), replace: REPLACE(m.files) }), { kind: 'Restored' });
   assert.equal(c.core.session, undefined);
   assert.deepEqual(await rowsOf(c.db), await rowsOf(a.db));
-  assert.deepEqual(await c.db.device.get('device_id'), device);
+  const now = await c.db.device.get('device_id');
+  assert.ok(now && device && now.value !== device.value);                // a new device id (design §5.7)
   assert.equal((await c.db.device.get(OWN_LAST_AT))?.value, readFrame(file).header.exported_at);   // the backup's own clock
   const copies = [...m.store.keys()].filter(p => p.startsWith('safety/'));
   assert.deepEqual([...m.store.keys()].filter(p => !p.startsWith('safety/')), [LATEST]);   // the restored file is the latest snapshot

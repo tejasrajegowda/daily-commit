@@ -208,6 +208,23 @@ export function registerWork(db: RecordDb, cipher: RowCipher, openLine: (cipher:
   };
 }
 
+/**
+ * Device row: the stored registers don't belong to the stored log (a restore replaced it, and runs locked, with no
+ * key to fold with). The next unlock rebuilds them all (`rebuildStaleRegisters`) and only then removes the mark.
+ */
+export const REGISTERS_STALE = 'registers_stale';
+
+/**
+ * Rebuilds every register if a restore marked them stale, then removes the mark; a rebuild stopped part-way leaves
+ * the mark, and the next unlock starts it again. Returns how many rows' registers it stored (0 when none was due).
+ */
+export async function rebuildStaleRegisters(core: RecordCore): Promise<number> {
+  if ((await core.db.device.get(REGISTERS_STALE))?.value !== true) return 0;
+  const written = await rebuildRegisters(core);
+  await core.serial(() => core.db.device.delete(REGISTERS_STALE));
+  return written;
+}
+
 /** How many rows' registers `rebuildRegisters` seals and stores at a time. */
 export const REBUILD_BATCH = 50;
 

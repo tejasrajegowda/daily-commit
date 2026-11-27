@@ -9,6 +9,8 @@ import { plainOf, rowId } from '../payload.ts';
 import { LOG_BASELINE, LOG_WIPE_CHECK, PENDING_RESTORE, wipedLeftovers } from '../changes.ts';
 import type { ChangeRow, VaultRow } from '../rows.ts';
 import { SEQ_NEXT, numberJoined, numberRestored } from '../seq.ts';
+import { REGISTERS_STALE } from '../registers.ts';
+import { clearSync } from '../ops/sync.ts';
 import { BODY_TABLES, gunzip, gzip, parseBody, readRaw, type StoredRows } from './body.ts';
 import { SAFETY, keepCopy } from './copies.ts';
 import { sealBackup, type SealedBackup } from './export.ts';
@@ -321,7 +323,14 @@ async function replaceAll(core: RecordCore, header: BackupHeader, stored: Stored
       // the lines are numbered afresh: the next lock seals a snapshot whatever was sealed before
       await db.device.delete(SNAPSHOT_SEQ);
       await db.wrappers.bulkAdd([header.wrappers.passphrase, header.wrappers.recovery]);
-      if (!(await db.device.get('device_id'))) await db.device.add({ key: 'device_id', value: deviceId });
+      // every restore starts this device as a new writer (design §5.7, F9): its lines from here on can never be
+      // taken for the lines of the record it replaced, which may still be in Drive under its old id and name id.
+      // Those old lines then come back through the merge as another device's. The sync rows (name id, cursors,
+      // counters, manifest sequence) belonged to that old writer, so they go; sync-on makes new ones
+      await db.device.put({ key: 'device_id', value: deviceId });
+      await clearSync(db);
+      // the registers go with the log they were folded from; the first unlock folds them again from this one
+      await db.device.put({ key: REGISTERS_STALE, value: true });
       // restore runs locked, with no key to seal a line with: a plain marker waits for the next unlock,
       // and the baseline runs again for any row the file brought without a line (design §2.3)
       const rows = BODY_TABLES.reduce((n, t) => n + stored[t].length, 0);
