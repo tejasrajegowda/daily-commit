@@ -72,7 +72,7 @@ const isSynced = (table: string): table is LockedTable => (SYNCED as readonly st
 const TRASH_TABLES: readonly string[] = ['entries', 'notyet'];
 
 /** The tables whose tombstone is a delete for good: the trash's, and reminders, which have no trash (D-35). */
-const WIPE_TABLES: readonly string[] = [...TRASH_TABLES, 'cues'];
+export const WIPE_TABLES: readonly string[] = [...TRASH_TABLES, 'cues'];
 
 /** Whether a row was deleted for good: no line about it keeps words (D-33, D-35). */
 export const isWiped = (table: string, row: Readonly<Record<string, unknown>>): boolean =>

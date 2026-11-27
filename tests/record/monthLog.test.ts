@@ -104,7 +104,7 @@ test('a restored line newer than every row still sets the floor: the next stamp 
   const { core, db, clock } = await filledRecord();
   const ahead = clock.now() + 30 * 86_400_000;
   await db.changes.add({ id: 'CANARY-line', at: ahead });   // only its time matters here
-  await db.device.delete(OWN_LAST_AT);                      // as a restore leaves it: no own clock until the next unlock
+  await db.device.delete(OWN_LAST_AT);                      // a record from before the own clock: none until the next unlock
   await core.lock();
   await reopen(core);
   assert.equal(core.session?.lastWriteMs, ahead);

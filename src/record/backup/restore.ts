@@ -329,8 +329,10 @@ async function replaceAll(core: RecordCore, header: BackupHeader, stored: Stored
       await db.device.put({ key: LOG_BASELINE, value: '' });
       await db.device.put({ key: LOG_WIPE_CHECK, value: '' });
       await db.device.put({ key: LOG_ARCHIVE, value: cursorValue(cursor) });
-      // the restored record is this device's history now: the next unlock takes its newest stamp as the own clock
-      await db.device.delete(OWN_LAST_AT);
+      // the restored record is this device's history now, and its own clock is the one the backup was made with:
+      // `exported_at` is its writer's own clock (never behind its last own write) and holds no stamp received from
+      // another device, unlike the newest stamp in the rows and lines (design §5.2, F7)
+      await db.device.put({ key: OWN_LAST_AT, value: header.exported_at });
       return { kind: 'Restored' };
     });
   } catch (e) {

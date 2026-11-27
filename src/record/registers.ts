@@ -2,6 +2,8 @@ import Dexie from 'dexie';
 import type { RowCipher, Slot } from '../vault/cipher.ts';
 import { REGISTER_TAG } from '../vault/tags.ts';
 import { foldLine, type FoldLine, type RowState, type Stop } from '../sync/merge/fold.ts';
+import { compareAt } from '../sync/merge/hlc.ts';
+import { stampOf } from '../sync/merge/lineV2.ts';
 import { jsonBytes, parseJsonBytes } from './bytes.ts';
 import { gunzip, gzip } from './backup/body.ts';
 import { lineValues, openLine, type ChangeLine } from './changes.ts';
@@ -78,26 +80,64 @@ export function foldInto(halves: Halves, line: ChangeLine, id: string, slot: Slo
   return out;
 }
 
-/** A ref's lines in the order this device stored them. */
-async function linesOf(db: RecordDb, ref: string): Promise<ChangeRow[]> {
-  const rows = await db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).toArray();
-  return rows.sort((a, b) => (a.seq ?? Infinity) - (b.seq ?? Infinity) || (a.at ?? 0) - (b.at ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+/** A ref's lines as this device stored them. */
+function linesOf(db: RecordDb, ref: string): Promise<ChangeRow[]> {
+  return db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).toArray();
+}
+
+/** A line to fold: opened, with its stored id and the slot it came in. */
+export interface FoldItem {
+  readonly line: ChangeLine;
+  readonly id: string;
+  readonly slot: Slot;
 }
 
 /**
- * A row's registers worked out from its lines, in storing order (v1 lines must fold in their device's order). A
- * line that won't open, or that the merge can't read, says nothing here, as at unlock (`readCountLines`).
+ * Folds lines into a row's registers in the order they were made: by (clock, device), then line id. v2 lines give
+ * the same registers in any order; a v1 line names no base and is read as having seen its own device's earlier
+ * values, so v1 lines must fold in their device's order, and storing order is not that once lines arrive from
+ * elsewhere, out of order or in pieces (design §5.2). A line whose order fields make no sense, or that the merge
+ * can't read, says nothing here, as at unlock.
  */
-export async function foldFromLog(db: RecordDb, cipher: RowCipher, ref: string, openLine: (cipher: RowCipher, row: ChangeRow) => Promise<ChangeLine>): Promise<Halves> {
+export function foldInOrder(items: readonly FoldItem[]): Halves {
+  const placed: { readonly item: FoldItem; readonly at: { t: number; c: number }; readonly device: string }[] = [];
+  for (const item of items) {
+    try {
+      const stamp = stampOf(item.line);
+      placed.push({ item, at: stamp.at, device: stamp.device });
+    } catch {
+      // damaged: never guessed at
+    }
+  }
+  placed.sort((a, b) => compareAt(a.at, a.device, b.at, b.device) || (a.item.id < b.item.id ? -1 : a.item.id > b.item.id ? 1 : 0));
   let halves: Halves = {};
+  for (const { item } of placed) {
+    try {
+      halves = foldInto(halves, item.line, item.id, item.slot);
+    } catch {
+      // a line the merge can't apply is left out of what it holds
+    }
+  }
+  return halves;
+}
+
+/**
+ * A row's registers worked out from its lines (and `extra` lines not stored yet), in the order they were made
+ * (`foldInOrder`). A line that won't open says nothing here, as at unlock (`readCountLines`).
+ */
+export async function foldFromLog(
+  db: RecordDb, cipher: RowCipher, ref: string, openLine: (cipher: RowCipher, row: ChangeRow) => Promise<ChangeLine>, extra: readonly FoldItem[] = [],
+): Promise<Halves> {
+  const items: FoldItem[] = [];
   for (const row of await linesOf(db, ref)) {
     try {
-      halves = foldInto(halves, await openLine(cipher, row), row.id, row.w ? 'w' : 'r');
+      items.push({ line: await openLine(cipher, row), id: row.id, slot: row.w ? 'w' : 'r' });
     } catch {
       // a damaged line is left out of what the merge holds, never guessed at
     }
   }
-  return halves;
+  const stored = new Set(items.map(i => i.id));
+  return foldInOrder([...items, ...extra.filter(i => !stored.has(i.id))]);
 }
 
 /**
@@ -112,6 +152,8 @@ export interface RegisterWork {
   fold(ref: string, line: ChangeLine, id: string, slot: Slot): void;
   /** the same for a received line: folds it, or returns why the merge stopped and changes nothing */
   step(ref: string, line: ChangeLine, id: string, slot: Slot): Stop | undefined;
+  /** a row's registers folded again from its stored lines and `extra` ones, in the order they were made */
+  refold(ref: string, extra: readonly FoldItem[]): Promise<void>;
   /** the puts for every row a line was folded into */
   puts(): Promise<Put[]>;
 }
@@ -150,6 +192,10 @@ export function registerWork(db: RecordDb, cipher: RowCipher, openLine: (cipher:
       held.set(ref, out);
       touched.add(ref);
       return undefined;
+    },
+    async refold(ref, extra) {
+      held.set(ref, await foldFromLog(db, cipher, ref, openLine, extra));
+      touched.add(ref);
     },
     async puts() {
       return Promise.all([...touched].map(async ref => registerPut(await sealRegister(cipher, ref, held.get(ref) ?? {}))));

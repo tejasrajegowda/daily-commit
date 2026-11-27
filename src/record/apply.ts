@@ -6,7 +6,7 @@ import { LineError, stampOf, v1Allowed } from '../sync/merge/lineV2.ts';
 import { foldLine, shownRow, type RowState, type Stop } from '../sync/merge/fold.ts';
 import { ALIVE, HABIT_DAY, isMergeTable } from '../sync/merge/rules.ts';
 import type { Version } from '../sync/merge/register.ts';
-import { openLine, type ChangeLine, type Wipe } from './changes.ts';
+import { WIPE_TABLES, openLine, type ChangeLine, type Wipe } from './changes.ts';
 import { hlcRow } from './clock.ts';
 import type { Put, Session } from './core.ts';
 import { noteLines, reopenCounts } from './counted.ts';
@@ -77,28 +77,33 @@ export interface PreparedApply {
 /** Tables every row of which holds words: a words-off device may send nothing about them (§3.6). */
 const WORDS_TABLES: ReadonlySet<string> = new Set(['entries', 'notyet', 'reviews']);
 
+/** Tables some of whose rows hold words (a day's intent, remark and bad-night note; a setting under the words key). */
+const SOME_WORDS_TABLES: ReadonlySet<string> = new Set(['days', 'settings']);
+
 /** Kinds that end or bring back a row. */
 const LIFE_KINDS: ReadonlySet<string> = new Set(['delete', 'wiped', 'recreate']);
 
 type Taken = { readonly row: ChangeRow; readonly line: ChangeLine; readonly slot: Slot };
 
-/** Whether a reminder is private, as this device's registers hold it. */
-function isPrivateCue(halves: Halves): boolean {
-  return halves.r !== undefined && shownRow('cues', halves.r).fields.private === true;
-}
-
 /**
- * Whether a line touches a row holding words (§3.6): any words line; anything about a page, a Not yet item or a
- * review; and for a reminder, making it private or public (R2-23: that moves its text between the keys), or changing
- * the text, deleting or bringing back one that is private.
+ * Whether a line touches a row holding words (§3.6, R2-23), judged from the line alone, never from what this device
+ * has merged so far, so every device decides the same whatever order lines arrive in:
+ * - any words line, and anything about a page, a Not yet item or a review;
+ * - ending or bringing back a day or a setting (either may hold words);
+ * - for a reminder: a wipe, and any line whose own fields say it was or becomes private (making it private or
+ *   public moves its text between the keys; a delete or a re-creation of a private one carries `private` true).
+ *   An edit of a public reminder's text writes only record-key text, which a words-off device holds, so it is its
+ *   to send; while the reminder is private that text never shows (sync/merge/fold.ts).
  */
-function touchesWords(line: ChangeLine, slot: Slot, halves: Halves): boolean {
+function touchesWords(line: ChangeLine, slot: Slot): boolean {
   if (slot === 'w') return true;
-  if (line.table !== undefined && WORDS_TABLES.has(line.table)) return true;
+  if (line.table === undefined) return false;
+  if (WORDS_TABLES.has(line.table)) return true;
+  if (SOME_WORDS_TABLES.has(line.table)) return LIFE_KINDS.has(line.kind);
   if (line.table !== 'cues') return false;
+  if (line.kind === 'wiped') return true;
   const privacy = line.field_changes?.private;
-  if (privacy !== undefined && (privacy.old === true || privacy.new === true)) return true;
-  return isPrivateCue(halves) && (line.field_changes?.text !== undefined || LIFE_KINDS.has(line.kind));
+  return privacy !== undefined && (privacy.old === true || privacy.new === true);
 }
 
 /** The table a ref is about, and its key fields as plain text. */
@@ -176,6 +181,12 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
       continue;
     }
     if (origin.watermark !== undefined && at.t > origin.watermark) { refused++; continue; }
+    // a line about a row names its table; one that doesn't is damaged
+    if (line.ref !== undefined && line.table === undefined) { refused++; continue; }
+    // a wipe exists only for the rows a wipe is made for (pages, Not yet items, reminders): no app writes another,
+    // and it is terminal, so one about a habit, a day or a setting is refused from every device (F10)
+    if (line.kind === 'wiped' && (line.table === undefined || !WIPE_TABLES.includes(line.table))) { refused++; continue; }
+    if (!origin.wordsOn && touchesWords(line, slot)) { refused++; continue; }
 
     if (line.ref === undefined) {
       // not about a row (a usage event, a restore, a migration): collected as it is, once the merge can read it
@@ -187,7 +198,6 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
     const halves = await work.get(line.ref);
     // a wipe is terminal: a words line about a wiped row is dropped on arrival (F10)
     if (slot === 'w' && halves.r?.wiped === true) { skipped++; continue; }
-    if (!origin.wordsOn && touchesWords(line, slot, halves)) { refused++; continue; }
     let stopped: Stop | undefined;
     try {
       stopped = work.step(line.ref, line, row.id, slot);
@@ -208,6 +218,13 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
   for (const ref of wipedRefs) {
     const words = (await db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).toArray()).filter(l => l.w !== undefined);
     if (words.length > 0) wipes.push({ ref, ids: words.map(l => l.id), seqs: words.flatMap(l => (typeof l.seq === 'number' ? [l.seq] : [])), all: true });
+  }
+
+  // a v1 line names no base, so it folds in its device's order (§5.2): a row a v1 line came for is folded again
+  // from its stored lines and this batch's, in the order they were made, whatever order they arrived in
+  const v1Refs = new Set(keep.flatMap(t => (t.line.v === 1 && t.line.ref !== undefined ? [t.line.ref] : [])));
+  for (const ref of v1Refs) {
+    await work.refold(ref, keep.filter(t => t.line.ref === ref).map(t => ({ line: t.line, id: t.row.id, slot: t.slot })));
   }
 
   // the order clock follows every stored line, no further than a day past this device's wall clock

@@ -47,7 +47,7 @@ test('a locked-value change reaches every live row once, keeps the stamps, skips
   assert.equal(await runMigrations(core, guarded(stubCipher()), [TEST_V2], 2), 0);
 });
 
-test('a migration line with the clock set back is still stamped after every stored line, so it never falls behind the month files\' cursor', async () => {
+test('a migration line with the clock set back is still stamped after this device\'s every own line, by the own clock', async () => {
   const { core, db, clock } = await withNotYet();
   const newest = (await db.changes.orderBy('at').last())?.at ?? 0;
   clock.advance(-40 * 86_400_000);

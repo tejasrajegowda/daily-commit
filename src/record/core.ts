@@ -179,9 +179,9 @@ export async function ownLastStamp(db: RecordDb): Promise<number | undefined> {
 
 /**
  * The newest change stamp in storage: one lookup on each table's updated_at index and on the log's
- * `at`, nothing decrypted. The log counts too, so a later stamp is always after every line, and the
- * month files' cursor (lines before it are archived) is never passed by a new line. Unlock takes it
- * only once, for a record with no own last write stored yet (one from before it, or just restored).
+ * `at`, nothing decrypted. Received rows and lines count too, stamped by other devices' clocks, so it
+ * is never this device's own clock once anything was received: only a record from before the own clock
+ * (0.1.x, made wholly here) takes it, once, at unlock or in a payload migration run before that unlock.
  */
 export async function newestStamp(db: RecordDb): Promise<number | undefined> {
   let latest: number | undefined;
@@ -270,7 +270,8 @@ export function openRecord(deps: RecordDeps): RecordCore {
       const device = await db.device.get('device_id');
       let lastWriteMs = await ownLastStamp(db);
       if (lastWriteMs === undefined) {
-        // a record with no own clock yet: everything in it was made or restored here, so its newest stamp, once
+        // a record with no own clock yet is one from before it (0.1.x), made wholly on this device, so its newest
+        // stamp, once. A restore sets the own clock from the backup, so received stamps never get here
         lastWriteMs = await newestStamp(db);
         if (lastWriteMs !== undefined) await db.device.put({ key: OWN_LAST_AT, value: lastWriteMs });
       }

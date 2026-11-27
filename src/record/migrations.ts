@@ -1,7 +1,7 @@
 import type { Envelope, RowCipher, Slot } from '../vault/cipher.ts';
 import { TABLE_TAGS, type LockedTable } from '../vault/tags.ts';
 import { jsonBytes, parseJsonBytes } from './bytes.ts';
-import { OWN_LAST_AT, newestStamp, type RecordCore } from './core.ts';
+import { OWN_LAST_AT, newestStamp, ownLastStamp, type RecordCore } from './core.ts';
 import { nextStamp } from './time.ts';
 import { KEY_FIELDS, plainOf, rowId, type Fields } from './payload.ts';
 import { migrationLine } from './changes.ts';
@@ -53,9 +53,12 @@ async function migrateBatch(core: RecordCore, cipher: RowCipher, m: PayloadMigra
   }
   const last = rows[rows.length - 1];
   const done = rows.length < batch;
-  // one line per batch that changed anything: which migration and how many rows, never the values;
-  // stamped after everything stored, so a clock set back can't put it before the month files' cursor
-  const at = nextStamp(core.now(), await newestStamp(db));
+  // one line per batch that changed anything: which migration and how many rows, never the values. It is this
+  // device's own change, so it is stamped by the own clock (design §5.2): the open session's, else the one kept,
+  // never the newest stamp in storage, which holds received rows and lines stamped by other devices' clocks. Only a
+  // record from before the own clock (made wholly here) has none kept, and takes its newest stamp
+  const own = core.session?.lastWriteMs ?? (await ownLastStamp(db)) ?? (await newestStamp(db));
+  const at = nextStamp(core.now(), own);
   // its order-clock reading follows this device's clock: the open session's when there is one, else the one kept
   const clock = lineClock(core.session?.hlc ?? await storedHlc(db), at);
   const line = puts.length === 0 ? undefined
@@ -68,7 +71,10 @@ async function migrateBatch(core: RecordCore, cipher: RowCipher, m: PayloadMigra
     if (line && clock.last) await db.device.put(hlcRow(clock.last));
     await db.migrations.put(done || last === undefined ? { id: m.id, done_at: core.now() } : { id: m.id, cursor: JSON.stringify(primaryKey(m.table, last)) });
   });
-  if (line && core.session) core.session.hlc = clock.last;
+  if (line && core.session) {
+    core.session.hlc = clock.last;
+    core.session.lastWriteMs = at;
+  }
   return { changed: puts.length, done };
 }
 
