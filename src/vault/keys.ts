@@ -6,6 +6,7 @@ import { deriveKek, newPassphraseKdf, newRecoveryKdf, type KekSecret } from './k
 import type { Random } from './random.ts';
 import { newRecoveryCode } from './recovery.ts';
 import type { StoredVault, StoredWrap } from './stored.ts';
+import { PURPOSES } from './purposes.ts';
 
 // The key hierarchy. One master key, made at first run, is wrapped by the passphrase and by the
 // recovery code. It wraps the words key (W) and the record key (R), and the backup key is derived
@@ -16,7 +17,7 @@ import type { StoredVault, StoredWrap } from './stored.ts';
 
 /** The version of every envelope this app makes. */
 export const ENVELOPE_V = 1;
-export const BACKUP_INFO = 'dc/backup/v1';
+export const BACKUP_INFO = PURPOSES.backup;
 
 /** A data key while the vault is open: its id, and the key itself, which can't be read back out. */
 export interface DataKey {

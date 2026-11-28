@@ -1,6 +1,7 @@
 import { CipherError } from './cipher.ts';
 import { utf8Bytes } from './encoding.ts';
 import { sameBytes } from './gcm.ts';
+import { PURPOSES } from './purposes.ts';
 
 // A device's own two key pairs, as they come back at unlock: each private half imported from its
 // PKCS #8 bytes so it can't be read out, its public half taken from those same bytes, and the two
@@ -24,7 +25,7 @@ export interface DeviceKeyBytes {
 export const SIGN_ALG = Object.freeze({ name: 'ECDSA', namedCurve: 'P-256' } as const);
 export const BOX_ALG = Object.freeze({ name: 'ECDH', namedCurve: 'P-256' } as const);
 const SIG = Object.freeze({ name: 'ECDSA', hash: 'SHA-256' } as const);
-const PROBE = utf8Bytes('dc/devkeys/probe/v1');
+const PROBE = utf8Bytes(PURPOSES.devkeysProbe);
 /** A P-256 PKCS #8 from WebCrypto ends with its public half: [1] { BIT STRING { 0x00, 0x04 ‖ x ‖ y } }. */
 const PUBLIC_TAIL = Uint8Array.of(0xa1, 0x44, 0x03, 0x42, 0x00);
 const POINT_BYTES = 65;

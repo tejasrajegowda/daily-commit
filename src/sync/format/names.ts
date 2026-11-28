@@ -1,5 +1,6 @@
 import { utf8Bytes } from '../../vault/encoding.ts';
 import type { Random } from '../../vault/random.ts';
+import { PURPOSES } from '../../vault/purposes.ts';
 
 // What names this vault's files in Drive (design §4.1). The vault tag is a short value derived from
 // the vault id, not the id itself, so files of any other vault are ignored by name; a name id is a
@@ -7,11 +8,11 @@ import type { Random } from '../../vault/random.ts';
 // whose first bits are the moment it was made) never appears there.
 
 /** The context the vault tag is hashed under. */
-export const VAULT_TAG_CONTEXT = 'dc/vaulttag/v1|';
+export const VAULT_TAG_CONTEXT = PURPOSES.vaultTag;
 
 const hex = (bytes: Uint8Array): string => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
-/** The vault's tag in file names: the first 20 hex characters (80 bits) of SHA-256("dc/vaulttag/v1|" + vault id). */
+/** The vault's tag in file names: the first 20 hex characters (80 bits) of SHA-256(VAULT_TAG_CONTEXT + vault id). */
 export async function vaultTag(vaultId: string): Promise<string> {
   if (typeof vaultId !== 'string' || vaultId === '') throw new TypeError('a vault tag needs a vault id');
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8Bytes(VAULT_TAG_CONTEXT + vaultId)));

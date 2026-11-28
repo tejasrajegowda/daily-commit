@@ -5,6 +5,7 @@ import { fromBase64url, toBase64url, utf8Bytes } from '../../vault/encoding.ts';
 import { gcmOpen, gcmSeal, IV_BYTES } from '../../vault/gcm.ts';
 import { ENVELOPE_V } from '../../vault/keys.ts';
 import { systemRandom } from '../../vault/random.ts';
+import { PURPOSES } from '../../vault/purposes.ts';
 
 // A device's own two key pairs: one to sign what it puts into Drive (ECDSA P-256), one that other
 // devices seal boxes to (ECDH P-256). They are made once, extractable, and exported as PKCS #8
@@ -22,7 +23,7 @@ export interface DevicePublicJwks {
   readonly box: JsonWebKey;
 }
 
-export const DEVKEYS_INFO = 'dc/devkeys/v1';
+export const DEVKEYS_INFO = PURPOSES.devkeys;
 /** The `k` of a sealed device-keys envelope: the key that seals it is named by its HKDF info, not stored. */
 export const DEVKEYS_K = 'devkeys';
 

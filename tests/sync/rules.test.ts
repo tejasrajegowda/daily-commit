@@ -77,6 +77,10 @@ test('the composite registers hold the fields whose rule names them, and each fi
 
 test('the versions the merge reads are the record\'s', () => {
   assert.equal(READS_PAYLOAD_VERSION, PAYLOAD_VERSION);
+  // one payload version for every table, and 1 through this release (0.3.0 ask A6): an older app stops on every line
+  // of a newer payload version, whatever its table, so a bump would stop every older device on every line a newer
+  // one writes. A later release puts new fields in new tables instead; a bump here needs that release's design first
+  assert.equal(PAYLOAD_VERSION, 1, 'the payload version stays 1');
   assert.equal(READS_LINE_VERSION, 2);
   assert.ok(CHANGE_LINE_VERSION <= READS_LINE_VERSION, 'the merge reads every line this app writes');
 });

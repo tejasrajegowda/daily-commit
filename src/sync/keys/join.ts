@@ -5,6 +5,7 @@ import { gcmOpen, gcmSeal, IV_BYTES, KEY_BYTES, sameBytes, TAG_BYTES } from '../
 import { systemRandom, type Random } from '../../vault/random.ts';
 import type { StoredVault } from '../../vault/stored.ts';
 import { plainP256, type SignedBlob } from './cert.ts';
+import { PURPOSES } from '../../vault/purposes.ts';
 
 // The crypto of joining a new device by approval from one already in use (design §3.4), in the
 // order "commit, then reveal":
@@ -23,15 +24,15 @@ import { plainP256, type SignedBlob } from './cert.ts';
 // order of the steps and the "they match" taps are Task 2.5's (joinFlow.ts); this is the crypto only.
 
 /** The HKDF info of the join key. */
-export const JOIN_INFO = 'dc/join/v1';
+export const JOIN_INFO = PURPOSES.join;
 /** The first field of the code's transcript. */
-export const CODE_CONTEXT = 'dc/join/v1/code';
+export const CODE_CONTEXT = PURPOSES.joinCode;
 /** The first field of the commitment. */
-export const COMMIT_CONTEXT = 'dc/join/v1/commit';
+export const COMMIT_CONTEXT = PURPOSES.joinCommit;
 /** The AAD of a sealed device id. */
-export const ID_CONTEXT = 'dc/join/v1/id';
+export const ID_CONTEXT = PURPOSES.joinId;
 /** The AAD of a sealed answer. */
-export const ANSWER_CONTEXT = 'dc/join/v1/answer';
+export const ANSWER_CONTEXT = PURPOSES.joinAnswer;
 /** Crockford's base32: no I, L, O or U, so the code can't be misread. */
 export const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 

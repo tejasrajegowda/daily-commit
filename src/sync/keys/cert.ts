@@ -1,5 +1,6 @@
 import { sortedJson } from '../../vault/aad.ts';
 import { fromBase64url, utf8Bytes } from '../../vault/encoding.ts';
+import { PURPOSES } from '../../vault/purposes.ts';
 
 // Device certificates. A certificate says which keys belong to which device of which vault, and
 // whether that device holds the words. It is signed with the vault signing key VK and nothing else:
@@ -34,7 +35,7 @@ export interface SignedBlob {
 export type CertRefusal = { readonly refused: 'signature' | 'vault' | 'shape' };
 
 /** What VK signs for a certificate is this context, length-prefixed, then the body: VK's other signatures can't pass as one. */
-export const CERT_CONTEXT = 'dc/cert/v1';
+export const CERT_CONTEXT = PURPOSES.cert;
 
 const SIG = Object.freeze({ name: 'ECDSA', hash: 'SHA-256' } as const);
 const SIG_BYTES = 64;

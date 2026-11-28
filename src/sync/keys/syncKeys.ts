@@ -6,6 +6,7 @@ import { importMaster, openSigningKey, openSyncKey, VK_ALG, wrapSigningKey, wrap
 import type { Random } from '../../vault/random.ts';
 import type { StoredSigningKey, StoredSyncKey, StoredVault } from '../../vault/stored.ts';
 import { withRawMasterKey, type Unopened, type VaultRowsIn } from '../../vault/vault.ts';
+import { PURPOSES } from '../../vault/purposes.ts';
 
 // The sync key S and the vault signing key VK, kept in the vault row under the master key M.
 // S seals every file this vault puts into Drive. Every version of it is kept, so a file sealed
@@ -27,7 +28,7 @@ export interface SyncKeys {
 }
 
 const SIG = { name: 'ECDSA', hash: 'SHA-256' } as const;
-const PROBE = new TextEncoder().encode('dc/vk/probe/v1');
+const PROBE = new TextEncoder().encode(PURPOSES.vkProbe);
 
 /** Whether sync has been turned on for this vault: it holds S and VK. */
 export function syncIsOn(vault: StoredVault): boolean {

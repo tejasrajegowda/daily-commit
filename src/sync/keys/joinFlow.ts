@@ -15,6 +15,7 @@ import {
   sealDeviceId, type CodeInput, type JoinAnswer, type Reveal,
 } from './join.ts';
 import { openSyncKeys, syncIsOn } from './syncKeys.ts';
+import { PURPOSES } from '../../vault/purposes.ts';
 
 // Joining a device by approval (design §3.4), both sides as state machines over the folder the
 // messages travel through and a clock they are handed. The crypto is join.ts's; this is the order.
@@ -249,7 +250,7 @@ export function wipeJoinResult(r: JoinResult): void {
 
 /** Whether two AES-GCM keys are the same key: what one seals, the other opens. */
 async function sameAesKey(raw: Uint8Array<ArrayBuffer>, held: CryptoKey): Promise<boolean> {
-  const probe = utf8Bytes('dc/join/v1/probe'), iv = new Uint8Array(12);
+  const probe = utf8Bytes(PURPOSES.joinProbe), iv = new Uint8Array(12);
   const key = await importAesKey(raw.slice(), ['encrypt']);
   return (await gcmOpen(held, iv, probe, await gcmSeal(key, iv, probe, probe))) !== undefined;
 }

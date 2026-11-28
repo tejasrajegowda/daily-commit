@@ -1,6 +1,7 @@
 import { CipherError } from './cipher.ts';
 import { fromBase64url, toBase64url, utf8Bytes } from './encoding.ts';
 import type { Random } from './random.ts';
+import { PURPOSES } from './purposes.ts';
 
 // How a passphrase or a recovery code becomes a key that opens a copy of the master key (a KEK).
 // New copies always use the constants below. Settings read from storage or a file are used only to
@@ -12,7 +13,7 @@ export const PBKDF2_ITERATIONS = 600_000;
 export const MAX_ITERATIONS = 10_000_000;
 export const SALT_BYTES = 16;
 export const NORM = 'utf8-nfc-trim-v1';
-export const RECOVERY_INFO = 'dc/recovery/v1';
+export const RECOVERY_INFO = PURPOSES.recovery;
 
 /** How a KEK is made; stored beside each copy of the master key. */
 export type KdfSettings =
