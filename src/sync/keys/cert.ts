@@ -139,15 +139,41 @@ export async function verifyCert(blob: SignedBlob, vkPub: CryptoKey, vaultId: st
 }
 
 /**
+ * Whether `c` beats `held` for the same device: the higher serial; at the same serial, words off over
+ * words on (the lesser authority, so a tie can never grant words), then the larger sorted JSON.
+ */
+function beats(c: Certificate, held: Certificate): boolean {
+  if (c.serial !== held.serial) return c.serial > held.serial;
+  if (c.wordsOn !== held.wordsOn) return !c.wordsOn;
+  return sortedJson(c) > sortedJson(held);
+}
+
+/**
  * The certificate each device is known by: its highest serial. Two different certificates with the
- * same serial for one device (both signed with VK) are settled by their sorted JSON, the larger
- * winning, so every device picks the same one whatever order they arrived in.
+ * same serial for one device (both signed with VK, e.g. two approvers re-certifying it while apart)
+ * are settled the same way on every device, whatever order they arrived in: words off first, then
+ * the larger sorted JSON. Such a tie is still a fault to report: see certDisputes.
  */
 export function currentCerts(certs: readonly Certificate[]): ReadonlyMap<string, Certificate> {
   const out = new Map<string, Certificate>();
   for (const c of certs) {
     const held = out.get(c.device);
-    if (!held || c.serial > held.serial || (c.serial === held.serial && sortedJson(c) > sortedJson(held))) out.set(c.device, c);
+    if (!held || beats(c, held)) out.set(c.device, c);
+  }
+  return out;
+}
+
+/**
+ * The devices whose current serial is held by two different certificates: two approvals of one device
+ * that disagree. The pick above keeps every device agreeing; the sync status reports each such device
+ * once, so the user can re-join it.
+ */
+export function certDisputes(certs: readonly Certificate[]): ReadonlySet<string> {
+  const current = currentCerts(certs);
+  const out = new Set<string>();
+  for (const c of certs) {
+    const top = current.get(c.device);
+    if (top && c.serial === top.serial && sortedJson(c) !== sortedJson(top)) out.add(c.device);
   }
   return out;
 }

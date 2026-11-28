@@ -161,7 +161,7 @@ export function openSigningKey(master: CryptoKey, kid: string, id: string, wrap:
 }
 
 /** Opens W and R from their wraps in the vault row. A master key from another vault fails as damaged. */
-export async function openDataKeys(master: CryptoKey, vault: Pick<StoredVault, 'kid' | 'keys'>): Promise<DataKeys> {
+export async function openDataKeys(master: CryptoKey, vault: { readonly kid: string; readonly keys: Pick<StoredVault['keys'], 'w' | 'r'> }): Promise<DataKeys> {
   const [w, r] = await Promise.all([
     openDataKey(master, vault.kid, vault.keys.w.id, vault.keys.w.wrap),
     openDataKey(master, vault.kid, vault.keys.r.id, vault.keys.r.wrap),

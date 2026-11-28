@@ -80,6 +80,9 @@ export interface PortableWrap {
 export interface DataKeyWraps {
   readonly w: { readonly id: string; readonly wrap: Envelope };
   readonly r: { readonly id: string; readonly wrap: Envelope };
+  /** once sync is on: every version of the sync key, and the vault signing key's private half */
+  readonly s?: readonly { readonly id: string; readonly wrap: Envelope }[];
+  readonly v?: { readonly id: string; readonly wrap: Envelope };
 }
 
 /** A vault's key id with its wrapped words and record keys: what opening W and R needs. */
@@ -94,7 +97,8 @@ export interface OpenedBackup {
   readonly body: Uint8Array;
   /**
    * Checks that the backup's words and record keys open under its master key, naming its own
-   * vault, as unlock will open them. Resolves, or rejects with a CipherError.
+   * vault, as unlock will open them, and, once sync is on, every sync key version and the vault
+   * signing key's private half. Resolves, or rejects with a CipherError.
    */
   openKeys(vault: VaultKeyWraps): Promise<void>;
   /**

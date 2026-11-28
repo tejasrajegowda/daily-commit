@@ -84,6 +84,19 @@ test('encoding refuses a copy of the wrong shape, and one longer than a device c
   assert.equal(MAX_DATA_BYTES, 4096);
 });
 
+test('a copy with real device keys holds as many S versions as fit in 4096 bytes, about 58, and refuses one more plainly', async () => {
+  const { copy } = await aCopy(1);
+  const sId = (i: number) => toBase64url(Uint8Array.from({ length: 16 }, (_, k) => (k === 0 ? i : 0x55)));
+  const withS = (n: number): DataCopy => ({ ...cloned(copy), s: Array.from({ length: n }, (_, i) => ({ id: sId(i), madeAt: 1_767_600_000_000 + i, key: bytes(32, i) })) });
+  // u8 version · vault id · R id · R · u8 n · VK point · two u16-prefixed PKCS #8 keys; then 63 bytes per S version
+  const fixed = 1 + (1 + VAULT_ID.length) + (1 + R_ID.length) + 32 + 1 + 65 + 2 + copy.device.sign.length + 2 + copy.device.box.length;
+  const perS = 1 + sId(0).length + 8 + 32;
+  const fits = Math.floor((MAX_DATA_BYTES - fixed) / perS);
+  assert.ok(fits >= 55 && fits < 255, `fits ${fits}`);
+  assert.ok(encodeDataCopy(withS(fits)).length <= MAX_DATA_BYTES);
+  assert.throws(() => encodeDataCopy(withS(fits + 1)), /at most 4096 bytes/);
+});
+
 test('decoding refuses anything but a whole payload of this version: a changed version, a cut or an extra byte', async () => {
   const { copy } = await aCopy();
   const good = encodeDataCopy(cloned(copy));

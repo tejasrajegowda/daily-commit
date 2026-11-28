@@ -40,8 +40,11 @@ import { PURPOSES } from '../../vault/purposes.ts';
 //
 // Re-join of a known device (R2-9): a device whose own unlock is gone, holding its record, asks
 // under its own vault's tag with its own device id and name id. It keeps its record, gets new device
-// keys and a certificate one serial above its highest. It refuses an answer whose seen vector is
-// below a sequence it has already seen from another device (R2-19).
+// keys and a certificate one serial above its highest, of the same kind as before (words-off is
+// chosen once, §3.3). The approver shows which device a re-join replaces and never approves one
+// naming itself. The re-joining device refuses an answer under another vault key than its record's,
+// with an older vault row, or whose seen vector is below a sequence it has already seen from another
+// device (R2-19).
 
 /** Where the join messages travel: the Drive folder, or a stand-in. */
 export interface JoinChannel {
@@ -168,6 +171,15 @@ export interface LocalIdentity {
   readonly nameId: string;
   /** the highest manifest sequence it has seen from each name id */
   readonly seen: Readonly<Record<string, number>>;
+  /** its vault row's generation: a re-join's answer may not carry an older row */
+  readonly generation: number;
+  /**
+   * VK's public half as its record holds it, once sync was on there: a re-join's answer must be under
+   * this same vault key, so an insider who knows the vault id can't hand it a vault of its own
+   */
+  readonly vkPub?: JsonWebKey;
+  /** whether its own certificate said words on, once it had one: a re-join never changes it (§3.3) */
+  readonly wordsOn?: boolean;
 }
 
 export interface JoinerDeps {
@@ -184,13 +196,13 @@ export type JoinerRefusal =
   | 'approver-changed'
   /** the answer didn't open under the key in the code, or its parts don't agree */
   | 'answer'
-  /** the answer is for another vault than the one asked to join */
+  /** the answer is for another vault than the one asked to join; on a re-join, also one under another vault key */
   | 'vault'
-  /** a certificate in it isn't signed with its vault key, or the new device's isn't its own and current */
+  /** a certificate in it isn't signed with its vault key, the new device's isn't its own and current, or a re-join's changes words on or off */
   | 'certificate'
   /** the approver isn't a words-on device of that vault */
   | 'approver'
-  /** its seen vector is below what this device has already seen */
+  /** its seen vector is below what this device has already seen, or (on a re-join) its vault row is older than this device's */
   | 'stale'
   /** its keys don't agree with its vault row */
   | 'keys';
@@ -248,11 +260,16 @@ export function wipeJoinResult(r: JoinResult): void {
   }
 }
 
-/** Whether two AES-GCM keys are the same key: what one seals, the other opens. */
+/** Whether two AES-GCM keys are the same key: what one seals, the other opens. The copy imported is zero-filled. */
 async function sameAesKey(raw: Uint8Array<ArrayBuffer>, held: CryptoKey): Promise<boolean> {
-  const probe = utf8Bytes(PURPOSES.joinProbe), iv = new Uint8Array(12);
-  const key = await importAesKey(raw.slice(), ['encrypt']);
-  return (await gcmOpen(held, iv, probe, await gcmSeal(key, iv, probe, probe))) !== undefined;
+  const probe = utf8Bytes(PURPOSES.joinProbe), iv = systemRandom(12);
+  const copy = raw.slice();
+  try {
+    const key = await importAesKey(copy, ['encrypt']);
+    return (await gcmOpen(held, iv, probe, await gcmSeal(key, iv, probe, probe))) !== undefined;
+  } finally {
+    copy.fill(0);
+  }
 }
 
 export class Joiner {
@@ -374,9 +391,12 @@ export class Joiner {
     } catch {
       return this.#end({ kind: 'refused', reason: 'answer' });
     }
-    // the vault it asked to join, and on a re-join exactly its own record's
+    // the vault it asked to join, and on a re-join exactly its own record's: the same id, and the same vault key
+    // once its record holds one (an insider holding S knows the id and could make a vault of its own under it)
+    const local = this.#rejoin ? this.#deps.local : undefined;
     if ((await vaultTag(a.vaultId)) !== this.#tag) return this.#end({ kind: 'refused', reason: 'vault' });
-    if (this.#rejoin && a.vaultId !== this.#deps.local?.vaultId) return this.#end({ kind: 'refused', reason: 'vault' });
+    if (this.#rejoin && a.vaultId !== local?.vaultId) return this.#end({ kind: 'refused', reason: 'vault' });
+    if (local?.vkPub !== undefined && jwkText(a.vkPub) !== jwkText(local.vkPub)) return this.#end({ kind: 'refused', reason: 'vault' });
     if (a.deviceId !== this.#deviceId) return this.#end({ kind: 'refused', reason: 'answer' });
 
     // every certificate signed with the vault key the answer pins; its own names it, with its own keys, and is current
@@ -398,10 +418,13 @@ export class Joiner {
     const certs = currentCerts([...others, cert]);
     if (sortedJson(certs.get(this.#deviceId)) !== sortedJson(cert)) return this.#end({ kind: 'refused', reason: 'certificate' });
     if (![...certs.values()].some(c => c.nameId === this.#approverName && c.wordsOn && c.device !== this.#deviceId)) return this.#end({ kind: 'refused', reason: 'approver' });
+    // a re-join keeps the kind of device it was: words-off is chosen once (§3.3)
+    if (local?.wordsOn !== undefined && cert.wordsOn !== local.wordsOn) return this.#end({ kind: 'refused', reason: 'certificate' });
 
-    // never an older view than this device has already seen from another device (R2-19)
-    if (this.#rejoin) {
-      for (const [name, n] of Object.entries(this.#deps.local?.seen ?? {})) {
+    // never an older view than this device has already seen from another device (R2-19), nor an older vault row
+    if (local) {
+      if (a.vaultRow.generation < local.generation) return this.#end({ kind: 'refused', reason: 'stale' });
+      for (const [name, n] of Object.entries(local.seen)) {
         if (name !== this.#nameId && (a.seen[name] ?? 0) < n) return this.#end({ kind: 'refused', reason: 'stale' });
       }
     }
@@ -452,7 +475,10 @@ export class Joiner {
     const s: { id: string; madeAt: number; key: Uint8Array<ArrayBuffer> }[] = [];
     for (const v of a.s) {
       const madeAt = made.get(v.id);
-      if (madeAt === undefined) return undefined;
+      if (madeAt === undefined) {
+        for (const done of s) done.key.fill(0);
+        return undefined;
+      }
       s.push({ id: v.id, madeAt, key: fromBase64url(v.key) });
     }
     const copy: DataCopy = {
@@ -525,16 +551,29 @@ export type ApproverRefusal =
   | 'sealed-id'
   /** the reveal isn't what was committed to */
   | 'commitment'
-  /** its name id is another device's, or its device id goes with another name id */
+  /** it names this approver itself, its name id is another device's, or its device id goes with another name id */
   | 'identity'
+  /** a re-join approved with words on or off other than the device's current certificate says (§3.3: chosen once) */
+  | 'words-change'
   /** the user said no */
   | 'declined';
+
+/** The device a re-join replaces: its current certificate's name id, kind and serial. */
+export interface Replaces {
+  readonly nameId: string;
+  readonly wordsOn: boolean;
+  readonly serial: number;
+}
 
 export type ApproverState =
   | { readonly kind: 'idle' }
   /** its key is posted; waiting for the new device to reveal */
   | { readonly kind: 'waiting'; readonly joinId: string }
-  | { readonly kind: 'code'; readonly joinId: string; readonly code: string }
+  /**
+   * the code is shown. `replaces` is there when the request re-joins a device this vault already
+   * certified: the screen must say which device it replaces before the yes, and the approval keeps its kind.
+   */
+  | { readonly kind: 'code'; readonly joinId: string; readonly code: string; readonly replaces?: Replaces }
   | { readonly kind: 'approved'; readonly joinId: string; readonly wordsOn: boolean }
   | { readonly kind: 'refused'; readonly joinId: string; readonly reason: ApproverRefusal }
   | { readonly kind: 'expired'; readonly joinId: string };
@@ -543,6 +582,12 @@ export interface PendingRequest {
   readonly joinId: string;
   /** when it was made, or first seen here if its time is ahead */
   readonly at: number;
+}
+
+interface HeldCerts {
+  readonly held: readonly { readonly cert: Certificate; readonly blob: SignedBlob }[];
+  /** the current certificate of each device */
+  readonly current: ReadonlyMap<string, Certificate>;
 }
 
 interface Taken {
@@ -568,6 +613,8 @@ export class Approver {
   readonly #done = new Set<string>();
   /** when each request was first seen here, by this device's clock */
   readonly #firstSeen = new Map<string, number>();
+  /** the certificates it holds that VK signed, worked out once: the vault it is handed doesn't change */
+  #held: Promise<HeldCerts> | undefined;
 
   constructor(deps: ApproverDeps) {
     if (!isNameId(deps.nameId)) throw new TypeError('join: the approver\'s name id is malformed');
@@ -595,7 +642,40 @@ export class Approver {
 
   #expired(since: number): boolean { return this.#deps.clock() - since > REQUEST_LIFETIME_MS; }
 
-  /** Requests waiting to be taken, oldest first: not expired, not answered by anyone, not the one taken now. */
+  /** The certificates it holds, each checked against VK (one that fails is left out), and the current one per device. */
+  #certs(): Promise<HeldCerts> {
+    this.#held ??= (async () => {
+      const { row, certs } = this.#deps.vault;
+      const pub = row.keys.v?.pub;
+      if (!pub) throw new TypeError('join: sync is not on for this vault');
+      const vkPub = await crypto.subtle.importKey('jwk', { kty: pub.kty, crv: pub.crv, x: pub.x, y: pub.y }, VK_ALG, true, ['verify']);
+      const held: { cert: Certificate; blob: SignedBlob }[] = [];
+      for (const blob of certs) {
+        const c = await verifyCert(blob, vkPub, row.vault_id);
+        if (!('refused' in c)) held.push({ cert: c, blob });
+      }
+      return { held, current: currentCerts(held.map(h => h.cert)) };
+    })();
+    return this.#held;
+  }
+
+  /**
+   * Whether a reveal's identity can't be approved here: it names this approver itself (by name id, or by
+   * the device id its own certificate names), or a name id and device id that don't go together.
+   */
+  #identityClash(current: ReadonlyMap<string, Certificate>, nameId: string, deviceId: string): boolean {
+    if (nameId === this.#deps.nameId) return true;
+    for (const c of current.values()) {
+      if ((c.nameId === nameId) !== (c.device === deviceId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Requests waiting to be taken, oldest first: not expired, not the one taken now, and not answered:
+   * a request counts as answered only by an approver's key that reads and is bound to its commitment,
+   * so an unreadable or unbound file in its place hides nothing.
+   */
   async pending(): Promise<readonly PendingRequest[]> {
     const tag = await this.#vaultTag();
     const names = await this.#deps.channel.list(joinPrefix(tag));
@@ -606,9 +686,13 @@ export class Approver {
     }
     const out: PendingRequest[] = [];
     for (const [joinId, parts] of byId) {
-      if (!parts.has('req') || parts.has('ape') || this.#done.has(joinId) || this.#taken?.joinId === joinId) continue;
+      if (!parts.has('req') || this.#done.has(joinId) || this.#taken?.joinId === joinId) continue;
       const req = readReq(await this.#deps.channel.get(this.#name(tag, joinId, 'req')));
       if (!req) continue;
+      if (parts.has('ape')) {
+        const ape = readApe(await this.#deps.channel.get(this.#name(tag, joinId, 'ape')));
+        if (ape && sameBytes(ape.c, req.c)) continue;
+      }
       const since = this.#since(joinId, req.at);
       if (!this.#expired(since)) out.push({ joinId, at: since });
     }
@@ -672,11 +756,18 @@ export class Approver {
     const key = await joinKey(t.pair.priv, pn, codeTranscript(input));
     const check = await checkReveal(reveal, t.c, key);
     if ('refused' in check) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: check.refused });
+    // no code for a request this device can't approve; a re-join shows the device it replaces
+    const { current } = await this.#certs();
+    if (this.#identityClash(current, reveal.nameId, check.deviceId)) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'identity' });
+    const was = current.get(check.deviceId);
     t.revBytes = revBytes.slice();
     t.reveal = reveal;
     t.deviceId = check.deviceId;
     t.key = key;
-    this.#state = { kind: 'code', joinId: t.joinId, code: await codeOf(input) };
+    this.#state = {
+      kind: 'code', joinId: t.joinId, code: await codeOf(input),
+      ...(was ? { replaces: { nameId: was.nameId, wordsOn: was.wordsOn, serial: was.serial } } : {}),
+    };
     return this.#state;
   }
 
@@ -684,7 +775,8 @@ export class Approver {
    * The user has compared the codes and says yes, choosing words on or off for the new device. The
    * request and reveal are checked once more; the master key is opened through the door; the new
    * device's certificate is signed with VK, one serial above its highest; the answer is sealed under
-   * the join key and posted. A door that doesn't open leaves the code shown.
+   * the join key and posted. A door that doesn't open leaves the code shown. A re-join keeps the kind
+   * of device its current certificate names: another choice is refused (`words-change`) and posts nothing.
    */
   async approve(choice: { readonly wordsOn: boolean }): Promise<ApproverState> {
     if (this.#state.kind !== 'code') return this.#state;
@@ -697,18 +789,13 @@ export class Approver {
     const origin = row.sync_origin;
     if (!vkPubJwk || !origin) return this.#state;
 
-    // the certificates it holds, each checked against VK; the new device's identity must not collide
-    const vkPub = await crypto.subtle.importKey('jwk', { kty: vkPubJwk.kty, crv: vkPubJwk.crv, x: vkPubJwk.x, y: vkPubJwk.y }, VK_ALG, true, ['verify']);
-    const held: { cert: Certificate; blob: SignedBlob }[] = [];
-    for (const blob of this.#deps.vault.certs) {
-      const c = await verifyCert(blob, vkPub, row.vault_id);
-      if (!('refused' in c)) held.push({ cert: c, blob });
-    }
-    const current = currentCerts(held.map(h => h.cert));
-    for (const c of current.values()) {
-      if ((c.nameId === reveal.nameId) !== (c.device === deviceId)) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'identity' });
-    }
-    const serial = (current.get(deviceId)?.serial ?? 0) + 1;
+    // the certificates it holds, each checked against VK; the new device's identity must not collide,
+    // and a re-join keeps its kind (§3.3: words-off is chosen once)
+    const { held, current } = await this.#certs();
+    if (this.#identityClash(current, reveal.nameId, deviceId)) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'identity' });
+    const was = current.get(deviceId);
+    if (was && was.wordsOn !== choice.wordsOn) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'words-change' });
+    const serial = (was?.serial ?? 0) + 1;
     const keep = held.filter(h => h.cert.device !== deviceId && sortedJson(current.get(h.cert.device)) === sortedJson(h.cert));
 
     const sealed = await this.#deps.openMaster(async raw => {
@@ -749,10 +836,11 @@ export class Approver {
     return this.#state;
   }
 
+  /** A request ends: never taken again, and its one-time key, the reveal and the join key are dropped. */
   async #finish(state: ApproverState): Promise<ApproverState> {
     if (this.#taken) {
       this.#done.add(this.#taken.joinId);
-      this.#taken = { ...this.#taken, key: undefined };
+      this.#taken = undefined;
     }
     this.#state = state;
     return state;

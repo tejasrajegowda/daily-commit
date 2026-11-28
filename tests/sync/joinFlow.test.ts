@@ -13,7 +13,7 @@ import { deviceKeysHold, devicePublicJwks, makeDeviceKeys, openDeviceKeys } from
 import { checkReveal, code, codeTranscript, importJoinPub, joinKey, makeJoinPair, sealAnswer, type JoinAnswer } from '../../src/sync/keys/join.ts';
 import {
   Approver, CLEANUP_AFTER_MS, Joiner, REQUEST_LIFETIME_MS, joinFileName, wipeJoinResult,
-  type ApproverVault, type JoinChannel, type JoinResult, type MasterDoor,
+  type ApproverVault, type JoinChannel, type JoinResult, type JoinerState, type LocalIdentity, type MasterDoor,
 } from '../../src/sync/keys/joinFlow.ts';
 import { enableSync, openSyncKeys } from '../../src/sync/keys/syncKeys.ts';
 import { counterRandom, GOLDEN_MADE, GOLDEN_PASSPHRASE } from '../vault/vectors.ts';
@@ -79,6 +79,34 @@ function fakeHome(): Promise<Home> {
   return fake;
 }
 
+const INSIDER_PASS: Secret = { method: 'passphrase', text: 'CANARY insider passphrase' };
+let insider: Promise<Home> | undefined;
+/**
+ * A vault an insider made under the real vault's id: a holder of S (a words-off device, a removed one)
+ * knows that id, so it can make its own M, W, R, S and VK and sign certificates for it.
+ */
+function insiderHome(): Promise<Home> {
+  insider ??= (async () => {
+    const real = await realHome();
+    const { vault, wrappers: [passphrase, recovery] } = await freshVault(INSIDER_PASS.text);
+    const own = { ...vault, vault_id: real.row.vault_id };
+    const made = await enableSync({ vault: own, passphrase, recovery }, INSIDER_PASS, 'device-insider', n => crypto.getRandomValues(new Uint8Array(n)), T0);
+    if (made.kind !== 'Saved') throw new Error('sync did not turn on');
+    const rows: VaultRowsIn = { vault: made.value, passphrase, recovery };
+    const door: MasterDoor = job => withRawMasterKey(rows, INSIDER_PASS, job);
+    const opened = await door(async raw => (await openSyncKeys((await importMaster(raw.slice())).master, made.value)).vkPriv);
+    if (opened.kind !== 'Done' || !opened.value) throw new Error('no VK');
+    return { row: made.value, tag: real.tag, door, vkPriv: opened.value,
+      approverCert: await certFor(opened.value, made.value.vault_id, 'device-insider', '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', true) };
+  })();
+  return insider;
+}
+
+/** What a device of the real vault knows of it, for a re-join. */
+function localOf(h: Home, deviceId: string, nameId: string, more: Partial<LocalIdentity> = {}): LocalIdentity {
+  return { vaultId: h.row.vault_id, deviceId, nameId, seen: {}, generation: h.row.generation, vkPub: h.row.keys.v?.pub, ...more };
+}
+
 function approverOn(h: Home, channel: JoinChannel, clock: () => number, vault?: Partial<ApproverVault>, nameId = APPROVER_NAME): Approver {
   return new Approver({
     channel, clock, nameId, openMaster: h.door,
@@ -104,6 +132,19 @@ async function join(j: Joiner, a: Approver, tag: string, wordsOn: boolean): Prom
   const result = j.result();
   assert.ok(result, `joiner ended ${JSON.stringify(j.state())}`);
   return result;
+}
+
+/** Runs both sides as far as the joiner's answer, both tapping; the joiner's final state. */
+async function tryJoin(j: Joiner, a: Approver, tag: string, wordsOn: boolean): Promise<JoinerState> {
+  await j.start(tag);
+  await a.step();
+  await j.step();
+  await a.step();
+  assert.ok(j.code());
+  assert.equal(a.code(), j.code());
+  await j.confirm();
+  assert.equal((await a.approve({ wordsOn })).kind, 'approved');
+  return j.step();
 }
 
 /** Whether two AES keys are the same key: what one seals, the other opens. */
@@ -209,7 +250,7 @@ test('a words-off join: no M, no W; the device copy it builds opens to R and eve
 
 /** Someone controlling the folder, playing an approver with a vault of its own, written by hand from the join's crypto. */
 class FakeApprover {
-  readonly name = '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b';
+  readonly name: string;
   readonly channel: FakeChannel;
   readonly tag: string;
   readonly f: Home;
@@ -222,11 +263,12 @@ class FakeApprover {
   #deviceId = '';
   #reveal: Record<string, unknown> = {};
 
-  constructor(channel: FakeChannel, tag: string, f: Home, at: number) {
+  constructor(channel: FakeChannel, tag: string, f: Home, at: number, name = '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b') {
     this.channel = channel;
     this.tag = tag;
     this.f = f;
     this.at = at;
+    this.name = name;
   }
 
   /** Answers the request under its own one-time key, as an approver would. */
@@ -265,17 +307,21 @@ class FakeApprover {
     return code(input);
   }
 
-  /** Approves into its own vault: every key and certificate valid, but for a vault the joiner never asked to join. */
-  async approve(): Promise<void> {
+  /**
+   * Approves into the vault it holds, every key and certificate valid for it, with none of the real
+   * approver's rules: its own vault (one the joiner never asked to join), an insider's vault under the
+   * real vault's id, or the real vault with a words choice the real approver would refuse.
+   */
+  async approve(wordsOn = true): Promise<void> {
     const { row, door, vkPriv, approverCert } = this.f;
     const rev = this.#reveal, key = this.#key;
     assert.ok(key && row.sync_origin && row.keys.v);
     const origin = row.sync_origin, vkPub = row.keys.v.pub;
-    const cert = await signCert({ device: this.#deviceId, nameId: rev.name as string, signPub: rev.signPub as JsonWebKey, boxPub: rev.boxPub as JsonWebKey, wordsOn: true, vaultId: row.vault_id, serial: 1 }, vkPriv);
+    const cert = await signCert({ device: this.#deviceId, nameId: rev.name as string, signPub: rev.signPub as JsonWebKey, boxPub: rev.boxPub as JsonWebKey, wordsOn, vaultId: row.vault_id, serial: 1 }, vkPriv);
     const done = await door(async raw => {
       const keys = await exportVaultKeys((await importMaster(raw.slice())).master, row);
       const answer: JoinAnswer = {
-        vaultId: row.vault_id, origin, deviceId: this.#deviceId, m: b64u(raw), w: b64u(keys.w), r: b64u(keys.r),
+        vaultId: row.vault_id, origin, deviceId: this.#deviceId, ...(wordsOn ? { m: b64u(raw), w: b64u(keys.w) } : {}), r: b64u(keys.r),
         s: keys.s.map(s => ({ id: s.id, key: b64u(s.key) })), vkPub, vaultRow: row, cert, certs: [approverCert, cert], removed: [], seen: {},
       };
       return sealAnswer(answer, key);
@@ -317,7 +363,9 @@ test('a fake approver with its own vault: its code differs from the real approve
   for (let i = 0; i < 5; i++) await joiner.step();
   assert.equal(joiner.result(), undefined);
   assert.equal(joiner.state().kind, 'code');
-  // and even a mistaken tap gets nothing: the answer is for another vault than the one it asked to join
+  // an outsider's vault is refused even after a mistaken tap: the answer is for another vault id than the one
+  // it asked to join. (An insider who knows this vault's id is stopped on a first join only by the codes
+  // compared on both devices; see the insider tests below.)
   await joiner.confirm();
   await joiner.step();
   assert.equal(joiner.result(), undefined);
@@ -481,7 +529,7 @@ test('a re-join keeps the local record\'s device id and name id, with new device
   const again = new FakeChannel();
   const j = new Joiner({
     channel: again, clock: clock.now, newDeviceId: () => { throw new Error('a re-join makes no new device id'); },
-    local: { vaultId: r1.vaultId, deviceId: r1.deviceId, nameId: r1.nameId, seen: { [r1.nameId]: 40, [APPROVER_NAME]: 7 } },
+    local: localOf(h, r1.deviceId, r1.nameId, { seen: { [r1.nameId]: 40, [APPROVER_NAME]: 7 }, wordsOn: false }),
   });
   const r2 = await join(j, approverOn(h, again, clock.now, { certs: [h.approverCert, r1.certBlob] }), h.tag, false);
   assert.equal(r2.rejoin, true);
@@ -496,7 +544,7 @@ test('a re-join keeps the local record\'s device id and name id, with new device
 test('a joiner holding a record of another vault joins as a new device, not a re-join', async () => {
   const h = await realHome();
   const channel = new FakeChannel(), clock = manualClock(T0);
-  const j = new Joiner({ channel, clock: clock.now, newDeviceId: () => 'device-fresh', local: { vaultId: 'vault-elsewhere', deviceId: 'device-old', nameId: 'c'.repeat(32), seen: {} } });
+  const j = new Joiner({ channel, clock: clock.now, newDeviceId: () => 'device-fresh', local: { vaultId: 'vault-elsewhere', deviceId: 'device-old', nameId: 'c'.repeat(32), seen: {}, generation: 9 } });
   const r = await join(j, approverOn(h, channel, clock.now), h.tag, true);
   assert.equal(r.rejoin, false);
   assert.equal(r.deviceId, 'device-fresh');
@@ -510,7 +558,7 @@ test('a re-joining device refuses an answer whose seen vector is below a sequenc
   const r1 = await join(new Joiner({ channel: first, clock: clock.now, newDeviceId: nextDevice }), approverOn(h, first, clock.now), h.tag, false);
   const again = new FakeChannel();
   const j = new Joiner({ channel: again, clock: clock.now, newDeviceId: nextDevice,
-    local: { vaultId: r1.vaultId, deviceId: r1.deviceId, nameId: r1.nameId, seen: { [APPROVER_NAME]: 9 } } });
+    local: localOf(h, r1.deviceId, r1.nameId, { seen: { [APPROVER_NAME]: 9 } }) });
   const a = approverOn(h, again, clock.now, { certs: [h.approverCert, r1.certBlob] });
   await j.start(h.tag);
   await a.step();
@@ -528,7 +576,7 @@ test('the approver refuses a joiner claiming a name id another device already ho
   const channel = new FakeChannel(), clock = manualClock(T0);
   // it pretends to be a re-join of a device under the approver's own name id
   const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice,
-    local: { vaultId: h.row.vault_id, deviceId: 'device-impostor', nameId: APPROVER_NAME, seen: {} } });
+    local: localOf(h, 'device-impostor', APPROVER_NAME) });
   const a = approverOn(h, channel, clock.now);
   await j.start(h.tag);
   await a.step();
@@ -537,6 +585,164 @@ test('the approver refuses a joiner claiming a name id another device already ho
   assert.equal((await a.approve({ wordsOn: true })).kind, 'refused');
   assert.equal((a.state() as { reason?: string }).reason, 'identity');
   assert.equal((await channel.list('')).some(n => n.endsWith('.ans')), false);
+});
+
+test('a re-join keeps the kind of device: an approval that would turn words on or off is refused and posts nothing (§3.3)', async () => {
+  const h = await realHome();
+  for (const [was, asked] of [[false, true], [true, false]] as const) {
+    const clock = manualClock(T0);
+    const first = new FakeChannel();
+    const r1 = await join(new Joiner({ channel: first, clock: clock.now, newDeviceId: nextDevice }), approverOn(h, first, clock.now), h.tag, was);
+    const again = new FakeChannel();
+    const j = new Joiner({ channel: again, clock: clock.now, newDeviceId: nextDevice, local: localOf(h, r1.deviceId, r1.nameId, { wordsOn: was }) });
+    const a = approverOn(h, again, clock.now, { certs: [h.approverCert, r1.certBlob] });
+    await j.start(h.tag);
+    await a.step();
+    await j.step();
+    await a.step();
+    assert.equal(a.code(), j.code());
+    await j.confirm();
+    const s = await a.approve({ wordsOn: asked });
+    assert.equal(s.kind, 'refused', `was ${was}, asked ${asked}`);
+    assert.equal((s as { reason?: string }).reason, 'words-change');
+    assert.equal((await again.list('')).some(n => n.endsWith('.ans')), false);
+    for (let i = 0; i < 3; i++) await j.step();
+    assert.equal(j.result(), undefined);
+  }
+});
+
+test('the approver shows which device a re-join replaces, and refuses a request naming the approver itself before any code', async () => {
+  const h = await realHome();
+  const clock = manualClock(T0);
+  const first = new FakeChannel();
+  const r1 = await join(new Joiner({ channel: first, clock: clock.now, newDeviceId: nextDevice }), approverOn(h, first, clock.now), h.tag, false);
+  // a re-join: the code comes with the device it replaces
+  {
+    const channel = new FakeChannel();
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local: localOf(h, r1.deviceId, r1.nameId, { wordsOn: false }) });
+    const a = approverOn(h, channel, clock.now, { certs: [h.approverCert, r1.certBlob] });
+    await j.start(h.tag);
+    await a.step();
+    await j.step();
+    await a.step();
+    const s = a.state();
+    assert.equal(s.kind, 'code');
+    assert.deepEqual((s as { replaces?: unknown }).replaces, { nameId: r1.nameId, wordsOn: false, serial: 1 });
+  }
+  // a new device replaces nothing
+  {
+    const channel = new FakeChannel();
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice });
+    const a = approverOn(h, channel, clock.now, { certs: [h.approverCert, r1.certBlob] });
+    await j.start(h.tag);
+    await a.step();
+    await j.step();
+    await a.step();
+    assert.equal(a.state().kind, 'code');
+    assert.equal('replaces' in a.state(), false);
+  }
+  // a request naming the approver's own device id and name id: refused before any code, nothing posted
+  {
+    const channel = new FakeChannel();
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local: localOf(h, APPROVER_DEVICE, APPROVER_NAME) });
+    const a = approverOn(h, channel, clock.now);
+    await j.start(h.tag);
+    await a.step();
+    await j.step();
+    await a.step();
+    assert.equal(a.code(), undefined);
+    assert.equal((a.state() as { reason?: string }).reason, 'identity');
+    assert.equal((await a.approve({ wordsOn: true })).kind, 'refused');
+    assert.equal((await channel.list('')).some(n => n.endsWith('.ans')), false);
+  }
+});
+
+test('a re-joining device refuses an answer under another vault key (an insider playing approver with this vault\'s id), an older vault row, and a certificate of another kind', async () => {
+  const h = await realHome(), ins = await insiderHome();
+  const clock = manualClock(T0);
+  const local = localOf(h, 'device-rejoining', 'd'.repeat(32), { wordsOn: true });
+  // an insider's vault under the real vault id: every check passes but the vault key it pins
+  for (const wordsOn of [true, false]) {
+    const channel = new FakeChannel();
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local: { ...local, wordsOn } });
+    const fake = new FakeApprover(channel, h.tag, ins, T0);
+    await j.start(h.tag);
+    await fake.answerKey();
+    await j.step();
+    assert.equal(await fake.readReveal(), j.code());
+    await fake.approve(wordsOn);
+    await j.confirm();
+    await j.step();
+    assert.deepEqual(j.state(), { kind: 'refused', reason: 'vault' }, `words ${wordsOn}`);
+    assert.equal(j.result(), undefined);
+  }
+  // the real approver, but its vault row is older than the one this device's record holds
+  {
+    const channel = new FakeChannel();
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local: { ...local, generation: h.row.generation + 1 } });
+    assert.deepEqual(await tryJoin(j, approverOn(h, channel, clock.now), h.tag, true), { kind: 'refused', reason: 'stale' });
+  }
+  // the real vault key, but a certificate that turns a words-off device into a full one (no real approver signs it)
+  {
+    const channel = new FakeChannel();
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local: { ...local, wordsOn: false } });
+    const fake = new FakeApprover(channel, h.tag, h, T0, APPROVER_NAME);
+    await j.start(h.tag);
+    await fake.answerKey();
+    await j.step();
+    assert.equal(await fake.readReveal(), j.code());
+    await fake.approve(true);
+    await j.confirm();
+    await j.step();
+    assert.deepEqual(j.state(), { kind: 'refused', reason: 'certificate' });
+    assert.equal(j.result(), undefined);
+  }
+  // the same device with everything matching re-joins
+  {
+    const channel = new FakeChannel();
+    const r = await join(new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local }), approverOn(h, channel, clock.now), h.tag, true);
+    assert.equal(r.rejoin, true);
+    wipeJoinResult(r);
+  }
+});
+
+test('an insider holding this vault\'s id, playing approver on a first join, gets nothing before the new device\'s own tap', async () => {
+  const h = await realHome(), ins = await insiderHome();
+  const channel = new FakeChannel(), clock = manualClock(T0);
+  const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice });
+  const fake = new FakeApprover(channel, h.tag, ins, T0);
+  await j.start(h.tag);
+  await fake.answerKey();
+  await j.step();
+  assert.equal(await fake.readReveal(), j.code());
+  await fake.approve(true);
+  for (let i = 0; i < 5; i++) await j.step();
+  assert.equal(j.result(), undefined);
+  assert.equal(j.state().kind, 'code');
+});
+
+test('an unreadable approver\'s key, or one bound to another request, does not hide a request: the approver takes it', async () => {
+  const h = await realHome();
+  for (const junk of ['unreadable', 'another commitment'] as const) {
+    const channel = new FakeChannel(), clock = manualClock(T0);
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice });
+    await j.start(h.tag);
+    const req = (await channel.list('')).find(n => n.endsWith('.req'));
+    assert.ok(req);
+    const ape = req.replace(/\.req$/, '.ape');
+    if (junk === 'unreadable') await channel.put(ape, new TextEncoder().encode('CANARY-TEST junk'));
+    else {
+      const pair = await makeJoinPair();
+      channel.setJson(ape, { f: 1, part: 'ape', c: b64u(new Uint8Array(32).fill(5)), pe: b64u(pair.raw), nE: b64u(new Uint8Array(32).fill(6)), name: '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', at: T0 });
+    }
+    const a = approverOn(h, channel, clock.now);
+    assert.equal((await a.pending()).length, 1, junk);
+    assert.equal((await a.step()).kind, 'waiting');
+    await j.step();
+    await a.step();
+    assert.ok(j.code());
+    assert.equal(a.code(), j.code());
+  }
 });
 
 // ---- cleanup ----

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { sortedJson } from '../../src/vault/aad.ts';
-import { CERT_CONTEXT, certSignedBytes, currentCerts, signCert, verifyCert, type Certificate, type SignedBlob } from '../../src/sync/keys/cert.ts';
+import { CERT_CONTEXT, certDisputes, certSignedBytes, currentCerts, signCert, verifyCert, type Certificate, type SignedBlob } from '../../src/sync/keys/cert.ts';
 import { devicePublicJwks, makeDeviceKeys } from '../../src/sync/keys/deviceKeys.ts';
 
 // Device certificates: signed with the vault signing key VK and nothing else. A device's own key,
@@ -117,6 +117,24 @@ test('serial 2 replaces serial 1 for the same device, whatever order they come i
     assert.deepEqual(current.get('device-b'), b1);
   }
   assert.equal(currentCerts([]).size, 0);
+});
+
+test('at a same-serial tie words off wins over words on, whatever the JSON, and certDisputes names that device', async () => {
+  // a pair whose sorted JSON alone would pick the words-on one
+  let on: Certificate, off: Certificate;
+  do {
+    on = (await certFor('device-a', 3, true)).cert;
+    off = (await certFor('device-a', 3, false)).cert;
+  } while (sortedJson(on) < sortedJson(off));
+  const b1 = (await certFor('device-b', 1)).cert, a2 = (await certFor('device-a', 2)).cert;
+  for (const order of [[on, off, b1], [off, on, b1], [b1, on, a2, off]]) assert.deepEqual(currentCerts(order).get('device-a'), off);
+  assert.deepEqual([...certDisputes([on, off, b1])], ['device-a']);
+  assert.deepEqual([...certDisputes([b1, off, a2, on])], ['device-a']);
+  // no dispute: one certificate, the same one twice, or a tie below the top serial
+  assert.equal(certDisputes([on, b1]).size, 0);
+  assert.equal(certDisputes([on, { ...on }]).size, 0);
+  const a4 = (await certFor('device-a', 4)).cert;
+  assert.equal(certDisputes([on, off, a4]).size, 0);
 });
 
 test('two different certificates with the same serial for one device: the same one wins in any order', async () => {

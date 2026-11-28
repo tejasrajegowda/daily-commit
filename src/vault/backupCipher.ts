@@ -1,7 +1,7 @@
 import { BackupError, CipherError, type BackupCipher, type VaultKeyWraps } from './cipher.ts';
 import { gcmOpen, gcmSeal } from './gcm.ts';
 import { checkKdf, type KekSecret } from './kdf.ts';
-import { deriveBackupKey, importMaster, openDataKeys, unwrapMaster, SecretError, type DataKeys, type OpenKeys } from './keys.ts';
+import { deriveBackupKey, importMaster, openDataKeys, openSigningKey, openSyncKey, unwrapMaster, SecretError, type DataKeys, type OpenKeys } from './keys.ts';
 import { readCode } from './recovery.ts';
 import { rowCipher } from './rowCipher.ts';
 
@@ -61,6 +61,13 @@ export function backupCipher(keys?: Pick<OpenKeys, 'backup'>): BackupCipher {
         body,
         async openKeys(vault) {
           await keysOf(vault);
+          // a synced vault's sync keys and signing key too, so a backup whose sync wraps are damaged
+          // is refused here rather than at the first sync after the restore
+          const { s = [], v } = vault.keys;
+          await Promise.all([
+            ...s.map(x => openSyncKey(master, vault.kid, x.id, x.wrap)),
+            ...(v ? [openSigningKey(master, vault.kid, v.id, v.wrap)] : []),
+          ]);
         },
         async testOpen(vault, ctx, env) {
           (await rowCipher(await keysOf(vault)).open(ctx, env)).fill(0);

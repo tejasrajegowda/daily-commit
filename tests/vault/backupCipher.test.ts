@@ -4,6 +4,7 @@ import { backupCipher } from '../../src/vault/backupCipher.ts';
 import { BackupError, CipherError, type Secret } from '../../src/vault/cipher.ts';
 import { rowCipher } from '../../src/vault/rowCipher.ts';
 import { TABLE_TAGS } from '../../src/vault/tags.ts';
+import { enableSync } from '../../src/sync/keys/syncKeys.ts';
 import { GOLDEN_BODY, GOLDEN_CODE, GOLDEN_PASSPHRASE, OBSERVATION_ID } from './vectors.ts';
 import { flipByte, freshVault, goldenVault, hex, utf8 } from './helpers.ts';
 
@@ -30,6 +31,23 @@ test('a body opens with the passphrase, and separately with the recovery code ho
   assert.equal(new TextDecoder().decode((await opener.openBody(HEADER, IV, sealed, wraps, PASS)).body), 'CANARY-TEST body');
   const sloppy = GOLDEN_CODE.toLowerCase().replace(/ /g, '-');
   assert.equal(new TextDecoder().decode((await opener.openBody(HEADER, IV, sealed, wraps, { method: 'recovery', text: sloppy })).body), 'CANARY-TEST body');
+});
+
+test('an opened backup test-opens the sync keys too: a damaged sync key or vault signing key wrap is refused', async () => {
+  const { made, wraps, sealed } = await golden();
+  const on = await enableSync({ vault: made.vault, ...wraps }, PASS, 'device-a', n => crypto.getRandomValues(new Uint8Array(n)), made.vault.created_at + 1000);
+  assert.equal(on.kind, 'Saved');
+  if (on.kind !== 'Saved') return;
+  const row = on.value;
+  const [s] = row.keys.s ?? [];
+  const v = row.keys.v;
+  assert.ok(s && v);
+  const opened = await backupCipher().openBody(HEADER, IV, sealed, wraps, PASS);
+  await opened.openKeys(row);
+  const isDamaged = (e: unknown) => e instanceof CipherError && e.failure === 'damaged';
+  await assert.rejects(opened.openKeys({ ...row, keys: { ...row.keys, s: [{ ...s, wrap: { ...s.wrap, ct: flipByte(s.wrap.ct, 3) } }] } }), isDamaged);
+  await assert.rejects(opened.openKeys({ ...row, keys: { ...row.keys, v: { ...v, wrap: { ...v.wrap, ct: flipByte(v.wrap.ct, 3) } } } }), isDamaged);
+  await assert.rejects(opened.openKeys({ ...row, keys: { ...row.keys, s: [{ ...s, id: v.id }] } }), isDamaged);   // S's wrap under another id
 });
 
 test('a wrong passphrase, a wrong code, or text that isn\'t a code is a wrong secret', async () => {
