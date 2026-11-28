@@ -133,9 +133,11 @@ test('the guard catches a cipher call made inside a write\'s transaction', async
   const { core } = await opened();
   const c = core.session?.cipher ?? cipher();
   await assert.rejects(core.write({
-    tables: ['settings'],
+    tables: ['device'],
     prepare: async () => ({
-      puts: [{ table: 'settings', row: { key: 'x', updated_at: 1, updated_by: 'dev' } }],   // an empty write opens no transaction
+      // an empty write opens no transaction, nor does one whose rows keep their values (a synced row with none):
+      // a device row is always stored
+      puts: [{ table: 'device', row: { key: 'guard-check', value: 1 } }],
       check: async () => { await c.seal({ table: 'set', id: 'x', slot: 'r' }, Uint8Array.of(1)); return undefined; },
       apply: () => {},
       value: undefined,

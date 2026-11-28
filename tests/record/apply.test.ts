@@ -3,7 +3,7 @@
 // merge registers can be thrown away and rebuilt from the log at any time (plan ruling P3). Invented data only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { openLine, sealLine, type ChangeLine } from '../../src/record/changes.ts';
+import { LOG_BASELINE, openLine, sealLine, type ChangeLine } from '../../src/record/changes.ts';
 import { HLC_LAST, storedHlc } from '../../src/record/clock.ts';
 import { OWN_LAST_AT, type RecordCore } from '../../src/record/core.ts';
 import type { ApplyOptions } from '../../src/record/apply.ts';
@@ -12,15 +12,17 @@ import type { ChangeRow } from '../../src/record/rows.ts';
 import { createHabit, editHabit, type NewHabit } from '../../src/record/ops/habits.ts';
 import { logObservation, planDay } from '../../src/record/ops/observations.ts';
 import { closeDay, reopenDay, saveDayWords } from '../../src/record/ops/days.ts';
-import { saveEntry, sweepTrash, trashEntry, TRASH_MS } from '../../src/record/ops/words.ts';
+import { saveEntry, saveNotYet, sweepTrash, trashEntry, trashNotYet, TRASH_MS } from '../../src/record/ops/words.ts';
 import { saveCue } from '../../src/record/ops/cues.ts';
 import { judgedNow } from '../../src/record/ops/common.ts';
+import { openSession } from '../../src/record/ops/session.ts';
 import { restDayCounts } from '../../src/record/counted.ts';
 import { DRIFT_MS } from '../../src/sync/merge/hlc.ts';
 import { freshDb, openedRecord } from './helpers.ts';
 import { armedFailure } from './faults.ts';
 import { stubCipher } from './stubCipher.ts';
-import { guarded } from './txGuard.ts';
+import { stubBackup } from './stubBackup.ts';
+import { guarded, guardedBackup } from './txGuard.ts';
 
 const walk: NewHabit = {
   id: 'h-walk', name: 'CANARY-TEST walk', kind: 'tri', days: [0, 1, 2, 3, 4, 5, 6], asked: 'evening', target: {}, tier: 'focus', startedOn: '2026-01-01',
@@ -167,6 +169,61 @@ test('a wipe arriving after the words: the stored words lines go in the same wri
   const halves = await openRegister(b.core.session!.cipher, reg!);
   assert.equal(halves.w, undefined);
   assert.equal(halves.r?.wiped, true);
+});
+
+test('a Not yet item wiped by the trash is a tombstone stamped by its wipe, as on the device that wiped it', async () => {
+  // a Not yet item holds only words, so once its words lines are gone the wipe is the only line left about it
+  const a = await openedRecord(), b = await openedRecord();
+  const from = await lastSeq(a.core);
+  await mustSave(saveNotYet(a.core, { id: 'n-later', text: 'CANARY-TEST later' }), 'not yet');
+  a.clock.advance(60_000);
+  await mustSave(trashNotYet(a.core, { id: 'n-later' }), 'trash');
+  a.clock.advance(TRASH_MS + 60_000);
+  const swept = await sweepTrash(a.core);
+  assert.equal(swept.kind === 'Saved' && swept.value, 1);
+  const left = await linesAfter(a.core, from);
+  assert.deepEqual(left.filter(r => r.ref === 'notyet|n-later').map(r => r.w === undefined), [true], 'only the wipe is left');
+  await applied(b.core, left, trusting(idOf(a)));
+  const stamps = (row: unknown) => {
+    const { updated_at, updated_by, deleted_at, w } = row as Record<string, unknown>;
+    return { updated_at, updated_by, deleted_at, w };
+  };
+  const mine = stamps(await a.core.db.notyet.get('n-later'));
+  assert.equal(mine.deleted_at, a.clock.now());
+  assert.deepEqual(stamps(await b.core.db.notyet.get('n-later')), mine);
+});
+
+test('a row from before the log, replayed from its baseline lines alone, keeps the stamps it carries', async () => {
+  const a = await openedRecord(), b = await openedRecord();
+  await mustSave(createHabit(a.core, walk), 'habit');
+  await mustSave(saveEntry(a.core, { id: 'e-page', body: 'CANARY-TEST page' }), 'page');
+  const stamps = async (core: RecordCore, table: 'habits' | 'entries', id: string) => {
+    const { updated_at, updated_by } = (await core.db.table(table).get(id)) as Record<string, unknown>;
+    return { updated_at, updated_by };
+  };
+  const habit = await stamps(a.core, 'habits', 'h-walk'), page = await stamps(a.core, 'entries', 'e-page');
+  // as a record from before the log: no line, no register; the next unlock, an hour later, writes the baseline
+  await a.core.lock();
+  await a.db.changes.clear();
+  await a.db.registers.clear();
+  await a.db.device.put({ key: LOG_BASELINE, value: '' });
+  a.clock.advance(3_600_000);
+  await openSession(a.core, guarded(stubCipher()), guardedBackup(stubBackup()));
+  const lines = await linesAfter(a.core);
+  const baseline = await openLine(a.core.session!.cipher, lines.find(r => r.ref === 'habits|h-walk')!);
+  assert.equal(baseline.kind, 'baseline');
+  assert.equal(baseline.changed_at, a.clock.now(), 'the line itself is the baseline\'s, made at the unlock');
+  assert.deepEqual(baseline.detail, { stamp_at: habit.updated_at, stamp_by: habit.updated_by }, 'and it says when the row was written');
+  await applied(b.core, lines, trusting(idOf(a)));
+  assert.deepEqual(await stamps(b.core, 'habits', 'h-walk'), habit);
+  assert.deepEqual(await stamps(b.core, 'entries', 'e-page'), page, 'a row with words lines too');
+  // a later change shows over the baseline, with its own stamps
+  a.clock.advance(60_000);
+  const from = await lastSeq(a.core);
+  await mustSave(editHabit(a.core, { id: 'h-walk', name: 'CANARY-TEST walk far' }), 'edit');
+  await applied(b.core, await linesAfter(a.core, from), trusting(idOf(a)));
+  assert.deepEqual(await stamps(b.core, 'habits', 'h-walk'), await stamps(a.core, 'habits', 'h-walk'));
+  assert.equal((await stamps(b.core, 'habits', 'h-walk')).updated_at, a.clock.now());
 });
 
 test('a words-off device\'s lines about a row holding words are refused and counted, a wipe included (§3.6)', async () => {

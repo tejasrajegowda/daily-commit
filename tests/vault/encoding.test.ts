@@ -13,3 +13,14 @@ test('utf8Bytes is UTF-8 over a plain ArrayBuffer, as WebCrypto wants', () => {
   assert.ok(utf8Bytes('x').buffer instanceof ArrayBuffer);
   assert.ok(fromBase64url('AAE').buffer instanceof ArrayBuffer);
 });
+
+test('base64url carries every byte value, at every length, there and back', () => {
+  for (let n = 0; n <= 260; n++) {
+    const bytes = Uint8Array.from({ length: n }, (_, i) => (i * 37 + n) & 0xff);
+    const back = fromBase64url(toBase64url(bytes));
+    assert.ok(back instanceof Uint8Array && back.buffer instanceof ArrayBuffer);
+    assert.deepEqual([...back], [...bytes], `length ${n}`);
+  }
+  assert.throws(() => fromBase64url('a'), /not base64url/);
+  assert.throws(() => fromBase64url('ab+c'), /not base64url/);
+});

@@ -54,7 +54,10 @@ export interface ChangeLine {
   readonly device: string;
   /** usage events only */
   readonly event?: object;
-  /** what a restore, a migration batch or a wipe was about: counts and versions, never values */
+  /**
+   * what a restore, a migration batch or a wipe was about: counts and versions, never values; on a baseline, the
+   * stamps its row carried (`stamp_at`, `stamp_by`), which are plain on the row too
+   */
   readonly detail?: Readonly<Record<string, string | number>>;
   /** v2: the order clock as [t, c]; order only, `changed_at` stays the real wall time */
   readonly hlc?: readonly [t: number, c: number];
@@ -167,6 +170,11 @@ export interface LogInput {
   readonly clock: LineClock;
   /** the rows' merge registers: each line names their heads as its base, then is folded into them */
   readonly registers: RegisterWork;
+  /**
+   * where the puts that change no value are also put: they get no line, so they must not be stored either, or the
+   * row would take a stamp no line carries and rows would no longer be the replay of the log (design §5.1)
+   */
+  readonly unchanged?: { readonly put: Put; readonly ref: string }[];
 }
 
 /** A v2 line's order fields: the next reading, today's payload version, and for a line about a row, its base. */
@@ -211,7 +219,10 @@ export async function changeRows(input: LogInput): Promise<ChangeRow[]> {
       const slot = slotOf((old ?? now)!);
       bySlot[slot][f] = { ...(old !== undefined && { old: old.value }), ...(now !== undefined && { new: now.value }) };
     }
-    if (Object.keys(bySlot.r).length === 0 && Object.keys(bySlot.w).length === 0) continue;
+    if (Object.keys(bySlot.r).length === 0 && Object.keys(bySlot.w).length === 0) {
+      input.unchanged?.push({ put, ref });
+      continue;
+    }
     // a line touching a composite carries its whole unit: the members it didn't change as they stand
     if (kind !== 'delete') {
       const members = table === 'observations' ? COMPOSITE_FIELDS.habitDay : table === 'days' ? COMPOSITE_FIELDS.restState : [];
@@ -400,6 +411,9 @@ export async function cleanWiped(core: RecordCore): Promise<number> {
 export const PENDING_RESTORE = 'pending_restore';
 export const LOG_BASELINE = 'log_baseline';
 export const BASELINE_BATCH = 50;
+/** A baseline line's `detail` keys: the stamps the row carried when its baseline was written. */
+export const BASELINE_STAMP_AT = 'stamp_at';
+export const BASELINE_STAMP_BY = 'stamp_by';
 
 /** One sealed line under `r`, not about a single row's fields. */
 async function soloLine(cipher: RowCipher, id: string, line: ChangeLine): Promise<ChangeRow> {
@@ -464,10 +478,16 @@ export async function runBaseline(core: RecordCore, batch: number = BASELINE_BAT
           const fields = Object.fromEntries([...values].map(([f, v]) => [f, { new: v.value }]));
           const loggedAt = values.get('logged_at')?.value;
           const id = core.newId();
-          // a baseline starts the row's history: it replaced nothing
+          // a baseline starts the row's history: it replaced nothing. The line is this unlock's, made on this device;
+          // `detail` says when and on which device the values it holds were written (the row's own stamps, plain on
+          // the row), so a device rebuilding the row from it stamps it as stored (record/apply.ts)
+          const rowStamp = typeof row.updated_at === 'number' && typeof row.updated_by === 'string'
+            ? { detail: { [BASELINE_STAMP_AT]: row.updated_at, [BASELINE_STAMP_BY]: row.updated_by } }
+            : {};
           let line: ChangeLine = {
             ...orderFields(clock, {}), kind: 'baseline', ref, table, field_changes: fields,
             first_logged_at: typeof loggedAt === 'number' ? loggedAt : null, changed_at: stamp.updated_at, device: stamp.updated_by,
+            ...rowStamp,
           };
           // words stay under the words key here too
           const slot: Slot = [...values.values()].some(v => v.slot === 'w') ? 'w' : 'r';

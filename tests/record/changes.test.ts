@@ -11,7 +11,7 @@ import { saveEntry } from '../../src/record/ops/words.ts';
 import { saveDayWords } from '../../src/record/ops/days.ts';
 import { setSetting } from '../../src/record/ops/settings.ts';
 import { SYNCED } from '../../src/record/db.ts';
-import type { RecordCore } from '../../src/record/core.ts';
+import { OWN_LAST_AT, type RecordCore } from '../../src/record/core.ts';
 import { filledRecord, openedRecord } from './helpers.ts';
 
 const walk: NewHabit = {
@@ -135,6 +135,44 @@ test('saving the same values again writes no line', async () => {
   await saveDayWords(core, { date: '2026-01-05' });
   await saveDayWords(core, { date: '2026-01-05' });
   assert.equal(await db.changes.count(), before + 1);     // the day row was made once; the second save changed nothing
+});
+
+test('a write whose rows keep their values stores nothing: no row is stamped again, no line, the own clock stays', async () => {
+  // a row's stamps must be what the log rebuilds (design §5.1): a put that changes no value writes no line, so
+  // it must not move the row's stamp either
+  const { core, db, clock } = await openedRecord();
+  await createHabit(core, { ...walk, kind: 'count', target: { bar: 3 } });
+  const stamps = async () => {
+    const { updated_at, updated_by } = (await db.habits.get('h-walk'))!;
+    return { updated_at, updated_by, own: (await db.device.get(OWN_LAST_AT))?.value, lines: await db.changes.count() };
+  };
+  const before = await stamps();
+  const lastWrite = core.session!.lastWriteMs;
+  clock.advance(3_600_000);
+  const same = await editHabit(core, { id: 'h-walk', target: { bar: 3 } });
+  assert.equal(same.kind, 'Saved');
+  assert.deepEqual(await stamps(), before);
+  assert.equal(core.session!.lastWriteMs, lastWrite, 'a write that changed nothing is no write');
+  // a change after it is stamped as usual
+  const changed = await editHabit(core, { id: 'h-walk', target: { bar: 4 } });
+  assert.equal(changed.kind, 'Saved');
+  assert.equal((await stamps()).updated_at, clock.now());
+  assert.equal((await stamps()).lines, before.lines + 1);
+});
+
+test('a write that changes one row and puts another unchanged stamps only the changed one', async () => {
+  const { core, db, clock } = await openedRecord();
+  await createHabit(core, walk);
+  await createHabit(core, { ...walk, id: 'h-read', name: 'CANARY-TEST read' });
+  await planDay(core, { date: '2026-01-09', plans: [{ habitId: 'h-walk', reason: 'meeting' }] });
+  const planned = (await db.observations.get(['h-walk', '2026-01-09']))?.updated_at;
+  clock.advance(60_000);
+  // the same plan again, with a new one beside it: only the new one is written
+  const r = await planDay(core, { date: '2026-01-09', plans: [{ habitId: 'h-walk', reason: 'meeting' }, { habitId: 'h-read', reason: 'chose' }] });
+  assert.equal(r.kind, 'Saved');
+  assert.equal((await db.observations.get(['h-walk', '2026-01-09']))?.updated_at, planned);
+  assert.equal((await db.observations.get(['h-read', '2026-01-09']))?.updated_at, clock.now());
+  assert.deepEqual((await about(core, 'observations|h-walk|2026-01-09')).length, 1);
 });
 
 test('every row a filled record stored has a line, and every line opens', async () => {

@@ -128,6 +128,25 @@ test('a wipe is terminal: a words edit arriving later (or earlier) leaves no val
   }
 });
 
+test('a row keeps the wipe that shows: of its wipes, the one with the highest (hlc, device), in any order and repeated', () => {
+  // a Not yet item holds only words: once its words lines are gone, its wipe is all that says when it went
+  const first = line({ id: 'l-1', kind: 'wiped', table: 'notyet', t: 20 });
+  const other = line({ id: 'l-2', kind: 'wiped', table: 'notyet', device: 'dev-b', t: 20 });
+  const older = line({ id: 'l-3', kind: 'wiped', table: 'notyet', device: 'dev-c', t: 5 });
+  assert.deepEqual(foldAll([first])!.wipe, { at: { t: WALL + 20, c: 0 }, device: 'dev-a', line: 'l-1' });
+  for (const order of permutations([first, other, older, other])) {
+    const row = foldAll(order)!;
+    assert.equal(row.wiped, true);
+    assert.deepEqual(row.wipe, { at: { t: WALL + 20, c: 0 }, device: 'dev-b', line: 'l-2' }, order.map(l => l.id).join(','));
+  }
+  // and a line after it, about the row's other fields, keeps it
+  const create = line({ id: 'l-0', kind: 'create', table: 'cues', t: 0, fields: { times: [480] } });
+  const edit = line({ id: 'l-4', table: 'cues', device: 'dev-b', t: 30, fields: { times: [500] }, base: { times: [at(create)] } });
+  const wipe = line({ id: 'l-5', kind: 'wiped', table: 'cues', t: 10 });
+  for (const order of permutations([create, edit, wipe])) assert.equal(foldAll(order)!.wipe?.line, 'l-5');
+  assert.equal(foldAll([create, edit])!.wipe, undefined, 'no wipe, none kept');
+});
+
 test('a wiped reminder keeps no text, from either key, but keeps its other fields', () => {
   const create = line({ id: 'l-0', kind: 'create', table: 'cues', t: 0, fields: { times: [480], text: 'CANARY-TEST cue' } });
   const wipe = line({ id: 'l-1', kind: 'wiped', table: 'cues', t: 10 });

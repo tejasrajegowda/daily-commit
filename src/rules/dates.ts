@@ -44,14 +44,34 @@ export function datesFrom(from: LocalDate, to: LocalDate): LocalDate[] {
   return out;
 }
 
+/** The options of one kind of formatter, and the formatters made with them, by time zone. */
+type Formatters = Map<string, Intl.DateTimeFormat>;
+const dateAndMinute: { readonly options: Intl.DateTimeFormatOptions; readonly kept: Formatters } = {
+  options: { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' },
+  kept: new Map(),
+};
+const minuteOnly: typeof dateAndMinute = { options: { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }, kept: new Map() };
+
+/**
+ * A formatter for one time zone, made once and kept: making one is far slower than using it, and every save judges
+ * its day through one. Same answers as a new one each time; a time zone that doesn't exist still throws, and is
+ * never kept.
+ */
+function formatter(kind: typeof dateAndMinute, timeZone: string): Intl.DateTimeFormat {
+  let f = kind.kept.get(timeZone);
+  if (f === undefined) {
+    f = new Intl.DateTimeFormat('en-CA', { ...kind.options, timeZone });
+    kind.kept.set(timeZone, f);
+  }
+  return f;
+}
+
 /**
  * Which day an instant belongs to, in the owner's home timezone, with the day ending at
  * `boundary` (04:00 by default): something logged at 00:30 belongs to the day you were awake for.
  */
 export function localDateOf(instantMs: number, timeZone: string, boundary: ClockMinute = DEFAULT_BOUNDARY): LocalDate {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).formatToParts(new Date(instantMs));
+  const parts = formatter(dateAndMinute, timeZone).formatToParts(new Date(instantMs));
   const get = (t: string) => parts.find(p => p.type === t)?.value ?? '';
   const date = `${get('year')}-${get('month')}-${get('day')}`;
   const minute = Number(get('hour')) * 60 + Number(get('minute'));
@@ -60,8 +80,7 @@ export function localDateOf(instantMs: number, timeZone: string, boundary: Clock
 
 /** The clock minute of an instant in the owner's home timezone. */
 export function clockMinuteOf(instantMs: number, timeZone: string): ClockMinute {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-    .formatToParts(new Date(instantMs));
+  const parts = formatter(minuteOnly, timeZone).formatToParts(new Date(instantMs));
   const get = (t: string) => Number(parts.find(p => p.type === t)?.value ?? 0);
   return get('hour') * 60 + get('minute');
 }

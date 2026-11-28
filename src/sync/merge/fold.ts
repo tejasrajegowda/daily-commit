@@ -1,4 +1,4 @@
-import { compareAt, type BaseRef } from './hlc.ts';
+import { compareAt, type BaseRef, type Hlc } from './hlc.ts';
 import { READS_LINE_VERSION, READS_PAYLOAD_VERSION, stampOf, type LineStamp, type OrderedLine } from './lineV2.ts';
 import { EMPTY, add, newestHead, type Register, type Version } from './register.ts';
 import {
@@ -37,6 +37,12 @@ export type Stop = { readonly kind: 'newer-line' | 'newer-payload' | 'unknown-ta
 export interface RowState {
   readonly fields: Readonly<Record<string, Register<unknown>>>;
   readonly wiped: boolean;
+  /**
+   * The wipe that shows: of every `wiped` line about the row, the one with the highest (hlc, device), so every
+   * device keeps the same one whatever order they arrived in. A row holding only words (a Not yet item) has no
+   * other line left once its words lines go, so its tombstone is stamped by this (record/apply.ts).
+   */
+  readonly wipe?: { readonly at: Hlc; readonly device: string; readonly line: string };
 }
 
 /** A composite register's value: the whole unit's fields, and whether the unit is alive (not cleared). */
@@ -98,10 +104,17 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
     regs[name] = add(regs[name] ?? EMPTY, version(name, value));
   };
 
+  const kept = (fields: Readonly<Record<string, Register<unknown>>>): RowState =>
+    ({ fields, wiped: state.wiped, ...(state.wipe !== undefined && { wipe: state.wipe }) });
+
   if (line.kind === 'wiped') {
     // terminal for the ref: its words go, now and whenever a words line arrives later (§5.3, F10)
     for (const f of words) delete regs[f];
-    return { row: { fields: regs, wiped: true } };
+    const held = state.wipe;
+    const wipe = held === undefined || compareAt(stamp.at, stamp.device, held.at, held.device) > 0
+      ? { at: stamp.at, device: stamp.device, line: line.id }
+      : held;
+    return { row: { fields: regs, wiped: true, wipe } };
   }
 
   // when the row was first logged: the lowest stamp of any line that says, never moved by a later one
@@ -118,7 +131,7 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
     // A habit's day keeps what the delete took back, a recorded value or a plan, for the set rule (composite.ts)
     if (table === 'observations') put(HABIT_DAY, { alive: false, cleared: tookBackValue(line) ? 'log' : 'plan' });
     else put(ALIVE, false);
-    return { row: { fields: regs, wiped: state.wiped } };
+    return { row: kept(regs) };
   }
 
   if (STARTS.has(line.kind) && table !== 'observations') put(ALIVE, true);
@@ -139,7 +152,7 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
     unit ??= { ...startOf(line.kind, stamp, regs[composite], baseIn(stamp, composite, regs[composite] ?? EMPTY)) };
     put(composite, { ...unit, alive: unit.alive ?? true });
   }
-  return { row: { fields: regs, wiped: state.wiped } };
+  return { row: kept(regs) };
 }
 
 /**

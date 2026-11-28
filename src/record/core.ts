@@ -97,7 +97,8 @@ export interface WriteSpec<T> {
   prepare(session: Session, stamp: Stamp, clock: LineClock): Promise<Plan<T> | Refusal>;
 }
 
-export type CommitOutcome = Refusal | 'committed' | 'quota-full';
+/** `unchanged`: every row the write put kept its values, so nothing was stored (only a logged commit says it). */
+export type CommitOutcome = Refusal | 'committed' | 'unchanged' | 'quota-full';
 
 export interface RecordCore {
   readonly db: RecordDb;
@@ -216,10 +217,20 @@ export function openRecord(deps: RecordDeps): RecordCore {
         await registers.get(row.ref);
         registers.fold(row.ref, await openLine(log.cipher, row), row.id, row.w ? 'w' : 'r');
       }
-      const input = { db, cipher: log.cipher, puts, stamp: log.stamp, newId: () => uuidv7(now()), seen: log.seen, clock, registers };
+      const unchanged: { readonly put: Put; readonly ref: string }[] = [];
+      const input = { db, cipher: log.cipher, puts, stamp: log.stamp, newId: () => uuidv7(now()), seen: log.seen, clock, registers, unchanged };
       const lines = await changeRows(input);
       const wiping = await wipeRows(input);
       wipes = [...wiping.wipes, ...(log.wipes ?? [])];
+      // a row that keeps its values is not put again: no line says it changed, so it keeps the stamps the log gives
+      // it (rows = the replay of the log, design §5.1); unless a wipe is about it, which is a change of its own
+      const wiped = new Set([...wiping.lines.map(l => l.ref), ...wipes.map(w => w.ref)]);
+      const same = new Set(unchanged.filter(u => !wiped.has(u.ref)).map(u => u.put));
+      if (same.size > 0) {
+        puts = puts.filter(p => !same.has(p));
+        // nothing left to store: the write changed nothing, so it moves no stamp and no clock
+        if (puts.length === 0 && lines.length === 0 && wiping.lines.length === 0) return 'unchanged';
+      }
       const registerPuts = await registers.puts();
       puts = [...puts, ...[...lines, ...wiping.lines].map((row): Put => ({ table: 'changes', row })), ...registerPuts];
       tables = withLog(tables);
@@ -303,6 +314,10 @@ export function openRecord(deps: RecordDeps): RecordCore {
       const seen: StoredLine[] = [];
       const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true, seen, clock });
       if (outcome === 'quota-full') return quotaFull();
+      if (outcome === 'unchanged') {
+        plan.apply(s.model);   // memory takes the same values; no stamp, no clock and no line moved
+        return saved(plan.value);
+      }
       if (outcome !== 'committed') return outcome;
       // the order clock moves with every stored write, quiet ones too: it orders lines, it says nothing about "today"
       s.hlc = clock.last;

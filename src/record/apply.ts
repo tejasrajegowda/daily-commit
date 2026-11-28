@@ -6,7 +6,7 @@ import { LineError, stampOf, v1Allowed } from '../sync/merge/lineV2.ts';
 import { foldLine, shownRow, type RowState, type Stop } from '../sync/merge/fold.ts';
 import { ALIVE, HABIT_DAY, isMergeTable } from '../sync/merge/rules.ts';
 import type { Version } from '../sync/merge/register.ts';
-import { WIPE_TABLES, openLine, type ChangeLine, type Wipe } from './changes.ts';
+import { BASELINE_STAMP_AT, BASELINE_STAMP_BY, WIPE_TABLES, openLine, type ChangeLine, type Wipe } from './changes.ts';
 import { hlcRow } from './clock.ts';
 import type { Put, Session } from './core.ts';
 import { noteLines, reopenCounts } from './counted.ts';
@@ -120,13 +120,15 @@ function plainOfRef(table: LockedTable, ref: string): Record<string, string> {
 const holdsAlive = (table: LockedTable, half: RowState | undefined): boolean =>
   half !== undefined && (table === 'observations' ? HABIT_DAY : ALIVE) in half.fields;
 
-/** The version with the highest (at, device) among every head of a row's registers: the change that shows last. */
-function newestVersion(halves: Halves): Version<unknown> | undefined {
-  let top: Version<unknown> | undefined;
+/**
+ * The change that shows last: the highest (at, device) among every head of a row's registers and the row's wipe.
+ * A wipe is a change of its own: a row holding only words (a Not yet item) has no other line left once it is wiped.
+ */
+function newestVersion(halves: Halves): Pick<Version<unknown>, 'at' | 'device' | 'line'> | undefined {
+  let top: Pick<Version<unknown>, 'at' | 'device' | 'line'> | undefined;
   for (const half of [halves.r, halves.w]) {
-    for (const reg of Object.values(half?.fields ?? {})) {
-      for (const h of reg.heads) if (top === undefined || compareAt(h.at, h.device, top.at, top.device) > 0) top = h;
-    }
+    const candidates = [...Object.values(half?.fields ?? {}).flatMap(reg => reg.heads), ...(half?.wipe !== undefined ? [half.wipe] : [])];
+    for (const h of candidates) if (top === undefined || compareAt(h.at, h.device, top.at, top.device) > 0) top = h;
   }
   return top;
 }
@@ -274,6 +276,18 @@ async function lineById(db: RecordDb, s: Session, id: string, received: Readonly
   }
 }
 
+/**
+ * The stamps a row takes from the line that shows: when and on which device its values were written. That is the
+ * line's own, except for a baseline, which is written at an unlock about values written earlier: it carries the
+ * row's stamps from then (record/changes.ts `runBaseline`). A baseline without them (written before they were kept)
+ * gives its own.
+ */
+function stampOfLine(line: ChangeLine): { readonly at: number; readonly by: string } {
+  const at = line.detail?.[BASELINE_STAMP_AT], by = line.detail?.[BASELINE_STAMP_BY];
+  if (line.kind === 'baseline' && typeof at === 'number' && typeof by === 'string') return { at, by };
+  return { at: line.changed_at, by: line.device };
+}
+
 /** A day's reopen count, worked out from every line about it (design §5.3, F19): stored and received. */
 async function reopenedOf(db: RecordDb, s: Session, ref: string, date: string, taken: readonly Taken[]): Promise<number> {
   const lines: ChangeLine[] = [];
@@ -304,8 +318,9 @@ async function buildRow(db: RecordDb, s: Session, ref: string, halves: Halves, r
   const top = newestVersion(halves);
   const winner = top === undefined ? undefined : await lineById(db, s, top.line, received);
   const storedRow = (await db.table(table).get(plainKey(table, ref) as never)) as { updated_at?: number; updated_by?: string } | undefined;
-  const updated_at = winner?.changed_at ?? storedRow?.updated_at ?? top?.at.t ?? 0;
-  const updated_by = winner?.device ?? storedRow?.updated_by ?? top?.device ?? '';
+  const stamp = winner === undefined ? undefined : stampOfLine(winner);
+  const updated_at = stamp?.at ?? storedRow?.updated_at ?? top?.at.t ?? 0;
+  const updated_by = stamp?.by ?? storedRow?.updated_by ?? top?.device ?? '';
 
   const plain: Record<string, string> = plainOfRef(table, ref);
   for (const f of OTHER_PLAIN[table]) {

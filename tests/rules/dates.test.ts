@@ -38,3 +38,16 @@ test('a boundary of zero means midnight', () => {
   assert.equal(localDateOf(Date.parse('2026-01-06T00:30:00Z'), 'UTC', 0), '2026-01-06');
   assert.equal(localDateOf(Date.parse('2026-01-06T00:30:00Z'), 'UTC'), '2026-01-05');
 });
+
+test('days and clock minutes in several time zones in turn: each its own answer, an unknown zone always refused', () => {
+  const at = Date.parse('2026-03-10T02:30:00Z');
+  for (let round = 0; round < 3; round++) {
+    assert.equal(localDateOf(at, 'UTC'), '2026-03-09');                     // 02:30, before the boundary
+    assert.equal(localDateOf(at, 'Asia/Tokyo'), '2026-03-10');              // 11:30
+    assert.equal(localDateOf(at, 'America/Los_Angeles'), '2026-03-09');     // 19:30 the evening before (UTC-7)
+    assert.equal(clockMinuteOf(at, 'UTC'), 150);
+    assert.equal(clockMinuteOf(at, 'Asia/Tokyo'), 690);
+    assert.throws(() => localDateOf(at, 'Not/AZone'), RangeError);
+    assert.throws(() => clockMinuteOf(at, 'Not/AZone'), RangeError);
+  }
+});

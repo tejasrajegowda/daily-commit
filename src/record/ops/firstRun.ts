@@ -43,6 +43,8 @@ export async function firstRun(core: RecordCore, input: FirstRunInput): Promise<
   const outcome = await core.serial(() => core.commit(['wrappers', 'vault', 'settings', 'device'], puts,
     async () => ((await core.db.vault.count()) > 0 ? invalid('already set up') : undefined), { cipher: input.cipher, stamp }));
   if (outcome === 'quota-full') return quotaFull();
+  // the vault, its wrappers and the device id are new rows of tables with no lines, so first run always stores
+  if (outcome === 'unchanged') throw new Error('first run stored nothing');
   if (outcome !== 'committed') return outcome;
   await core.unlock(input.cipher, input.backup);
   return saved(undefined);
