@@ -27,7 +27,7 @@ const MAX_S = 255;
 export interface DataCopyOf<B extends Uint8Array> {
   readonly vaultId: string;
   readonly r: { readonly id: string; readonly key: B };
-  /** every version of S this device holds; the newest (latest time, then larger id) is current */
+  /** every version of S this device holds, with when it was made */
   readonly s: readonly { readonly id: string; readonly madeAt: number; readonly key: B }[];
   /** VK's public half, pinned at the join: the uncompressed P-256 point */
   readonly vkPub: B;
@@ -44,8 +44,8 @@ export interface WordsOffKeys {
   readonly r: DataKey;
   /** every version of S, by id */
   readonly s: ReadonlyMap<string, CryptoKey>;
-  /** the version new files are sealed under */
-  readonly current: string;
+  /** each version's id and when it was made: which one seals is the removal rule's to say (sync/keys/removal.ts currentS, R3-2) */
+  readonly versions: readonly { readonly id: string; readonly made_at: number }[];
   /** checks the vault's signatures (certificates, the removed list) */
   readonly vkPub: CryptoKey;
   readonly device: DeviceKeys;
@@ -145,13 +145,6 @@ export function decodeDataCopy(bytes: Uint8Array): DataCopyOf<Uint8Array<ArrayBu
   }
 }
 
-/** The newest S: the latest made-at time, then the larger id. */
-function newest(versions: readonly { readonly id: string; readonly madeAt: number }[]): string {
-  let top = versions[0]!;
-  for (const s of versions) if (s.madeAt > top.madeAt || (s.madeAt === top.madeAt && s.id > top.id)) top = s;
-  return top.id;
-}
-
 /**
  * Opens a words-off device's copy for this vault: R, every S, the pinned VK and the device keys, none
  * of them readable. The payload and every decoded byte are zero-filled whatever happens. Rejects with
@@ -177,7 +170,7 @@ export async function openDataCopy(bytes: Uint8Array, vault: { readonly vault_id
       throw damaged();
     }
     const device = await importDeviceKeys(copy.device);
-    return { wordsOff: true, vaultId: copy.vaultId, r, s, current: newest(copy.s), vkPub, device };
+    return { wordsOff: true, vaultId: copy.vaultId, r, s, versions: copy.s.map(v => ({ id: v.id, made_at: v.madeAt })), vkPub, device };
   } finally {
     zeroDataCopy(copy);
   }

@@ -13,6 +13,10 @@ import type { ManifestEntry } from '../../src/sync/format/manifest.ts';
 import { vaultTag } from '../../src/sync/format/names.ts';
 import { readSegment, segmentAuthority, splitIntoSegments, writeSegment, type SegmentKind } from '../../src/sync/format/segment.ts';
 import { openedRecord } from '../record/helpers.ts';
+import { openSession } from '../../src/record/ops/session.ts';
+import { stubCipher } from '../record/stubCipher.ts';
+import { stubBackup } from '../record/stubBackup.ts';
+import { guarded, guardedBackup } from '../record/txGuard.ts';
 
 // Whose lines a segment may hold (design §3.6, R2-5; plan Task 3.3, RF4): a device's own segments hold only its own
 // lines, and a reader refuses any other line in them; other devices' lines travel only in relay segments, made by a
@@ -165,6 +169,29 @@ test('a relay segment from a words-off device is refused whole, however valid it
   // and once it is words on again (a higher serial), its relay is read
   const back = { certs: [...reissued.certs, certOf(relayer, 6, true, 3)], watermarks: none };
   assert.equal('refused' in segmentAuthority('relay', idOf(relayer), back), false);
+});
+
+test('N4: a relayed line claiming the reader\'s own device id is refused, words or not; the relayer\'s own lines in it apply (R3-12)', async () => {
+  const reader = await openedRecord(), relayer = await openedRecord(), forger = await openedRecord();
+  // a full device (it holds R and W) seals lines naming the reader's device id: a twin record with the reader's id
+  await forger.core.lock();
+  await forger.db.device.put({ key: 'device_id', value: idOf(reader) });
+  await openSession(forger.core, guarded(stubCipher()), guardedBackup(stubBackup()));
+  assert.equal(idOf(forger), idOf(reader));
+  const forged = [...await habitOn(forger, 'h-forged'), ...await pageOn(forger, 'e-forged')];
+  const real = await habitOn(relayer, 'h-relayer');
+  const rows = await travel([...forged, ...real], 'relay', nameOf(8));
+  const held = { certs: [certOf(relayer, 8), certOf(reader, 9)], watermarks: none };
+  const out = await receive(reader, rows, 'relay', idOf(relayer), held, idOf(relayer));
+  assert.deepEqual(out, { kind: 'applied', stored: real.length, skipped: 0, refused: forged.length });
+  for (const r of forged) assert.equal(await reader.core.db.changes.get(r.id), undefined);
+  assert.equal(reader.core.session!.model.habits.has('h-forged'), false);
+  assert.equal(reader.core.session!.model.habits.has('h-relayer'), true);
+  assert.equal(await reader.core.db.entries.get('e-forged'), undefined);
+  // the reader's own lines, already stored, are skipped as before, never refused
+  const mine = await habitOn(reader, 'h-mine');
+  const again = await travel(mine, 'relay', nameOf(8), 2);
+  assert.deepEqual(await receive(reader, again, 'relay', idOf(relayer), held, idOf(relayer)), { kind: 'applied', stored: 0, skipped: mine.length, refused: 0 });
 });
 
 test('a segment whose writer holds no certificate is refused whole, own or relay', () => {

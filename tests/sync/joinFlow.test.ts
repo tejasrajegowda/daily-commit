@@ -304,7 +304,7 @@ test('a words-off join: no M, no W; the device copy it builds opens to R and eve
   const golden = await openKeys(goldenRaw(), h.row);
   assert.ok(await sameKey(keys.r.key, golden.r.key));
   const goldenS = await openSyncKeys((await importMaster(goldenRaw())).master, h.row);
-  assert.equal(keys.current, goldenS.current);
+  assert.equal('current' in keys, false, 'the copy picks no sealing version (R3-2)');
   for (const [id, key] of goldenS.s) assert.ok(await sameKey(keys.s.get(id)!, key));
 });
 

@@ -32,6 +32,9 @@ import { addReceivedSyncKey, openSyncKeys, type SyncKeys } from './syncKeys.ts';
 // it was given a box of, and every version it made itself. So a version is current only if, for every removed
 // device, it was made after that device's removal and its skey file names that device neither as writer nor as
 // recipient. A version with no skey file (the first, made at sync-on) is safe only while nobody has been removed.
+// "Made after the removal" is causal, never a comparison of clocks (R3-3): the skey file's signed `after` lists the
+// removed devices its writer knew of when it made the version. A version made before a removal (even by a device
+// whose clock ran ahead, and handed to a later joiner in its join answer) can't list that removal, so it isn't safe.
 // When no version is safe (two full devices each removed a device while apart, and each S′ went to the device the
 // other removed), the next full device online makes another (planRekey).
 
@@ -124,10 +127,9 @@ function oldest(versions: readonly Version[]): Version | undefined {
   return low;
 }
 
-/** Whether a removed device can hold this version of S: made before its removal, or made by it, or given to it. */
-function heldBy(v: Version, info: SkeyInfo | undefined, r: RemovedEntry): boolean {
-  if (!(v.made_at > r.at[0])) return true;
-  if (!info) return true;
+/** Whether a removed device can hold this version of S: made without knowing of its removal, or made by it, or given to it. */
+function heldBy(info: SkeyInfo | undefined, r: RemovedEntry): boolean {
+  if (!info || !info.after.includes(r.device)) return true;
   return [info.writer, ...info.recipients].some(h => h.device === r.device || h.nameId === r.nameId);
 }
 
@@ -138,14 +140,14 @@ function heldBy(v: Version, info: SkeyInfo | undefined, r: RemovedEntry): boolea
  */
 export function currentS(versions: readonly Version[], skeys: readonly SkeyInfo[], removed: readonly RemovedEntry[]): string | undefined {
   const info = new Map(skeys.map(k => [k.sId, k] as const));
-  return newest(versions.filter(v => removed.every(r => !heldBy(v, info.get(v.id), r))))?.id;
+  return newest(versions.filter(v => removed.every(r => !heldBy(info.get(v.id), r))))?.id;
 }
 
 const fullDevice = (state: Pick<RemovalState, 'sync' | 'me'>): boolean => state.sync.vkPriv !== undefined && state.me.cert.wordsOn;
 
 /**
- * A new S for the devices that remain, given every removal known: S′ is made after every one of them (by the clocks
- * they carry) and after every version before it, wrapped under M into the vault row, and boxed in an skey file to
+ * A new S for the devices that remain, given every removal known: S′ is made after every one of them (its skey file
+ * names them in `after`) and timed after every version before it, wrapped under M into the vault row, and boxed in an skey file to
  * every device certified and not removed, this one aside (it holds S′ in its row). The skey file is sealed under the
  * vault's first S version, which every device of the vault holds. Refused 'not-full' on a device that isn't full.
  */
@@ -155,7 +157,9 @@ export async function planRekey(state: Omit<RemovalState, 'lines' | 'wiped' | 'f
   const versions = state.row.keys.s ?? [];
   const first = oldest(versions);
   if (!first) throw new TypeError('sync is not on for this vault');
-  const madeAt = Math.max(state.now, state.clock.t + 1, ...removed.map(r => r.at[0] + 1), ...versions.map(v => v.made_at + 1));
+  // the time only orders versions; whether one is safe is `after`'s to say, so a removal's clock reading plays no part
+  const madeAt = Math.max(state.now, state.clock.t + 1, ...versions.map(v => v.made_at + 1));
+  const after = [...new Set(removed.map(r => r.device))].sort();
   const id = toBase64url(random(ID_BYTES));
   const raw = random(KEY_BYTES);
   try {
@@ -165,10 +169,11 @@ export async function planRekey(state: Omit<RemovalState, 'lines' | 'wiped' | 'f
     if (!opened.s.has(id)) throw new Error('the new sync key did not open');
     const recipients = [...currentCerts(state.certs).values()]
       .filter(c => c.device !== state.me.cert.device && !isRemoved(removed, { device: c.device, nameId: c.nameId }));
-    const skey = await sealSkey({ id, madeAt, key: raw }, recipients, state.me, { tag: state.tag, s: state.sync, sId: first.id }, random);
+    const skey = await sealSkey({ id, madeAt, key: raw }, recipients, state.me, { tag: state.tag, s: state.sync, sId: first.id }, after, random);
     const info: SkeyInfo = {
       sId: id, madeAt, writer: { device: state.me.cert.device, nameId: state.me.cert.nameId },
       recipients: recipients.map(c => ({ device: c.device, nameId: c.nameId })).sort((a, b) => (a.nameId < b.nameId ? -1 : 1)),
+      after,
     };
     return { vaultRow, sId: id, skey, info };
   } finally {

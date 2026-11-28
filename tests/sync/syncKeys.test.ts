@@ -7,6 +7,7 @@ import { importMaster } from '../../src/vault/keys.ts';
 import type { StoredVault } from '../../src/vault/stored.ts';
 import type { VaultRowsIn } from '../../src/vault/vault.ts';
 import { addSyncKey, enableSync, openSyncKeys, syncIsOn } from '../../src/sync/keys/syncKeys.ts';
+import { currentS } from '../../src/sync/keys/removal.ts';
 import { counterRandom, GOLDEN_CODE, GOLDEN_MADE, GOLDEN_PASSPHRASE } from '../vault/vectors.ts';
 import { goldenVault, hex } from '../vault/helpers.ts';
 
@@ -94,7 +95,7 @@ test('S and VK open under M: S seals and opens, VK signs and its public half che
   const keys = await openSyncKeys(await goldenMaster(), vault);
   const sId = vault.keys.s?.[0]?.id;
   assert.ok(sId);
-  assert.equal(keys.current, sId);
+  assert.equal(keys.current, undefined, 'opening picks no sealing version (R3-2)');
   assert.deepEqual([...keys.s.keys()], [sId]);
   const s = keys.s.get(sId);
   assert.ok(s && keys.vkPriv);
@@ -143,7 +144,7 @@ test('a changed row is refused: a moved id, a newer envelope, a public half not 
   await assert.rejects(openSyncKeys(master, { ...vault, keys: { ...vault.keys, v: { ...v, pub: { ...v.pub, crv: 'P-384' } } } }), isFailure('damaged'));
 });
 
-test('a new S version is current, every older one stays readable, and each one moves the generation', async () => {
+test('a new S version is the newest (current while nobody is removed), every older one stays readable, and each one moves the generation', async () => {
   const master = await goldenMaster();
   const one = await syncedVault();
   const before = await openSyncKeys(master, one);
@@ -160,23 +161,26 @@ test('a new S version is current, every older one stays readable, and each one m
   assert.equal(three.sync_origin, DEVICE);
   const keys = await openSyncKeys(master, three);
   assert.equal(keys.s.size, 3);
-  assert.equal(keys.current, three.keys.s?.[2]?.id);
+  // opening picks no sealing version (R3-2); the removal rule does, and with nobody removed it is the newest
+  assert.equal(keys.current, undefined);
+  assert.equal(currentS(three.keys.s ?? [], [], []), three.keys.s?.[2]?.id);
   // a value sealed under the first S still opens after two more versions
   const iv = new Uint8Array(12).fill(1);
-  const first = before.s.get(before.current);
-  const firstAgain = keys.s.get(before.current);
+  const firstId = one.keys.s![0]!.id;
+  const first = before.s.get(firstId);
+  const firstAgain = keys.s.get(firstId);
   assert.ok(first && firstAgain);
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, first, probe);
   assert.deepEqual(new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, firstAgain, ct)), probe);
 });
 
-test('a new S version made while the wall clock is behind the last one is still the current one', async () => {
+test('a new S version made while the wall clock is behind the last one is still the newest', async () => {
   const master = await goldenMaster();
   const one = await syncedVault();
   const two = await addSyncKey(master, one, counterRandom(3000), GOLDEN_MADE);
   const made = two.keys.s?.map(s => s.made_at) ?? [];
   assert.ok((made[1] ?? 0) > (made[0] ?? 0));
-  assert.equal((await openSyncKeys(master, two)).current, two.keys.s?.[1]?.id);
+  assert.equal(currentS(two.keys.s ?? [], [], []), two.keys.s?.[1]?.id);
 });
 
 test('a new S version needs sync on, and this vault\'s own master key', async () => {

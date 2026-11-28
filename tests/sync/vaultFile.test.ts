@@ -15,9 +15,11 @@ import {
 import { signCert, verifyCert, type Certificate, type SignedBlob } from '../../src/sync/keys/cert.ts';
 import { deviceKeysHold, devicePublicJwks, makeDeviceKeys, openDeviceKeys } from '../../src/sync/keys/deviceKeys.ts';
 import type { LocalIdentity } from '../../src/sync/keys/joinFlow.ts';
-import { passphraseJoin, REMOVED_DEVICE, type FolderView, type PassphraseJoined } from '../../src/sync/keys/passphraseJoin.ts';
+import { OLD_SECRET, passphraseJoin, REMOVED_DEVICE, type FolderView, type PassphraseJoined } from '../../src/sync/keys/passphraseJoin.ts';
+import { DRIFT_MS } from '../../src/sync/merge/hlc.ts';
 import { signRemoved, writeRemovedFile, type RemovedEntry } from '../../src/sync/format/removed.ts';
-import { addSyncKey, enableSync, openSyncKeys, type SyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { addSyncKey, enableSync, openSyncKeys, sealingKeys, type SyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { currentS } from '../../src/sync/keys/removal.ts';
 import { counterRandom, GOLDEN_CODE, GOLDEN_MADE, GOLDEN_PASSPHRASE } from '../vault/vectors.ts';
 import { freshVault, goldenVault } from '../vault/helpers.ts';
 
@@ -35,6 +37,8 @@ const PASS: Secret = { method: 'passphrase', text: GOLDEN_PASSPHRASE };
 const CODE: Secret = { method: 'recovery', text: GOLDEN_CODE };
 const NEW_PASS = 'CANARY changed passphrase';
 const goldenRaw = () => Uint8Array.from({ length: 32 }, (_, i) => i);
+/** Adoption with nobody removed, read soon after the files were made. */
+const NO_CTX = { removed: [], now: T0 + 60_000 };
 
 /** A stand-in for the Drive folder: names to bytes, read-only to the code under test, every read counted. */
 class FakeFolder implements FolderView {
@@ -76,7 +80,7 @@ function realHome(): Promise<Home> {
     const { master, base } = await importMaster(goldenRaw());
     const firstS = made.value.keys.s?.[0]?.id ?? '';
     const row = await addSyncKey(master, made.value, counterRandom(3000), T0 + 1000);
-    const sync = await openSyncKeys(master, row);
+    const sync = sealingKeys(await openSyncKeys(master, row), currentS(row.keys.s ?? [], [], []));
     if (!sync.vkPriv) throw new Error('no VK');
     return { row, wraps: [passphrase, recovery], tag: await vaultTag(row.vault_id), base, sync, vkPriv: sync.vkPriv, firstS,
       certA: await certFor(sync.vkPriv, row.vault_id, DEVICE_A, NAME_A, true) };
@@ -97,7 +101,7 @@ function otherHome(passphrase = OTHER_PASS): Promise<Home> {
     const { withRawMasterKey } = await import('../../src/vault/vault.ts');
     const opened = await withRawMasterKey({ vault: made.value, passphrase: p, recovery: r }, { method: 'passphrase', text: passphrase }, async raw => {
       const { master, base } = await importMaster(raw.slice());
-      return { base, sync: await openSyncKeys(master, made.value) };
+      return { base, sync: sealingKeys(await openSyncKeys(master, made.value), currentS(made.value.keys.s ?? [], [], [])) };
     });
     if (opened.kind !== 'Done' || !opened.value.sync.vkPriv) throw new Error('no keys');
     const row = made.value;
@@ -114,7 +118,7 @@ const certName = (tag: string, nameId: string) => fileName({ tag, kind: 'cert', 
 /** Device A's folder: its vault file and its certificate file, the certificate sealed under the OLDER S version. */
 async function folderOfA(h: Home): Promise<FakeFolder> {
   const folder = new FakeFolder();
-  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }));
+  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }, []));
   const olderOnly: SyncKeys = { ...h.sync, current: h.firstS };
   folder.files.set(certName(h.tag, NAME_A), await writeCertFile(h.certA, NAME_A, h.tag, olderOnly));
   return folder;
@@ -132,10 +136,10 @@ const fixedIds = (id = 'device-canary-b') => {
 
 // ---- the file ----
 
-test('the vault file: wraps and generation plain, the vault row sealed under a key from M, padded to a bucket', async () => {
+test('the vault file: the copies of M (what opens them) and the generation plain, the row sealed under a key from M, padded to a bucket', async () => {
   const h = await realHome();
   assert.equal(VAULT_FILE_INFO, PURPOSES.vaultFile);
-  const bytes = await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 3 });
+  const bytes = await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 3 }, []);
   const hlen = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);
   const headerText = new TextDecoder().decode(bytes.subarray(4, 4 + hlen));
   assert.ok(BUCKETS.includes(bytes.length - 4 - hlen - 12 - 16), 'the sealed part is a bucket');
@@ -144,15 +148,16 @@ test('the vault file: wraps and generation plain, the vault row sealed under a k
   assert.ok(!headerText.includes(h.row.keys.w.wrap.ct));
   assert.ok(!headerText.includes(h.row.keys.s?.[0]?.wrap.ct ?? '?'));
   const read = await readVaultFile(bytes);
-  assert.deepEqual(read.header, { f: 1, kind: 'vault', tag: h.tag, name: NAME_A, generation: h.row.generation, at: [T0, 3], wraps: h.wraps });
+  const opens = h.wraps.map(w => ({ method: w.method, kid: w.kid, kdf: w.kdf, iv: w.iv, ct: w.ct }));
+  assert.deepEqual(read.header, { f: 1, kind: 'vault', tag: h.tag, name: NAME_A, generation: h.row.generation, wraps: opens });
   assert.equal(sortedJson(read.header), headerText);
-  assert.deepEqual(await read.open(h.base), h.row);
+  assert.deepEqual(await read.open(h.base), { row: h.row, wraps: h.wraps, at: { t: T0, c: 3 }, removed: [] });
 });
 
 test('the vault file is refused: a newer format, a changed header, another master key, a frame that is not one', async () => {
   const h = await realHome();
   const o = await otherHome();
-  const bytes = await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 });
+  const bytes = await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }, []);
   const hlen = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);
   const header = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + hlen))) as Record<string, unknown>;
   const reframe = (h2: unknown, text = sortedJson(h2)) => {
@@ -170,32 +175,32 @@ test('the vault file is refused: a newer format, a changed header, another maste
   await assert.rejects(readVaultFile(reframe({ ...header, wraps: [h.wraps[0]] })), refused('shape'), 'both copies or nothing');
   await assert.rejects(readVaultFile(reframe({ ...header, extra: 1 })), refused('shape'));
   await assert.rejects(readVaultFile(bytes.subarray(0, bytes.length - 1)), refused('size'));
+  await assert.rejects(readVaultFile(reframe({ ...header, at: [T0, 0] })), refused('shape'), 'no reading in the header');
   // a header changed in a way that still reads: the seal fails at open
-  const moved = await readVaultFile(reframe({ ...header, at: [T0 + 1, 0] }));
+  const moved = await readVaultFile(reframe({ ...header, generation: (header.generation as number) + 1 }));
   await assert.rejects(moved.open(h.base), refused('seal'));
   await assert.rejects((await readVaultFile(reframe({ ...header, name: NAME_C }))).open(h.base), refused('seal'));
   // another vault's master key opens nothing
   await assert.rejects((await readVaultFile(bytes)).open(o.base), refused('seal'));
   // the writer refuses what a reader would refuse
-  await assert.rejects(writeVaultFile(h.row, h.wraps, NAME_A, o.tag, h.base, { t: T0, c: 0 }), TypeError, 'another vault\'s tag');
-  await assert.rejects(writeVaultFile(h.row, [h.wraps[1], h.wraps[0]], NAME_A, h.tag, h.base, { t: T0, c: 0 }), TypeError);
-  await assert.rejects(writeVaultFile(h.row, o.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }), TypeError, 'copies of another master key');
-  await assert.rejects(writeVaultFile(h.row, h.wraps, 'not-a-name', h.tag, h.base, { t: T0, c: 0 }), TypeError);
+  await assert.rejects(writeVaultFile(h.row, h.wraps, NAME_A, o.tag, h.base, { t: T0, c: 0 }, []), TypeError, 'another vault\'s tag');
+  await assert.rejects(writeVaultFile(h.row, [h.wraps[1], h.wraps[0]], NAME_A, h.tag, h.base, { t: T0, c: 0 }, []), TypeError);
+  await assert.rejects(writeVaultFile(h.row, o.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }, []), TypeError, 'copies of another master key');
+  await assert.rejects(writeVaultFile(h.row, h.wraps, 'not-a-name', h.tag, h.base, { t: T0, c: 0 }, []), TypeError);
   const { master } = await importMaster(goldenRaw());
-  await assert.rejects(writeVaultFile(h.row, h.wraps, NAME_A, h.tag, master, { t: T0, c: 0 }), TypeError, 'M\'s HKDF import only');
+  await assert.rejects(writeVaultFile(h.row, h.wraps, NAME_A, h.tag, master, { t: T0, c: 0 }, []), TypeError, 'M\'s HKDF import only');
 });
 
-test('the newest vault file: the highest generation, then the later clock reading, of this vault only', async () => {
+test('the newest vault file: the highest generation, then the larger name id, of this vault only (the reading is sealed)', async () => {
   const h = await realHome();
   const o = await otherHome();
-  const at = (t: number, c = 0) => [t, c] as const;
-  const head = (tag: string, name: string, generation: number, a: readonly [number, number]): VaultFileHeader =>
-    ({ f: 1, kind: 'vault', tag, name, generation, at: a, wraps: h.wraps });
+  const head = (tag: string, name: string, generation: number): VaultFileHeader =>
+    ({ f: 1, kind: 'vault', tag, name, generation, wraps: h.wraps });
   const files = [
-    head(h.tag, NAME_A, 3, at(T0 + 9)),
-    head(h.tag, NAME_C, 4, at(T0)),
-    head(h.tag, '0e'.repeat(16), 4, at(T0, 1)),
-    head(o.tag, '0f'.repeat(16), 99, at(T0 + 99)),
+    head(h.tag, NAME_A, 3),
+    head(h.tag, NAME_C, 4),
+    head(h.tag, '0e'.repeat(16), 4),
+    head(o.tag, '0f'.repeat(16), 99),
   ];
   assert.equal(newestVaultFile(files, h.tag)?.name, '0e'.repeat(16));
   assert.equal(newestVaultFile(files, o.tag)?.name, '0f'.repeat(16));
@@ -305,7 +310,7 @@ test('a folder holding two vaults: the passphrase picks the vault it opens; anot
   const h = await realHome();
   const o = await otherHome();
   const folder = await folderOfA(h);
-  folder.files.set(vaultName(o.tag, '0d'.repeat(16)), await writeVaultFile(o.row, o.wraps, '0d'.repeat(16), o.tag, o.base, { t: T0 + 50_000, c: 0 }));
+  folder.files.set(vaultName(o.tag, '0d'.repeat(16)), await writeVaultFile(o.row, o.wraps, '0d'.repeat(16), o.tag, o.base, { t: T0 + 50_000, c: 0 }, []));
   folder.files.set(certName(o.tag, '0d'.repeat(16)), await writeCertFile(o.certA, '0d'.repeat(16), o.tag, o.sync));
   // names that are not ours are ignored, whatever they hold
   folder.files.set(`dc1.${h.tag}.${NAME_C}.vault.old`, new Uint8Array([1, 2, 3]));
@@ -318,7 +323,7 @@ test('a folder holding two vaults: the passphrase picks the vault it opens; anot
   assert.deepEqual([...theirs.certs.keys()].sort(), ['device-canary-b', 'device-canary-x']);
 });
 
-test('only the newest vault file of the vault is used: after a passphrase change the old one no longer joins', async () => {
+test('after a passphrase change the old one no longer joins: it opens only older copies, and says so (R3-5)', async () => {
   const h = await realHome();
   const rows: VaultRowsIn = { vault: h.row, passphrase: h.wraps[0], recovery: h.wraps[1] };
   const changed = await changePassphrase(rows, PASS, NEW_PASS, counterRandom(9000), T0 + 5000);
@@ -326,9 +331,9 @@ test('only the newest vault file of the vault is used: after a passphrase change
   const rowA: StoredVault = { ...h.row, generation: h.row.generation + 1, updated_at: T0 + 5000 };
   const folder = await folderOfA(h);
   // device C, not yet in step, still holds the old copies under the older generation
-  folder.files.set(vaultName(h.tag, NAME_C), await writeVaultFile(h.row, h.wraps, NAME_C, h.tag, h.base, { t: T0, c: 0 }));
-  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile(rowA, [changed.value, h.wraps[1]], NAME_A, h.tag, h.base, { t: T0 + 5000, c: 0 }));
-  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(9100), fixedIds()), { kind: 'WrongSecret' });
+  folder.files.set(vaultName(h.tag, NAME_C), await writeVaultFile(h.row, h.wraps, NAME_C, h.tag, h.base, { t: T0, c: 0 }, []));
+  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile(rowA, [changed.value, h.wraps[1]], NAME_A, h.tag, h.base, { t: T0 + 5000, c: 0 }, []));
+  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(9100), fixedIds()), { kind: 'Invalid', reason: OLD_SECRET });
   const r = joined(await passphraseJoin(folder, { method: 'passphrase', text: NEW_PASS }, counterRandom(9200), fixedIds()));
   assert.equal(r.vaultRow.generation, rowA.generation);
   assert.deepEqual(r.wraps, [changed.value, h.wraps[1]]);
@@ -424,18 +429,18 @@ test('wraps are adopted only from a vault file that opens under this device\'s o
   const h = await realHome();
   const o = await otherHome();
   const held = { wraps: h.wraps, at: { t: T0, c: 0 } };
-  const theirs = await writeVaultFile(o.row, o.wraps, '0d'.repeat(16), o.tag, o.base, { t: T0 + 9000, c: 0 });
-  assert.deepEqual(await adoptWraps(h.row, h.base, theirs, held), { refused: 'not-our-master' });
+  const theirs = await writeVaultFile(o.row, o.wraps, '0d'.repeat(16), o.tag, o.base, { t: T0 + 9000, c: 0 }, []);
+  assert.deepEqual(await adoptWraps(h.row, h.base, theirs, held, NO_CTX), { refused: 'not-our-master' });
   // an insider's vault under this vault's id (and so its tag), with its own master key: the body won't open under mine
   const insider: StoredVault = { ...o.row, vault_id: h.row.vault_id };
-  const forged = await writeVaultFile(insider, o.wraps, '0d'.repeat(16), h.tag, o.base, { t: T0 + 9000, c: 0 });
-  assert.deepEqual(await adoptWraps(h.row, h.base, forged, held), { refused: 'not-our-master' });
+  const forged = await writeVaultFile(insider, o.wraps, '0d'.repeat(16), h.tag, o.base, { t: T0 + 9000, c: 0 }, []);
+  assert.deepEqual(await adoptWraps(h.row, h.base, forged, held, NO_CTX), { refused: 'not-our-master' });
   // the same insider copying everything plain about this vault (its id, its master key's id, the copies of M
   // from a header in the folder) over a row sealed under its own master key: only the seal tells, and it fails
-  const copied = await writeVaultFile({ ...o.row, vault_id: h.row.vault_id, kid: h.row.kid }, h.wraps, '0d'.repeat(16), h.tag, o.base, { t: T0 + 9000, c: 0 });
-  assert.deepEqual(await adoptWraps(h.row, h.base, copied, held), { refused: 'not-our-master' });
+  const copied = await writeVaultFile({ ...o.row, vault_id: h.row.vault_id, kid: h.row.kid }, h.wraps, '0d'.repeat(16), h.tag, o.base, { t: T0 + 9000, c: 0 }, []);
+  assert.deepEqual(await adoptWraps(h.row, h.base, copied, held, NO_CTX), { refused: 'not-our-master' });
   // the wraps of another master key put in front of this vault's own body: refused before anything is taken
-  const mine = await writeVaultFile(h.row, h.wraps, NAME_C, h.tag, h.base, { t: T0 + 9000, c: 0 });
+  const mine = await writeVaultFile(h.row, h.wraps, NAME_C, h.tag, h.base, { t: T0 + 9000, c: 0 }, []);
   const hlen = new DataView(mine.buffer, mine.byteOffset).getUint32(0);
   const header = JSON.parse(new TextDecoder().decode(mine.subarray(4, 4 + hlen))) as Record<string, unknown>;
   const hb = new TextEncoder().encode(sortedJson({ ...header, wraps: o.wraps }));
@@ -443,8 +448,8 @@ test('wraps are adopted only from a vault file that opens under this device\'s o
   new DataView(swapped.buffer).setUint32(0, hb.length);
   swapped.set(hb, 4);
   swapped.set(mine.subarray(4 + hlen), 4 + hb.length);
-  assert.deepEqual(await adoptWraps(h.row, h.base, swapped, held), { refused: 'not-our-master' });
-  assert.deepEqual(await adoptWraps(h.row, h.base, new Uint8Array([0, 0, 0, 9, 1]), held), { refused: 'not-our-master' });
+  assert.deepEqual(await adoptWraps(h.row, h.base, swapped, held, NO_CTX), { refused: 'not-our-master' });
+  assert.deepEqual(await adoptWraps(h.row, h.base, new Uint8Array([0, 0, 0, 9, 1]), held, NO_CTX), { refused: 'not-our-master' });
 });
 
 test('a passphrase change on device A: device B adopts the new copies once, says so once, and opens with the new passphrase', async () => {
@@ -454,12 +459,12 @@ test('a passphrase change on device A: device B adopts the new copies once, says
   if (changed.kind !== 'Done') throw new Error('no change');
   const rowA: StoredVault = { ...h.row, generation: h.row.generation + 1, updated_at: T0 + 7000 };
   const wrapsA = [changed.value, h.wraps[1]] as const;
-  const fileA = await writeVaultFile(rowA, wrapsA, NAME_A, h.tag, h.base, { t: T0 + 7000, c: 0 });
+  const fileA = await writeVaultFile(rowA, wrapsA, NAME_A, h.tag, h.base, { t: T0 + 7000, c: 0 }, []);
 
   // B: same vault, its own copy of the row, holding the old copies since its last file
   let rowB = h.row;
   let heldB = { wraps: h.wraps as readonly StoredWrap[], at: { t: T0, c: 0 } };
-  const first = await adoptWraps(rowB, h.base, fileA, heldB);
+  const first = await adoptWraps(rowB, h.base, fileA, heldB, NO_CTX);
   assert.ok(!('refused' in first));
   assert.equal(first.changed, true, 'adopted: say so once');
   assert.deepEqual(first.wraps, wrapsA);
@@ -468,7 +473,7 @@ test('a passphrase change on device A: device B adopts the new copies once, says
   rowB = { ...rowB, generation: first.generation };
   heldB = { wraps: first.wraps, at: first.at! };
   // the same file again: nothing to say
-  const again = await adoptWraps(rowB, h.base, fileA, heldB);
+  const again = await adoptWraps(rowB, h.base, fileA, heldB, NO_CTX);
   assert.ok(!('refused' in again));
   assert.equal(again.changed, false);
   assert.equal(again.generation, rowB.generation);
@@ -477,13 +482,13 @@ test('a passphrase change on device A: device B adopts the new copies once, says
   assert.equal((await unlockB(NEW_PASS)).kind, 'Unlocked');
   assert.deepEqual(await unlockB(GOLDEN_PASSPHRASE), { kind: 'WrongSecret' });
   // B publishes its own file with the adopted copies; A reading it changes nothing
-  const fileB = await writeVaultFile(rowB, heldB.wraps, NAME_C, h.tag, h.base, heldB.at);
-  const atA = await adoptWraps(rowA, h.base, fileB, { wraps: wrapsA, at: { t: T0 + 7000, c: 0 } });
+  const fileB = await writeVaultFile(rowB, heldB.wraps, NAME_C, h.tag, h.base, heldB.at, []);
+  const atA = await adoptWraps(rowA, h.base, fileB, { wraps: wrapsA, at: { t: T0 + 7000, c: 0 } }, NO_CTX);
   assert.ok(!('refused' in atA));
   assert.equal(atA.changed, false);
   // an older file (B's from before) never takes the new copies back
-  const oldB = await writeVaultFile(h.row, h.wraps, NAME_C, h.tag, h.base, { t: T0, c: 0 });
-  const back = await adoptWraps(rowB, h.base, oldB, heldB);
+  const oldB = await writeVaultFile(h.row, h.wraps, NAME_C, h.tag, h.base, { t: T0, c: 0 }, []);
+  const back = await adoptWraps(rowB, h.base, oldB, heldB, NO_CTX);
   assert.ok(!('refused' in back));
   assert.equal(back.changed, false);
   assert.deepEqual(back.wraps, wrapsA);
@@ -498,10 +503,10 @@ test('two passphrase changes made apart: every device ends with the later one, w
   const row = { ...h.row, generation: h.row.generation + 1 };
   const heldA = { wraps: [a.value, h.wraps[1]] as const, at: { t: T0 + 100, c: 0 } };
   const heldB = { wraps: [b.value, h.wraps[1]] as const, at: { t: T0 + 200, c: 0 } };
-  const fileA = await writeVaultFile(row, heldA.wraps, NAME_A, h.tag, h.base, heldA.at);
-  const fileB = await writeVaultFile(row, heldB.wraps, NAME_C, h.tag, h.base, heldB.at);
-  const onA = await adoptWraps(row, h.base, fileB, heldA);
-  const onB = await adoptWraps(row, h.base, fileA, heldB);
+  const fileA = await writeVaultFile(row, heldA.wraps, NAME_A, h.tag, h.base, heldA.at, []);
+  const fileB = await writeVaultFile(row, heldB.wraps, NAME_C, h.tag, h.base, heldB.at, []);
+  const onA = await adoptWraps(row, h.base, fileB, heldA, NO_CTX);
+  const onB = await adoptWraps(row, h.base, fileA, heldB, NO_CTX);
   assert.ok(!('refused' in onA) && !('refused' in onB));
   assert.equal(onA.changed, true);
   assert.equal(onB.changed, false);
@@ -525,4 +530,138 @@ test('the S versions a passphrase joiner reads open the files sealed under them'
     const opened = await openFile(sealed, { s: x => sync.s.get(x) });
     assert.deepEqual(opened.content, { probe: 'CANARY-TEST' });
   }
+});
+
+// ---- R3: no date in the plain header, the removed lists inside, adoption checks, the passphrase join's choice ----
+
+/** A vault of its own, with sync on, under the passphrase given (not cached: each call is a new vault). */
+async function vaultWith(passphrase: string): Promise<Home> {
+  const { vault, wrappers: [p, r] } = await freshVault(passphrase);
+  const random = (n: number) => crypto.getRandomValues(new Uint8Array(n));
+  const made = await enableSync({ vault, passphrase: p, recovery: r }, { method: 'passphrase', text: passphrase }, 'device-canary-y', random, T0);
+  if (made.kind !== 'Saved') throw new Error('sync did not turn on');
+  const { withRawMasterKey } = await import('../../src/vault/vault.ts');
+  const opened = await withRawMasterKey({ vault: made.value, passphrase: p, recovery: r }, { method: 'passphrase', text: passphrase }, async raw => {
+    const { master, base } = await importMaster(raw.slice());
+    return { base, sync: sealingKeys(await openSyncKeys(master, made.value), currentS(made.value.keys.s ?? [], [], [])) };
+  });
+  if (opened.kind !== 'Done' || !opened.value.sync.vkPriv) throw new Error('no keys');
+  const row = made.value;
+  return { row, wraps: [p, r], tag: await vaultTag(row.vault_id), base: opened.value.base, sync: opened.value.sync,
+    vkPriv: opened.value.sync.vkPriv, firstS: row.keys.s?.[0]?.id ?? '',
+    certA: await certFor(opened.value.sync.vkPriv, row.vault_id, 'device-canary-y', '0b'.repeat(16), true) };
+}
+
+test('R3-7: the vault file\'s plain header holds no date: only what opening a copy of M needs, the tag, the name and the generation', async () => {
+  const h = await realHome();
+  const bytes = await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0 + 77, c: 5 }, []);
+  const hlen = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);
+  const header = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + hlen))) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(header).sort(), ['f', 'generation', 'kind', 'name', 'tag', 'wraps']);
+  for (const w of header.wraps as Record<string, unknown>[]) assert.deepEqual(Object.keys(w).sort(), ['ct', 'iv', 'kdf', 'kid', 'method']);
+  const text = new TextDecoder().decode(bytes.subarray(4, 4 + hlen));
+  for (const n of [h.wraps[0].created_at, h.wraps[0].updated_at, h.wraps[1].created_at, T0 + 77]) assert.ok(!text.includes(String(n)), `no ${n} in the header`);
+  // the dates and the full copies are in the sealed body, with the reading
+  const body = await (await readVaultFile(bytes)).open(h.base);
+  assert.deepEqual(body.row, h.row);
+  assert.deepEqual(body.wraps, h.wraps);
+  assert.deepEqual(body.at, { t: T0 + 77, c: 5 });
+  assert.deepEqual(body.removed, []);
+});
+
+test('R3-6: the removed lists ride inside the vault file: a removed device is refused by a passphrase joiner even with the removed file deleted', async () => {
+  const h = await realHome();
+  const GONE = 'device-canary-gone', NAME_GONE = '0e'.repeat(16);
+  const entry: RemovedEntry = { device: GONE, nameId: NAME_GONE, watermark: 3, lineWatermark: T0, at: [T0 + 5, 0] };
+  const stranger = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const signed = await signRemoved([entry], h.vkPriv);
+  const unsigned = await signRemoved([{ ...entry, device: 'device-canary-b', nameId: '0b'.repeat(16) }], stranger.privateKey);
+  const folder = new FakeFolder();
+  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }, [signed, unsigned]));
+  folder.files.set(certName(h.tag, NAME_A), await writeCertFile(h.certA, NAME_A, h.tag, h.sync));
+  folder.files.set(certName(h.tag, NAME_GONE), await writeCertFile(await certFor(h.vkPriv, h.row.vault_id, GONE, NAME_GONE, true), NAME_GONE, h.tag, h.sync));
+  // no `dc1.<tag>.removed` in the folder (deleted by anyone who can write it): the vault file still carries the list
+  const fresh = joined(await passphraseJoin(folder, PASS, counterRandom(15_000), fixedIds('device-canary-n')));
+  assert.deepEqual(fresh.removedEntries, [entry], 'the list VK signed, and only it');
+  assert.equal(fresh.removed.length, 1);
+  const local: LocalIdentity = { vaultId: h.row.vault_id, deviceId: GONE, nameId: NAME_GONE, seen: {}, generation: h.row.generation, vkPub: h.row.keys.v?.pub, wordsOn: true };
+  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(15_100), { ...fixedIds(), local }), { kind: 'Invalid', reason: REMOVED_DEVICE });
+  // the writer refuses what isn't a signed list
+  await assert.rejects(writeVaultFile(h.row, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }, [{ body: 'x', sig: 'y' } as unknown as SignedBlob]), TypeError);
+});
+
+test('R3-4: copies of M are not taken from a removed device\'s vault file, nor from one whose reading is more than a day ahead', async () => {
+  const h = await realHome();
+  const rows: VaultRowsIn = { vault: h.row, passphrase: h.wraps[0], recovery: h.wraps[1] };
+  const changed = await changePassphrase(rows, PASS, NEW_PASS, counterRandom(16_000), T0 + 7000);
+  if (changed.kind !== 'Done') throw new Error('no change');
+  const held = { wraps: h.wraps, at: { t: T0, c: 0 } };
+  const now = T0 + 10_000;
+  const rowC: StoredVault = { ...h.row, generation: h.row.generation + 1, updated_at: T0 + 7000 };
+  const fileC = await writeVaultFile(rowC, [changed.value, h.wraps[1]], NAME_C, h.tag, h.base, { t: T0 + 7000, c: 0 }, []);
+  // a removed device that still holds M writes copies under a passphrase only it knows: refused
+  const gone: RemovedEntry = { device: 'device-canary-c', nameId: NAME_C, watermark: 1, lineWatermark: T0, at: [T0 + 1, 0] };
+  assert.deepEqual(await adoptWraps(h.row, h.base, fileC, held, { removed: [gone], now }), { refused: 'removed' });
+  const taken = await adoptWraps(h.row, h.base, fileC, held, { removed: [], now });
+  assert.ok(!('refused' in taken) && taken.changed);
+  // a reading far ahead would win every later comparison: not taken until this device's clock gets near it
+  const ahead = await writeVaultFile(rowC, [changed.value, h.wraps[1]], NAME_C, h.tag, h.base, { t: now + DRIFT_MS + 1, c: 0 }, []);
+  assert.deepEqual(await adoptWraps(h.row, h.base, ahead, held, { removed: [], now }), { refused: 'ahead' });
+  const later = await adoptWraps(h.row, h.base, ahead, held, { removed: [], now: now + 2 });
+  assert.ok(!('refused' in later) && later.changed);
+});
+
+test('R3-5: a passphrase join tries the record\'s own vault first: another vault the same passphrase opens never wins a re-join', async () => {
+  const h = await realHome();
+  const twin = await vaultWith(GOLDEN_PASSPHRASE);
+  const folder = await folderOfA(h);
+  // a vault under the same passphrase, changed later (a removed full device knows the passphrase and can make one)
+  folder.files.set(vaultName(twin.tag, '0d'.repeat(16)), await writeVaultFile(twin.row, twin.wraps, '0d'.repeat(16), twin.tag, twin.base, { t: T0 + 90_000, c: 0 }, []));
+  folder.files.set(certName(twin.tag, '0b'.repeat(16)), await writeCertFile(twin.certA, '0b'.repeat(16), twin.tag, twin.sync));
+  const local: LocalIdentity = { vaultId: h.row.vault_id, deviceId: DEVICE_A, nameId: NAME_A, seen: {}, generation: h.row.generation, vkPub: h.row.keys.v?.pub, wordsOn: true };
+  const r = joined(await passphraseJoin(folder, PASS, counterRandom(17_000), { ...fixedIds(), local }));
+  assert.equal(r.rejoin, true);
+  assert.equal(r.vaultId, h.row.vault_id);
+  // with no record, the vault whose copies changed last is joined (as before)
+  const fresh = joined(await passphraseJoin(folder, PASS, counterRandom(17_100), fixedIds()));
+  assert.equal(fresh.vaultId, twin.row.vault_id);
+  // the record's vault had its passphrase changed; the old one still opens the twin: no join of the twin, but "changed"
+  const rows: VaultRowsIn = { vault: h.row, passphrase: h.wraps[0], recovery: h.wraps[1] };
+  const changed = await changePassphrase(rows, PASS, NEW_PASS, counterRandom(17_200), T0 + 5000);
+  if (changed.kind !== 'Done') throw new Error('no change');
+  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile({ ...h.row, generation: h.row.generation + 1 }, [changed.value, h.wraps[1]], NAME_A, h.tag, h.base, { t: T0 + 5000, c: 0 }, []));
+  folder.files.set(vaultName(h.tag, NAME_C), await writeVaultFile(h.row, h.wraps, NAME_C, h.tag, h.base, { t: T0, c: 0 }, []));
+  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(17_300), { ...fixedIds(), local }), { kind: 'Invalid', reason: OLD_SECRET });
+});
+
+test('R3-5: every S version in any file of the vault reaches the passphrase joiner, and a secret that opens only older copies says the passphrase changed', async () => {
+  const h = await realHome();
+  const { master } = await importMaster(goldenRaw());
+  const rows: VaultRowsIn = { vault: h.row, passphrase: h.wraps[0], recovery: h.wraps[1] };
+  const changed = await changePassphrase(rows, PASS, NEW_PASS, counterRandom(18_000), T0 + 5000);
+  if (changed.kind !== 'Done') throw new Error('no change');
+  // A made S′ (generation + 1); C, apart, changed the passphrase (generation + 2) without S′
+  const rowA = await addSyncKey(master, h.row, counterRandom(18_100), T0 + 3000);
+  const rowC: StoredVault = { ...h.row, generation: h.row.generation + 2, updated_at: T0 + 5000 };
+  const folder = await folderOfA(h);
+  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile(rowA, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }, []));
+  folder.files.set(vaultName(h.tag, NAME_C), await writeVaultFile(rowC, [changed.value, h.wraps[1]], NAME_C, h.tag, h.base, { t: T0 + 5000, c: 0 }, []));
+  const r = joined(await passphraseJoin(folder, { method: 'passphrase', text: NEW_PASS }, counterRandom(18_200), fixedIds()));
+  assert.deepEqual((r.vaultRow.keys.s ?? []).map(s => s.id).sort(), (rowA.keys.s ?? []).map(s => s.id).sort(), 'S′ from the older file too');
+  assert.equal(r.vaultRow.generation, rowC.generation);
+  assert.deepEqual(r.wraps, [changed.value, h.wraps[1]]);
+  if (r.atRest.kind !== 'full') throw new Error('full');
+  assert.equal((await openSyncKeys((await importMaster(r.atRest.master.slice())).master, r.vaultRow)).s.size, 3);
+  // the old passphrase opens A's copies, which are no longer the latest: not "wrong", and no join
+  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(18_300), fixedIds()), { kind: 'Invalid', reason: OLD_SECRET });
+  // the newest file by generation may hold the older copies: the latest copies still decide
+  const rowA2 = await addSyncKey(master, rowA, counterRandom(18_400), T0 + 6000);
+  const rowC2: StoredVault = { ...h.row, generation: h.row.generation + 1, updated_at: T0 + 5000 };
+  assert.ok(rowA2.generation > rowC2.generation);
+  folder.files.set(vaultName(h.tag, NAME_A), await writeVaultFile(rowA2, h.wraps, NAME_A, h.tag, h.base, { t: T0, c: 0 }, []));
+  folder.files.set(vaultName(h.tag, NAME_C), await writeVaultFile(rowC2, [changed.value, h.wraps[1]], NAME_C, h.tag, h.base, { t: T0 + 5000, c: 0 }, []));
+  const r2 = joined(await passphraseJoin(folder, { method: 'passphrase', text: NEW_PASS }, counterRandom(18_500), fixedIds()));
+  assert.deepEqual(r2.wraps, [changed.value, h.wraps[1]]);
+  assert.equal((r2.vaultRow.keys.s ?? []).length, 4);
+  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(18_600), fixedIds()), { kind: 'Invalid', reason: OLD_SECRET });
 });

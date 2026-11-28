@@ -8,6 +8,7 @@ import { MAX_DATA_BYTES } from '../../src/vault/plugin.ts';
 import { rowCipher } from '../../src/vault/rowCipher.ts';
 import { TABLE_TAGS } from '../../src/vault/tags.ts';
 import { makeDeviceKeys } from '../../src/sync/keys/deviceKeys.ts';
+import { currentS } from '../../src/sync/keys/removal.ts';
 import { hex, utf8 } from './helpers.ts';
 
 // A words-off device's own copy (design §3.3): its record key R, every version of the sync key S,
@@ -130,9 +131,10 @@ test('opening a copy gives R, every S, the pinned VK and the device keys, none r
   const fullW = { id: W_ID, key: await importAesKey(bytes(32, 9), ['encrypt', 'decrypt']) };
   const env: Envelope = await rowCipher({ r: fullR, w: fullW }).seal(OBS, utf8('CANARY-TEST'));
   assert.equal(new TextDecoder().decode(await rowCipher({ r: keys.r }).open(OBS, env)), 'CANARY-TEST');
-  // every S version, the newest current
+  // every S version, each with its time; the copy picks no sealing version (R3-2)
   assert.deepEqual([...keys.s.keys()].sort(), copy.s.map(s => s.id).sort());
-  assert.equal(keys.current, copy.s[2]!.id);
+  assert.deepEqual(keys.versions, copy.s.map(s => ({ id: s.id, made_at: s.madeAt })));
+  assert.equal('current' in keys, false);
   const iv = new Uint8Array(12);
   const sealed = await gcmSeal(await importAesKey(copy.s[0]!.key.slice(), ['encrypt']), iv, new Uint8Array(0), utf8('CANARY-TEST'));
   const opened = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, keys.s.get(copy.s[0]!.id)!, sealed));
@@ -149,7 +151,7 @@ test('opening a copy gives R, every S, the pinned VK and the device keys, none r
   }
 });
 
-test('the newest S is the latest time, then the larger id, whatever order the copy lists them in', async () => {
+test('the copy hands on each S version\'s time: with nobody removed the newest (latest time, then larger id) seals, whatever order the copy lists them in', async () => {
   const { copy } = await aCopy();
   const s = [
     { id: id(0x41), madeAt: 5, key: bytes(32, 1) },
@@ -157,7 +159,7 @@ test('the newest S is the latest time, then the larger id, whatever order the co
     { id: id(0x48), madeAt: 7, key: bytes(32, 3) },
   ];
   const keys = await openDataCopy(encodeDataCopy({ ...cloned(copy), s }), vaultRow);
-  assert.equal(keys.current, id(0x49));
+  assert.equal(currentS(keys.versions, [], []), id(0x49));
 });
 
 test('a copy for another vault, or holding another R, opens nothing', async () => {

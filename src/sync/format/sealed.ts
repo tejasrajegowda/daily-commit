@@ -16,8 +16,10 @@ import { isFileNumber, isNameId, isSyncKeyId, isVaultTag, type FileKind } from '
 // of S who re-seals another device's body under a new header still fails the signature (R2-3).
 // The signature is ECDSA P-256 SHA-256 (P1363, 64 bytes) over header | u32 | gzip. The padding
 // takes plain to the first of 4, 16, 64, 256 or 1024 KiB that holds it, so a file's size says
-// little about how much was written. The gzip's OS byte is written as 255 ("unknown"), so the same
-// content makes the same bytes whatever system wrote it.
+// little about how much was written. The gzip's OS byte is written as 255 ("unknown"), so that byte at
+// least never names the writing system; the compressed bytes themselves may still differ between zlib
+// builds (Node's, Chromium's), so nothing may rely on two systems making the same file (R3-11): a digest
+// covers the exact bytes one writer made.
 
 export type SealedKind = Exclude<FileKind, 'vault' | 'join'>;
 

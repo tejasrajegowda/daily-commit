@@ -3,7 +3,7 @@ import { sortedJson } from '../../vault/aad.ts';
 import { fromBase64url, toBase64url, utf8Bytes } from '../../vault/encoding.ts';
 import { PURPOSES } from '../../vault/purposes.ts';
 import type { SignedBlob } from '../keys/cert.ts';
-import type { SyncKeys } from '../keys/syncKeys.ts';
+import { sealingVersion, type SyncKeys } from '../keys/syncKeys.ts';
 import { isNameId, isVaultTag } from './names.ts';
 import { FileRefused, openFile, sealFile, type FileHeader, type FileRefusal } from './sealed.ts';
 
@@ -178,8 +178,8 @@ export function lineWatermarks(entries: readonly RemovedEntry[]): ReadonlyMap<st
 
 export type RemovedFileRefusal = 'vault' | RemovedRefusal | FileRefusal;
 
-/** The removed list as the file `dc1.<tag>.removed`: the signed bytes and the signature, each base64url, under the S version given. */
-export async function writeRemovedFile(blob: SignedBlob, tag: string, s: SyncKeys, sId: string = s.current): Promise<Uint8Array> {
+/** The removed list as the file `dc1.<tag>.removed`: the signed bytes and the signature, each base64url, under the S version given (else the sealing one). */
+export async function writeRemovedFile(blob: SignedBlob, tag: string, s: SyncKeys, sId: string = sealingVersion(s).id): Promise<Uint8Array> {
   if (!isVaultTag(tag)) throw new TypeError('a removed list file needs a vault tag');
   if (!(blob.body instanceof Uint8Array) || !(blob.sig instanceof Uint8Array)) throw new TypeError('not a signed removed list');
   const key = s.s.get(sId);

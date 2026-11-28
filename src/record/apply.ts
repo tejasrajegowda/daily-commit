@@ -28,7 +28,9 @@ import type { ChangeRow } from './rows.ts';
 //   skipping any id already stored, with this device's next storing numbers;
 // - a line is refused (counted, never stored) when the sender may not send it: an unknown device, another device's
 //   line in a device's own segment (R2-5), a v1 line from any device but the vault's origin (§5.2), one past a
-//   removed device's watermark (§3.5), or one from a words-off device about a row holding words (§3.6, R2-23);
+//   removed device's watermark (§3.5), one from a words-off device about a row holding words (§3.6, R2-23), or one
+//   naming this device's own id that isn't stored here (N4, R3-12: every line this device wrote is in its own log, so
+//   such a line was sealed elsewhere in its name; a restore takes a new device id, so nothing it needs is refused);
 // - a wipe is terminal (F10): a words line about a wiped row is dropped on arrival, and the words lines already
 //   stored about a row a received wipe covers go in the same write;
 // - every line is folded into its row's merge registers (sync/merge/fold.ts), each touched row is worked out from
@@ -165,7 +167,7 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
     }
     // who may send it
     const origin = opts.originOf(line.device);
-    if (origin === undefined || (opts.expect.kind === 'own' && line.device !== opts.expect.device) || !v1Allowed(line, opts.originDevice)) {
+    if (origin === undefined || line.device === s.deviceId || (opts.expect.kind === 'own' && line.device !== opts.expect.device) || !v1Allowed(line, opts.originDevice)) {
       refused++;
       continue;
     }

@@ -1,5 +1,5 @@
 import type { Certificate } from '../keys/cert.ts';
-import type { SyncKeys } from '../keys/syncKeys.ts';
+import { sealingVersion, type SyncKeys } from '../keys/syncKeys.ts';
 import { isFileNumber, isNameId, isVaultTag, vaultTag } from './names.ts';
 import { FileRefused, openFile, sealFile, type FileHeader, type FileRefusal } from './sealed.ts';
 
@@ -102,9 +102,8 @@ export async function writeManifest(m: Manifest, nameId: string, tag: string, s:
   if (!isNameId(nameId) || !isVaultTag(tag) || !isCount(m.seq)) throw new TypeError('a manifest needs a name id, a vault tag and a sequence');
   const body = { device: m.device, serial: m.serial, entries: [...m.entries].sort(byKindThenN), seen: m.seen };
   if (!isBody(body)) throw new TypeError('not a manifest');
-  const key = s.s.get(s.current);
-  if (!key) throw new TypeError('the current S version is not held');
-  const header: FileHeader = { f: 1, kind: 'manifest', tag, name: nameId, seq: m.seq, s: s.current };
+  const { id, key } = sealingVersion(s);
+  const header: FileHeader = { f: 1, kind: 'manifest', tag, name: nameId, seq: m.seq, s: id };
   return sealFile(header, body, key, sign);
 }
 

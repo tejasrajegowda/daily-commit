@@ -13,10 +13,13 @@ import { keepRemoved, originLines, readRemoved, syncRow } from '../../src/record
 import type { RecordCore } from '../../src/record/core.ts';
 import { certSignedBytes, signCert, verifyCert, type Certificate, type SignedBlob } from '../../src/sync/keys/cert.ts';
 import { devicePublicJwks, makeDeviceKeys } from '../../src/sync/keys/deviceKeys.ts';
-import { addReceivedSyncKey, enableSync, openSyncKeys, type SyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { addReceivedSyncKey, enableSync, openSyncKeys, sealingKeys, type SyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { writeCertFile } from '../../src/sync/format/certFile.ts';
+import { DRIFT_MS } from '../../src/sync/merge/hlc.ts';
 import { currentS, planRekey, planRemoval, type RemovalPlan, type RemovalState } from '../../src/sync/keys/removal.ts';
 import { fileName, parseName, vaultTag } from '../../src/sync/format/names.ts';
 import { FileRefused, openFile } from '../../src/sync/format/sealed.ts';
+import { readVaultFile, writeVaultFile } from '../../src/sync/format/vaultFile.ts';
 import type { ManifestEntry } from '../../src/sync/format/manifest.ts';
 import { readManifest, writeManifest } from '../../src/sync/format/manifest.ts';
 import { readSegment, segmentAuthority, writeSegment, type HeldAuthority, type SegmentKind } from '../../src/sync/format/segment.ts';
@@ -61,9 +64,10 @@ function realVault(): Promise<Vault> {
     const made = await enableSync({ vault: v, passphrase, recovery }, PASS, 'device-canary-origin', counterRandom(1000), T0);
     if (made.kind !== 'Saved') throw new Error('sync did not turn on');
     const { master } = await importMaster(goldenRaw());
-    const sync = await openSyncKeys(master, made.value);
+    // nobody is removed yet: the only version is the sealing one
+    const sync = sealingKeys(await openSyncKeys(master, made.value), currentS(made.value.keys.s ?? [], [], []));
     if (!sync.vkPriv) throw new Error('no VK');
-    return { row: made.value, master, sync, vkPriv: sync.vkPriv, tag: await vaultTag(made.value.vault_id), firstS: sync.current };
+    return { row: made.value, master, sync, vkPriv: sync.vkPriv, tag: await vaultTag(made.value.vault_id), firstS: made.value.keys.s![0]!.id };
   })();
   return vault;
 }
@@ -191,13 +195,13 @@ test('S′ in an skey file: each recipient opens its own box; a device given non
   const c = await member(v, 'device-canary-c', nameOf(0xc), false), r = await member(v, 'device-canary-r', nameOf(0xd));
   const raw = Uint8Array.from({ length: 32 }, (_, i) => 200 - i);
   const sPrime = { id: 'SPRIMEcanaryAAAAAAAAAA', madeAt: REMOVED_AT + 1, key: raw.slice() };
-  const { name, bytes } = await sealSkey(sPrime, [c.cert, b.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, counterRandom(9000));
+  const { name, bytes } = await sealSkey(sPrime, [c.cert, b.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, [], counterRandom(9000));
   assert.equal(name, `dc1.${v.tag}.${nameOf(0xa)}.skey.SPRIMEcanaryAAAAAAAAAA`);
   const certs = new Map([a, b, c, r].map(m => [m.cert.nameId, m.cert] as const));
-  const ctx = { tag: v.tag, nameIdFromFile: nameOf(0xa), sIdFromFile: sPrime.id, s: v.sync, certByName: (n: string) => certs.get(n) };
+  const ctx = { tag: v.tag, nameIdFromFile: nameOf(0xa), sIdFromFile: sPrime.id, s: v.sync, certByName: (n: string) => certs.get(n), removed: [], now: REMOVED_AT };
   const info: SkeyInfo = {
     sId: sPrime.id, madeAt: REMOVED_AT + 1, writer: { device: 'device-canary-a', nameId: nameOf(0xa) },
-    recipients: [{ device: 'device-canary-b', nameId: nameOf(0xb) }, { device: 'device-canary-c', nameId: nameOf(0xc) }],
+    recipients: [{ device: 'device-canary-b', nameId: nameOf(0xb) }, { device: 'device-canary-c', nameId: nameOf(0xc) }], after: [],
   };
   for (const m of [b, c]) {
     const got = await openSkey(bytes, ctx, { device: m.cert.device, nameId: m.cert.nameId, keys: m.keys });
@@ -216,32 +220,111 @@ test('S′ in an skey file: each recipient opens its own box; a device given non
   // under another S′ id in the name, under another writer's name, from a words-off writer
   assert.deepEqual(await openSkey(bytes, { ...ctx, sIdFromFile: 'OTHERcanaryAAAAAAAAAAA' }), { refused: 'name' });
   assert.deepEqual(await openSkey(bytes, { ...ctx, nameIdFromFile: nameOf(0xb) }), { refused: 'signature' });
-  const fromWordsOff = await sealSkey({ ...sPrime, key: raw.slice() }, [b.cert], { cert: c.cert, keys: c.keys }, { tag: v.tag, s: v.sync, sId: v.firstS });
+  const fromWordsOff = await sealSkey({ ...sPrime, key: raw.slice() }, [b.cert], { cert: c.cert, keys: c.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, []);
   assert.deepEqual(await openSkey(fromWordsOff.bytes, { ...ctx, nameIdFromFile: nameOf(0xc) }), { refused: 'cert' });
   // the writer is never a recipient, nor anyone twice
-  await assert.rejects(sealSkey({ ...sPrime, key: raw.slice() }, [a.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }), TypeError);
-  await assert.rejects(sealSkey({ ...sPrime, key: raw.slice() }, [b.cert, b.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }), TypeError);
+  await assert.rejects(sealSkey({ ...sPrime, key: raw.slice() }, [a.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, []), TypeError);
+  await assert.rejects(sealSkey({ ...sPrime, key: raw.slice() }, [b.cert, b.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, []), TypeError);
+  // a device the writer knows is removed is never among the recipients, and `after` names each device once
+  await assert.rejects(sealSkey({ ...sPrime, key: raw.slice() }, [b.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, [b.cert.device]), TypeError);
+  await assert.rejects(sealSkey({ ...sPrime, key: raw.slice() }, [b.cert], { cert: a.cert, keys: a.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, ['device-x', 'device-x']), TypeError);
 });
 
 // ---- the current S ----
 
 test('the current S: the newest version no removed device can hold; none when every version is held by one', () => {
   const v1 = { id: 'S1', made_at: 100 }, v2 = { id: 'S2', made_at: 300 }, v3 = { id: 'S3', made_at: 300 };
-  const info = (sId: string, madeAt: number, writer: string, ...to: string[]): SkeyInfo => ({
-    sId, madeAt, writer: { device: writer, nameId: nameOf(writer.length) }, recipients: to.map((d, i) => ({ device: d, nameId: nameOf(0x20 + i + d.length) })),
+  const info = (sId: string, madeAt: number, writer: string, after: string[], ...to: string[]): SkeyInfo => ({
+    sId, madeAt, writer: { device: writer, nameId: nameOf(writer.length) }, recipients: to.map((d, i) => ({ device: d, nameId: nameOf(0x20 + i + d.length) })), after,
   });
   // nobody removed: the newest (made_at, then id)
   assert.equal(currentS([v1, v2, v3], [], []), 'S3');
-  // X removed at 200: S1 was made before (a joiner got it), S2 went to the others, S3 went to X
+  // X removed: S1 was made before (a joiner got it), S2 went to the others knowing of X's removal, S3 went to X
   const x = entryFor('device-x', nameOf(0x55), 200);
-  assert.equal(currentS([v1, v2, v3], [info('S2', 300, 'device-a', 'device-b'), info('S3', 300, 'device-b', 'device-x')], [x]), 'S2');
-  // a version made after the removal with no skey file read: who holds it is unknown, so it isn't safe
+  assert.equal(currentS([v1, v2, v3], [info('S2', 300, 'device-a', ['device-x'], 'device-b'), info('S3', 300, 'device-b', [], 'device-x')], [x]), 'S2');
+  // a version with no skey file read: who holds it is unknown, so it isn't safe
   assert.equal(currentS([v1, v2], [], [x]), undefined);
   // made by the removed device itself
-  assert.equal(currentS([v1, v2], [info('S2', 300, 'device-x', 'device-a')], [x]), undefined);
-  // made at the very time of the removal: not after it
-  assert.equal(currentS([v1, { id: 'S2', made_at: 200 }], [info('S2', 200, 'device-a', 'device-b')], [x]), undefined);
+  assert.equal(currentS([v1, v2], [info('S2', 300, 'device-x', ['device-x'], 'device-a')], [x]), undefined);
+  // made by a device that didn't know of the removal, whatever its time
+  assert.equal(currentS([v1, v2], [info('S2', 300, 'device-a', [], 'device-b')], [x]), undefined);
+  // two removed: safe only if its maker knew of both
+  const y = entryFor('device-y', nameOf(0x56), 250);
+  assert.equal(currentS([v1, v2], [info('S2', 300, 'device-a', ['device-x'], 'device-b')], [x, y]), undefined);
+  assert.equal(currentS([v1, v2], [info('S2', 300, 'device-a', ['device-x', 'device-y'], 'device-b')], [x, y]), 'S2');
 });
+
+// ---- R3: the sealing version, the skey file's writer and time, the causal "made after" rule ----
+
+test('R3-2: a set of sync keys seals nothing until the sealing version is chosen; the newest version is never the default', async () => {
+  const v = await realVault();
+  const a = await member(v, 'device-canary-a', nameOf(0xa));
+  const opened = await openSyncKeys(v.master, v.row);
+  assert.equal(opened.current, undefined);
+  const m = { seq: 1, device: a.cert.device, serial: 1, entries: [], seen: {} };
+  await assert.rejects(writeManifest(m, a.cert.nameId, v.tag, opened, a.keys.sign.privateKey), /sealing version/);
+  await assert.rejects(writeSegment(await habitRows(), 'seg', a.cert.nameId, 1, v.tag, opened), /sealing version/);
+  await assert.rejects(writeCertFile(a.blob, a.cert.nameId, v.tag, opened), /sealing version/);
+  // the choice is the removal rule's: undefined (no safe version) refuses, a version not held refuses
+  assert.throws(() => sealingKeys(opened, undefined), /no sync key version is safe/);
+  assert.throws(() => sealingKeys(opened, 'NOTHELDcanaryAAAAAAAAA'), TypeError);
+  const sealing = sealingKeys(opened, currentS(v.row.keys.s ?? [], [], []));
+  assert.equal(sealing.current, v.firstS);
+  const bytes = await writeManifest(m, a.cert.nameId, v.tag, sealing, a.keys.sign.privateKey);
+  assert.ok(bytes.length > 0);
+});
+
+test('R3-2: an skey file from a removed writer is refused, and one made more than a day ahead of this device\'s clock', async () => {
+  const v = await realVault();
+  const a = await member(v, 'device-canary-a', nameOf(0xa)), r = await member(v, 'device-canary-r', nameOf(0xd));
+  const certs = new Map([a, r].map(m => [m.cert.nameId, m.cert] as const));
+  const removed = [entryFor(r.cert.device, r.cert.nameId, REMOVED_AT)];
+  const now = REMOVED_AT + 60_000;
+  const seal = (writer: Member, to: Member, madeAt: number) => sealSkey({ id: 'SDOUBLEcanaryAAAAAAAAA', madeAt, key: new Uint8Array(32).fill(7) }, [to.cert],
+    { cert: writer.cert, keys: writer.keys }, { tag: v.tag, s: v.sync, sId: v.firstS }, [], anyRandom);
+  const ctx = (writer: Member) => ({ tag: v.tag, nameIdFromFile: writer.cert.nameId, sIdFromFile: 'SDOUBLEcanaryAAAAAAAAA', s: v.sync, certByName: (n: string) => certs.get(n), removed, now });
+  // R, removed but still holding the first S, its signing key and its certificate, boxes a version to A
+  const fromR = await seal(r, a, now);
+  assert.deepEqual(await openSkey(fromR.bytes, ctx(r), { device: a.cert.device, nameId: a.cert.nameId, keys: a.keys }), { refused: 'removed' });
+  // made far ahead: a rekey after it would run past every safe time, so it is refused until the clock gets there
+  const ahead = await seal(a, r, now + DRIFT_MS + 1);
+  assert.deepEqual(await openSkey(ahead.bytes, { ...ctx(a), removed: [] }), { refused: 'time' });
+  assert.deepEqual(await openSkey(ahead.bytes, { ...ctx(a), removed: [], now: now + 1 }), { info: { sId: 'SDOUBLEcanaryAAAAAAAAA', madeAt: now + DRIFT_MS + 1, writer: { device: a.cert.device, nameId: a.cert.nameId }, recipients: [{ device: r.cert.device, nameId: r.cert.nameId }], after: [] } });
+  const edge = await seal(a, r, now + DRIFT_MS);
+  assert.ok('info' in await openSkey(edge.bytes, { ...ctx(a), removed: [] }));
+});
+
+test('R3-3: the current S is decided by the removals its maker knew (signed in the skey file), never by comparing two clocks', async () => {
+  const v1 = { id: 'S1', made_at: 100 };
+  const holder = (device: string) => ({ device, nameId: nameOf(device.length + 0x30) });
+  const info = (sId: string, madeAt: number, writer: string, after: string[], ...to: string[]): SkeyInfo =>
+    ({ sId, madeAt, writer: holder(writer), recipients: to.map(holder), after });
+  const t = entryFor('device-tablet', nameOf(0x77), REMOVED_AT);
+  // the PC's clock runs two hours fast: it makes S2 before the tablet joins (so the tablet gets S2 in its join answer,
+  // unlisted); later the phone removes the tablet. By the clocks S2 is "made after" the removal; it isn't
+  const s2 = { id: 'S2', made_at: REMOVED_AT + 7_200_000 };
+  assert.equal(currentS([v1, s2], [info('S2', s2.made_at, 'device-pc', [], 'device-phone')], [t]), undefined);
+  // a version made by a device that knew of the removal is safe, even when that device's clock is behind it
+  const s3 = { id: 'S3', made_at: REMOVED_AT - 3_600_000 };
+  assert.equal(currentS([v1, s2, s3], [info('S2', s2.made_at, 'device-pc', [], 'device-phone'), info('S3', s3.made_at, 'device-phone', ['device-tablet'], 'device-pc')], [t]), 'S3');
+  // still never one the removed device made or was given, whatever its maker knew
+  assert.equal(currentS([v1, s3], [info('S3', s3.made_at, 'device-phone', ['device-tablet'], 'device-tablet')], [t]), undefined);
+  // through the file: a removal's skey file says which removals its writer knew
+  const v = await realVault();
+  const a = await member(v, 'device-canary-a', nameOf(0xa)), b = await member(v, 'device-canary-b', nameOf(0xb)), r = await member(v, 'device-canary-r', nameOf(0xd));
+  const earlier = entryFor('device-canary-gone', nameOf(0xe), REMOVED_AT - 50_000);
+  const plan = planned(await planRemoval(r.cert.device, stateOf(v, a, [a.cert, b.cert, r.cert], { removed: [earlier] })));
+  assert.deepEqual(plan.info.after, ['device-canary-gone', r.cert.device]);
+  const certByName = (n: string) => [a.cert, b.cert, r.cert].find(c => c.nameId === n);
+  const read = await openSkey(plan.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: plan.sId, s: v.sync, certByName, removed: [], now: REMOVED_AT });
+  assert.ok('info' in read);
+  assert.deepEqual(read.info, plan.info);
+});
+
+/** Some change lines to seal, made on a throwaway record. */
+async function habitRows(): Promise<ChangeRow[]> {
+  return habitOn(await openedRecord(), 'h-rows');
+}
 
 // ---- removal, end to end ----
 
@@ -301,7 +384,7 @@ async function rowsOf(d: Device, refs: readonly string[]): Promise<string> {
   return sortedJson(refs.map(ref => [ref, all.get(ref) ?? null]));
 }
 
-test('remove a device, then a new device joins: it gets the removed device\'s lines through the relays and converges; the removed device opens nothing sealed after', async () => {
+test('remove a device, then a new device joins: it gets the removed device\'s lines through the relays and converges; with only S and its own keys, the removed device opens nothing sealed after (a full one still holds M: R3-1)', async () => {
   const v = await realVault();
   const A = await openedRecord(), B = await openedRecord(), R = await openedRecord(), N = await openedRecord();
   const [a, b, r] = await Promise.all([member(v, idOf(A), nameOf(0xa)), member(v, idOf(B), nameOf(0xb)), member(v, idOf(R), nameOf(0xd))]);
@@ -355,13 +438,13 @@ test('remove a device, then a new device joins: it gets the removed device\'s li
   const manifest = await writeManifest({ seq: 2, device: idOf(A), serial: 1, entries: [], seen: {} }, a.cert.nameId, v.tag, sealing, a.keys.sign.privateKey);
   const certByName = (n: string) => certs.find(x => x.nameId === n);
   assert.deepEqual(await readManifest(manifest, { tag: v.tag, nameIdFromFile: a.cert.nameId, certByName, s: syncR, lastSeq: undefined }), { refused: 'key' });
-  const forR = await openSkey(plan.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: plan.sId, s: syncR, certByName }, { device: r.cert.device, nameId: r.cert.nameId, keys: r.keys });
+  const forR = await openSkey(plan.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: plan.sId, s: syncR, certByName, removed: [], now: REMOVED_AT }, { device: r.cert.device, nameId: r.cert.nameId, keys: r.keys });
   assert.ok('info' in forR && forR.key === undefined);
   // the only version R holds is no longer anyone's current one
   assert.equal(currentS([{ id: v.firstS, made_at: T0 }], [], plan.entries), undefined);
 
   // B takes S′ from its box and keeps it beside its own versions
-  const forB = await openSkey(plan.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: plan.sId, s: v.sync, certByName }, { device: b.cert.device, nameId: b.cert.nameId, keys: b.keys });
+  const forB = await openSkey(plan.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: plan.sId, s: v.sync, certByName, removed: plan.entries, now: REMOVED_AT }, { device: b.cert.device, nameId: b.cert.nameId, keys: b.keys });
   assert.ok('info' in forB && forB.key);
   const rowB = await addReceivedSyncKey(v.master, v.row, forB.key, anyRandom, REMOVED_AT);
   assert.equal(currentS(rowB.keys.s ?? [], [forB.info], plan.entries), plan.sId);
@@ -396,6 +479,29 @@ test('remove a device, then a new device joins: it gets the removed device\'s li
   assert.equal(await rowsOf(B, refs), onA);
   assert.equal(await rowsOf(N, refs), onA);
   assert.equal(N.core.session!.model.habits.has('h-r2'), false);
+});
+
+test('R3-1, the limit stated: a removed FULL device still holds M, so the vault file hands it S′ and VK still certifies it anew; removal keeps out only a device without M', async () => {
+  const v = await realVault();
+  const { wrappers: [passphrase, recovery] } = await goldenVault();
+  const a = await member(v, 'device-canary-a', nameOf(0xa)), r = await member(v, 'device-canary-r', nameOf(0xd));
+  const plan = planned(await planRemoval(r.cert.device, stateOf(v, a, [a.cert, r.cert])));
+  // the remover publishes its vault file (the row now holds S′), as every full device does after a change
+  const { base } = await importMaster(goldenRaw());
+  const file = await writeVaultFile(plan.vaultRow, [passphrase, recovery], a.cert.nameId, v.tag, base, { t: REMOVED_AT, c: 0 }, [plan.removed]);
+  // R kept M (a full device's unlock opens it): the file opens, and S′ with it
+  const rM = await importMaster(goldenRaw());
+  const body = await (await readVaultFile(file)).open(rM.base);
+  const rKeys = await openSyncKeys(rM.master, body.row);
+  assert.equal(rKeys.s.has(plan.sId), true, 'S′ reaches a removed full device through the vault file');
+  // and VK's private half came with M: it can certify a new identity, which every check accepts
+  assert.ok(rKeys.vkPriv);
+  const fresh = await member(v, 'device-canary-r2', nameOf(0xe));
+  const minted = await signCert(fresh.cert, rKeys.vkPriv);
+  assert.ok(!('refused' in await verifyCert(minted, v.sync.vkPub, v.row.vault_id)));
+  // what does hold: nothing sealed under S′ opens with only the versions R had before (no M: a words-off device)
+  const relay = await writeSegment(plan.relays.flat().length > 0 ? plan.relays[0]! : await habitRows(), 'relay', a.cert.nameId, 1, v.tag, sealingKeys(rKeys, plan.sId));
+  await assert.rejects(openFile(relay.bytes, { s: id => v.sync.s.get(id) }), (e: unknown) => e instanceof FileRefused && e.reason === 'key');
 });
 
 test('a removal relays no words of a wiped ref, and every removed device\'s lines up to its own line watermark', async () => {
@@ -456,7 +562,7 @@ test('two full devices each remove a device while apart: the union holds both, a
   assert.deepEqual(union.map(e => e.device), [x.cert.device, y.cert.device]);
   const syncA = await openSyncKeys(v.master, byA.vaultRow);
   const certByName = (n: string) => certs.find(q => q.nameId === n);
-  const fromB = await openSkey(byB.skey.bytes, { tag: v.tag, nameIdFromFile: b.cert.nameId, sIdFromFile: byB.sId, s: syncA, certByName }, { device: a.cert.device, nameId: a.cert.nameId, keys: a.keys });
+  const fromB = await openSkey(byB.skey.bytes, { tag: v.tag, nameIdFromFile: b.cert.nameId, sIdFromFile: byB.sId, s: syncA, certByName, removed: union, now: REMOVED_AT + 10 }, { device: a.cert.device, nameId: a.cert.nameId, keys: a.keys });
   assert.ok('info' in fromB && fromB.key);
   const rowA = await addReceivedSyncKey(v.master, byA.vaultRow, fromB.key, anyRandom, REMOVED_AT + 10);
   const infos = [byA.info, fromB.info];
@@ -467,13 +573,13 @@ test('two full devices each remove a device while apart: the union holds both, a
   assert.deepEqual(next.info.recipients.map(h => h.device).sort(), [b.cert.device, c.cert.device]);
   assert.equal(currentS(next.vaultRow.keys.s ?? [], [...infos, next.info], union), next.sId);
   // B opens it from its box too, and agrees
-  const forB = await openSkey(next.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: next.sId, s: v.sync, certByName }, { device: b.cert.device, nameId: b.cert.nameId, keys: b.keys });
+  const forB = await openSkey(next.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: next.sId, s: v.sync, certByName, removed: union, now: REMOVED_AT + 11 }, { device: b.cert.device, nameId: b.cert.nameId, keys: b.keys });
   assert.ok('info' in forB && forB.key);
   const rowB = await addReceivedSyncKey(v.master, byB.vaultRow, forB.key, anyRandom, REMOVED_AT + 11);
   assert.equal(currentS(rowB.keys.s ?? [], [byA.info, byB.info, forB.info], union), next.sId);
   // neither removed device was given it
   for (const gone of [x, y]) {
-    const got = await openSkey(next.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: next.sId, s: v.sync, certByName }, { device: gone.cert.device, nameId: gone.cert.nameId, keys: gone.keys });
+    const got = await openSkey(next.skey.bytes, { tag: v.tag, nameIdFromFile: a.cert.nameId, sIdFromFile: next.sId, s: v.sync, certByName, removed: [], now: REMOVED_AT + 11 }, { device: gone.cert.device, nameId: gone.cert.nameId, keys: gone.keys });
     assert.ok('info' in got && got.key === undefined);
   }
 });

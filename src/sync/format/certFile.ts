@@ -1,6 +1,6 @@
 import { fromBase64url, toBase64url } from '../../vault/encoding.ts';
 import { verifyCert, type Certificate, type SignedBlob } from '../keys/cert.ts';
-import type { SyncKeys } from '../keys/syncKeys.ts';
+import { sealingVersion, type SyncKeys } from '../keys/syncKeys.ts';
 import { isNameId, isVaultTag } from './names.ts';
 import { FileRefused, openFile, sealFile, type FileHeader, type FileRefusal } from './sealed.ts';
 
@@ -25,13 +25,12 @@ export interface CertFileContext {
 
 const CONTENT_KEYS = ['body', 'sig'];
 
-/** A certificate as a file: the signed bytes and the signature, each base64url, under the current S. */
+/** A certificate as a file: the signed bytes and the signature, each base64url, under the sealing S (sealingKeys). */
 export async function writeCertFile(blob: SignedBlob, nameId: string, tag: string, s: SyncKeys): Promise<Uint8Array> {
   if (!isNameId(nameId) || !isVaultTag(tag)) throw new TypeError('a certificate file needs a name id and a vault tag');
   if (!(blob.body instanceof Uint8Array) || !(blob.sig instanceof Uint8Array)) throw new TypeError('not a signed certificate');
-  const key = s.s.get(s.current);
-  if (!key) throw new TypeError('the current S version is not held');
-  const header: FileHeader = { f: 1, kind: 'cert', tag, name: nameId, s: s.current };
+  const { id, key } = sealingVersion(s);
+  const header: FileHeader = { f: 1, kind: 'cert', tag, name: nameId, s: id };
   return sealFile(header, { body: toBase64url(blob.body), sig: toBase64url(blob.sig) }, key);
 }
 

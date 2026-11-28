@@ -2,7 +2,7 @@ import type { ApplyOptions } from '../../record/apply.ts';
 import type { ChangeRow } from '../../record/rows.ts';
 import type { Envelope } from '../../vault/cipher.ts';
 import { currentCerts, type Certificate } from '../keys/cert.ts';
-import type { SyncKeys } from '../keys/syncKeys.ts';
+import { sealingVersion, type SyncKeys } from '../keys/syncKeys.ts';
 import { isFileNumber, isNameId, isVaultTag } from './names.ts';
 import { contentLength, FileRefused, MAX_CONTENT, openFile, sealFile, type FileHeader, type FileRefusal } from './sealed.ts';
 import type { ManifestEntry } from './manifest.ts';
@@ -89,9 +89,8 @@ export async function writeSegment(rows: readonly ChangeRow[], kind: SegmentKind
   if (!isNameId(nameId) || !isVaultTag(tag) || !isFileNumber(n)) throw new TypeError('a segment needs a name id, a vault tag and a number');
   const content = segmentContent(rows);
   if (!isBatch(content.lines)) throw new TypeError('a segment holds one or more change lines, each once');
-  const key = s.s.get(s.current);
-  if (!key) throw new TypeError('the current S version is not held');
-  const header: FileHeader = { f: 1, kind, tag, name: nameId, n, s: s.current };
+  const { id, key } = sealingVersion(s);
+  const header: FileHeader = { f: 1, kind, tag, name: nameId, n, s: id };
   const bytes = await sealFile(header, content, key);
   return { bytes, digest: await fileDigest(bytes) };
 }

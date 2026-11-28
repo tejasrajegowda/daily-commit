@@ -1,8 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCipheriv, createPublicKey, generateKeyPairSync, verify } from 'node:crypto';
+import { createCipheriv, createHash, createPublicKey, generateKeyPairSync, verify } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { gzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import type { Certificate } from '../../src/sync/keys/cert.ts';
+import type { SyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { readManifest } from '../../src/sync/format/manifest.ts';
+import { vaultTag } from '../../src/sync/format/names.ts';
+import { readSegment, writeSegment } from '../../src/sync/format/segment.ts';
 import {
   BUCKETS, FileRefused, MAX_CONTENT, bucketFor, openFile, sealFile, type FileHeader, type FileRefusal,
 } from '../../src/sync/format/sealed.ts';
@@ -71,6 +76,33 @@ test('a signed file made by the independent maker opens; one the app signed veri
   const pub = createPublicKey({ key: await crypto.subtle.exportKey('jwk', signer.publicKey) as never, format: 'jwk' });
   assert.equal(verify('sha256', Buffer.concat([header, plain.subarray(64, 68), gz]), { key: pub, dsaEncoding: 'ieee-p1363' }, plain.subarray(0, 64)), true);
   assert.equal(plain.subarray(68 + len).every(b => b === 0), true, 'zero padding');
+});
+
+test('R3-11: a real manifest and a real segment, made by the independent maker alone, are read by the app\'s own readers', async () => {
+  const vaultId = 'vault-canary-vector';
+  const tag = await vaultTag(vaultId);
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = publicKey.export({ format: 'jwk' }) as JsonWebKey;
+  const cert: Certificate = { device: 'device-canary-vector', nameId: NAME, signPub: jwk, boxPub: jwk, wordsOn: true, vaultId, serial: 2 };
+  // a segment: one change line as a device stores it (an id, a time, a ref, a sealed slot), written out by hand, sorted
+  const segHeader = `{"f":1,"kind":"seg","n":7,"name":"${NAME}","s":"${SID}","tag":"${tag}"}`;
+  const segBody = '{"lines":[{"at":1767603600000,"id":"01900000-0000-7000-8000-000000000001","r":{"ct":"CANARY-TEST","iv":"AAAAAAAAAAAAAAAA","k":"kid-canary","v":1},"ref":"habits|h-canary"}]}';
+  const seg = makeFile({ headerText: segHeader, content: segBody });
+  const digest = createHash('sha256').update(seg).digest('hex');
+  // the manifest naming it, signed with node:crypto over header | u32 | gzip
+  const manHeader = `{"f":1,"kind":"manifest","name":"${NAME}","s":"${SID}","seq":9,"tag":"${tag}"}`;
+  const manBody = `{"device":"device-canary-vector","entries":[{"digest":"${digest}","fileId":"file-canary-7","kind":"seg","lines":1,"n":7}],"seen":{"${NAME}":8},"serial":2}`;
+  const man = makeFile({ headerText: manHeader, content: manBody, signer: privateKey });
+  const keys: SyncKeys = { s: new Map([[SID, S]]), vkPub: signer.publicKey };
+  const read = await readManifest(new Uint8Array(man), { tag, nameIdFromFile: NAME, certByName: n => (n === NAME ? cert : undefined), s: keys, lastSeq: 8 });
+  assert.deepEqual(read, { seq: 9, device: 'device-canary-vector', serial: 2, entries: [{ n: 7, kind: 'seg', fileId: 'file-canary-7', digest, lines: 1 }], seen: { [NAME]: 8 } });
+  if ('refused' in read) throw new Error('refused');
+  const lines = await readSegment(new Uint8Array(seg), read.entries[0]!, keys, { tag, nameId: NAME });
+  assert.deepEqual(lines, JSON.parse(segBody).lines);
+  // and the app's own segment of the same line is read back by the maker as the same body
+  const ours = await writeSegment(JSON.parse(segBody).lines, 'seg', NAME, 7, tag, { ...keys, current: SID });
+  const plain = openIndependently(Buffer.from(ours.bytes)).plain;
+  assert.equal(gunzipSync(plain.subarray(4, 4 + plain.readUInt32BE(0))).toString('utf8'), segBody);
 });
 
 // ---- padding ----

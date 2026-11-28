@@ -15,13 +15,18 @@ import { PURPOSES } from '../../vault/purposes.ts';
 // its public half is plain, so any device can check a signature. Both are made when sync is first
 // turned on, which needs the passphrase or the recovery code once, the only door to M. Every
 // change to the vault row moves its generation on by one.
+//
+// Which version new files are sealed under is not this module's to say (R3-2): it is the newest version no removed
+// device can hold (removal.ts, currentS), and opening the keys never picks one. A set of keys seals only once that
+// choice is passed through sealingKeys; every writer of the format refuses a set without one, so no file is ever
+// sealed under a version simply because it is the newest (a version a removed device made or was given can be).
 
 /** The keys sync uses while the vault is open. None of them can be read back out. */
 export interface SyncKeys {
   /** every version of S, by id */
   readonly s: ReadonlyMap<string, CryptoKey>;
-  /** the id of the version new files are sealed under */
-  readonly current: string;
+  /** the id of the version new files are sealed under, chosen by currentS through sealingKeys; absent = this set only reads */
+  readonly current?: string;
   readonly vkPub: CryptoKey;
   /** full devices only: a device without M never holds it */
   readonly vkPriv?: CryptoKey;
@@ -50,15 +55,6 @@ async function importVkPub(pub: unknown): Promise<CryptoKey> {
   }
 }
 
-/** The newest version: the latest `made_at`, then the larger id. */
-function newest(versions: readonly StoredSyncKey[]): StoredSyncKey | undefined {
-  let top: StoredSyncKey | undefined;
-  for (const s of versions) {
-    if (!top || s.made_at > top.made_at || (s.made_at === top.made_at && s.id > top.id)) top = s;
-  }
-  return top;
-}
-
 /** The row's sync keys, checked for shape: at least one S version, no id used twice or shared with W, R or VK. */
 function syncWraps(vault: StoredVault): { readonly s: readonly StoredSyncKey[]; readonly v: StoredSigningKey } {
   const { s, v } = vault.keys;
@@ -83,9 +79,25 @@ export async function openSyncKeys(master: CryptoKey, vault: StoredVault): Promi
   const vkPub = await importVkPub(wraps.v.pub);
   const sig = await crypto.subtle.sign(SIG, vkPriv, PROBE);
   if (!(await crypto.subtle.verify(SIG, vkPub, sig, PROBE))) throw damaged();
-  const current = newest(wraps.s);
-  if (!current) throw damaged();
-  return { s: new Map(opened), current: current.id, vkPub, vkPriv };
+  return { s: new Map(opened), vkPub, vkPriv };
+}
+
+/**
+ * The same keys, sealing under `sId`: the version currentS chose (removal.ts). Throws for undefined (no version is safe:
+ * a full device makes another first, planRekey) and a TypeError for a version not held.
+ */
+export function sealingKeys<K extends Pick<SyncKeys, 's'>>(keys: K, sId: string | undefined): K & { readonly current: string } {
+  if (sId === undefined) throw new Error('no sync key version is safe to seal under: a full device makes another first (planRekey)');
+  if (!keys.s.has(sId)) throw new TypeError('that sync key version is not held');
+  return { ...keys, current: sId };
+}
+
+/** The version a writer seals under and its key. Throws a TypeError for a set with no sealing version chosen (sealingKeys). */
+export function sealingVersion(keys: Pick<SyncKeys, 's' | 'current'>): { readonly id: string; readonly key: CryptoKey } {
+  if (keys.current === undefined) throw new TypeError('no sealing version chosen: pass the keys through sealingKeys(currentS(...))');
+  const key = keys.s.get(keys.current);
+  if (!key) throw new TypeError('the sealing version is not held');
+  return { id: keys.current, key };
 }
 
 /**
@@ -121,8 +133,8 @@ export async function enableSync(rows: VaultRowsIn, auth: Secret, deviceId: stri
 
 /**
  * A new version of S (S′), wrapped under M beside every older one, which all stay readable. It is
- * made later than every version before it, even when the wall clock is behind, so it is the
- * current one. Rejects if sync is off, or with a CipherError if M doesn't open the row's keys.
+ * made later than every version before it, even when the wall clock is behind. Rejects if sync is
+ * off, or with a CipherError if M doesn't open the row's keys.
  */
 export async function addSyncKey(master: CryptoKey, vault: StoredVault, random: Random, now: number): Promise<StoredVault> {
   const { s } = syncWraps(vault);
@@ -157,3 +169,4 @@ export async function addReceivedSyncKey(master: CryptoKey, vault: StoredVault, 
     version.key.fill(0);
   }
 }
+
