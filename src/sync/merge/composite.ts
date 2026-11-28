@@ -51,15 +51,17 @@ const isLogHead = (v: HabitDayState): boolean => v.alive ? v.value !== undefined
  * - otherwise the newest head wins.
  * A winner that is not alive shows as `{ alive: false }` and nothing more; a winner holding both a value and a
  * plan (no local write makes one) shows the value only, since a value and a plan are never both set (B-2).
- * An empty register is nothing there: `{ alive: false }`.
+ * An empty register is nothing there: `{ alive: false }`. `members` are the unit's fields: a habit's day's by default;
+ * another composite with the same set rule passes its own (0.3.0 ask A5).
  */
-export function resolveHabitDay(reg: Register<HabitDayState>): HabitDayState {
+export function resolveHabitDay(reg: Register<HabitDayState>, members: readonly string[] = HABIT_DAY_FIELDS): HabitDayState {
   const heads = reg.heads;                                     // sorted by (at, device): the last is the newest
   const pool: readonly Version<HabitDayState>[] = heads.some(h => holdsValue(h.value)) ? heads.filter(h => isLogHead(h.value)) : heads;
   const win = pool[pool.length - 1]?.value;
   if (win === undefined || !win.alive) return { alive: false };
   const out: Record<string, unknown> = {};
-  for (const f of HABIT_DAY_FIELDS) if (win[f] !== undefined) out[f] = win[f];
+  const unit = win as unknown as Readonly<Record<string, unknown>>;
+  for (const f of members) if (unit[f] !== undefined) out[f] = unit[f];
   if (out.value !== undefined) delete out.planned;
   return { ...out, alive: true } as HabitDayState;
 }

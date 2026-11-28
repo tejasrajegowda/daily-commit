@@ -10,7 +10,7 @@ import type { ChangeRow, DeviceRow } from './rows.ts';
 import type { BaseRef } from '../sync/merge/hlc.ts';
 import { baseFor, EMPTY } from '../sync/merge/register.ts';
 import { registersTouched } from '../sync/merge/fold.ts';
-import { COMPOSITE_FIELDS } from '../sync/merge/rules.ts';
+import { compositesOf } from '../sync/merge/rules.ts';
 import { hlcField, type LineClock } from './clock.ts';
 import type { RegisterWork } from './registers.ts';
 import { gunzip, gzip } from './backup/body.ts';
@@ -225,8 +225,8 @@ export async function changeRows(input: LogInput): Promise<ChangeRow[]> {
     }
     // a line touching a composite carries its whole unit: the members it didn't change as they stand
     if (kind !== 'delete') {
-      const members = table === 'observations' ? COMPOSITE_FIELDS.habitDay : table === 'days' ? COMPOSITE_FIELDS.restState : [];
-      if (members.some(f => f in bySlot.r)) {
+      for (const { members } of compositesOf(table)) {
+        if (!members.some(f => f in bySlot.r)) continue;
         for (const f of members) {
           const now = after.get(f);
           if (!(f in bySlot.r) && now !== undefined) bySlot.r[f] = { old: now.value, new: now.value };

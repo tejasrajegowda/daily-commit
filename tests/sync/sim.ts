@@ -567,7 +567,7 @@ export interface Coverage {
 }
 
 /** The rule kind a register name merges by. */
-function kindOf(table: MergeTable, name: string): RuleKind | 'first' | undefined {
+function kindOf(table: MergeTable, name: string): RuleKind | 'first' | string | undefined {
   if (name === ALIVE) return 'alive';
   if (name === HABIT_DAY) return 'habitDay';
   if (name === REST_STATE) return 'restState';

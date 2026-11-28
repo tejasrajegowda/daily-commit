@@ -4,9 +4,12 @@ import { newestHead } from './register.ts';
 import { HABIT_DAY_FIELDS, REST_STATE_FIELDS, resolveHabitDay, resolveRestState, type HabitDayState, type RestState } from './composite.ts';
 
 // The merge rules as data (design §5.3, Ruling P4). Every locked field of every synced table has exactly one
-// rule kind here; a table or field missing from it stops the merge for the device that sent the line (§5.5
-// step 5), so 0.3.0 adds rows to this table, not code paths. The merge is pure and can't import the record's
-// own lists, so it names the tables and fields itself; tests/sync/rules.test.ts holds the two lists together.
+// rule kind here, and every composite register is a row of one table, so 0.3.0 adds rows, not code paths
+// (0.3.0 asks A1–A5). A line about a table with no rules is stored and waits for an app that knows it (§5.5
+// step 5, ask A1); a field of a known table with no rule stops the merge for the device that sent it. The merge
+// is pure and can't import the record's own lists, so it names the tables and fields itself;
+// tests/sync/rules.test.ts holds the two lists together. Every function takes the rules as data (`RULES`, today's,
+// by default), so a test can run a device on other rules: an older app's, or one with a test-only table.
 
 /** The synced tables, by the names the record gives them. */
 export const MERGE_TABLES = ['settings', 'habits', 'observations', 'days', 'entries', 'notyet', 'cues', 'reviews'] as const;
@@ -67,7 +70,7 @@ export const COMPOSITE_FIELDS: { readonly habitDay: readonly string[]; readonly 
 // Registers that aren't one field each are named with a leading "_", which no field name has. A line's `base`
 // is keyed by these register names.
 
-/** The alive-or-deleted register of a row (every table but observations, whose alive is in its habit day). */
+/** The alive-or-deleted register of a row (every table but one whose composite holds the row's life). */
 export const ALIVE = '_alive';
 /** The habit-day composite register of an observation. */
 export const HABIT_DAY = '_habitDay';
@@ -76,23 +79,104 @@ export const REST_STATE = '_restState';
 /** When the row was first logged: the line field `first_logged_at`, ruled `firstRecord`. */
 export const FIRST = '_first';
 
-/** Whether the merge has rules for a table. */
+/** A line's changed fields, as a composite's delete reads them. */
+export type FieldChanges = Readonly<Record<string, { readonly old?: unknown; readonly new?: unknown }>> | undefined;
+
+/**
+ * A composite register (§5.3, F5, F6, R2-12; 0.3.0 ask A5): fields of one table merged as one unit, never field by
+ * field. Its kind name is the rule its members carry in `FIELD_RULES`.
+ */
+export interface CompositeRule {
+  /** the table whose fields it holds */
+  readonly table: string;
+  /** the register it merges in: a name starting "_" */
+  readonly register: string;
+  /** the fields it holds; a line touching any of them carries them all (record/changes.ts) */
+  readonly members: readonly string[];
+  /** what the unit shows, from a register holding at least one version */
+  readonly resolve: (reg: Register<unknown>) => Readonly<Record<string, unknown>>;
+  /**
+   * Set when the unit also holds whether the row is alive (a habit's day is the observation): the table then keeps
+   * no `_alive` register, a line that starts the row's life starts the unit even with no member changed, a delete
+   * puts `deleted(its changes)` in the unit, and a row whose unit is not alive shows no fields.
+   */
+  readonly life?: { readonly deleted: (changes: FieldChanges) => Readonly<Record<string, unknown>> & { readonly alive: false } };
+}
+
+/** Whether a delete of a habit's day took back a recorded value (its line says the value it removed), not a plan. */
+function tookBackValue(changes: FieldChanges): boolean {
+  const change = changes?.value;
+  return change !== undefined && Object.hasOwn(change, 'old') && change.old !== undefined;
+}
+
+/** Today's composites, by kind name. */
+export const COMPOSITES: Readonly<Record<string, CompositeRule>> = {
+  habitDay: {
+    table: 'observations', register: HABIT_DAY, members: HABIT_DAY_FIELDS,
+    resolve: reg => resolveHabitDay(reg as Register<HabitDayState>) as unknown as Readonly<Record<string, unknown>>,
+    // a delete of a habit's day keeps what it took back, a recorded value or a plan, for the set rule (composite.ts)
+    life: { deleted: changes => ({ alive: false, cleared: tookBackValue(changes) ? 'log' : 'plan' }) },
+  },
+  restState: {
+    table: 'days', register: REST_STATE, members: REST_STATE_FIELDS,
+    resolve: reg => resolveRestState(reg as Register<RestState>) as unknown as Readonly<Record<string, unknown>>,
+  },
+};
+
+/** Everything the merge decides by: the rules a device runs. */
+export interface MergeRules {
+  /** each table's fields and the kind each merges by: a simple kind, or a composite's name */
+  readonly fields: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  /** each table's fields that are (or can be) under the words key: a wipe drops them for good */
+  readonly words: Readonly<Record<string, readonly string[]>>;
+  /** the composite registers, by kind name */
+  readonly composites: Readonly<Record<string, CompositeRule>>;
+}
+
+/** Today's rules. */
+export const RULES: MergeRules = { fields: FIELD_RULES, words: WORD_FIELDS, composites: COMPOSITES };
+
+/** Whether the merge has rules for a table, by today's rules. */
 export function isMergeTable(table: string): table is MergeTable {
   return (MERGE_TABLES as readonly string[]).includes(table);
 }
 
+/** Whether these rules know a table. */
+export function knowsTable(table: string, rules: MergeRules = RULES): boolean {
+  return Object.hasOwn(rules.fields, table);
+}
+
 /** A field's rule, or undefined when the table has none for it (an own key only: "constructor" is no field). */
-export function ruleOf(table: MergeTable, field: string): RuleKind | undefined {
-  return Object.hasOwn(FIELD_RULES[table], field) ? FIELD_RULES[table][field] : undefined;
+export function ruleOf(table: string, field: string, rules: MergeRules = RULES): string | undefined {
+  const fields = Object.hasOwn(rules.fields, table) ? rules.fields[table] : undefined;
+  return fields !== undefined && Object.hasOwn(fields, field) ? fields[field] : undefined;
+}
+
+/** The composite a rule kind names, if it names one. */
+export function compositeOf(kind: string, rules: MergeRules = RULES): CompositeRule | undefined {
+  return Object.hasOwn(rules.composites, kind) ? rules.composites[kind] : undefined;
+}
+
+/** A table's composites, in the order the rules list them. */
+export function compositesOf(table: string, rules: MergeRules = RULES): CompositeRule[] {
+  return Object.values(rules.composites).filter(c => c.table === table);
+}
+
+/** The composite holding a table's rows' life, if one does. */
+export function lifeOf(table: string, rules: MergeRules = RULES): CompositeRule | undefined {
+  return compositesOf(table, rules).find(c => c.life !== undefined);
+}
+
+/** The register holding whether a row is alive: its life composite's, or `_alive`. */
+export function aliveRegister(table: string, rules: MergeRules = RULES): string {
+  return lifeOf(table, rules)?.register ?? ALIVE;
 }
 
 /** The register a field's values go into: its own, its composite's, or none for a derived (or unknown) field. */
-export function registerOf(table: MergeTable, field: string): string | undefined {
-  const kind = ruleOf(table, field);
+export function registerOf(table: string, field: string, rules: MergeRules = RULES): string | undefined {
+  const kind = ruleOf(table, field, rules);
   if (kind === undefined || kind === 'derived') return undefined;
-  if (kind === 'habitDay') return HABIT_DAY;
-  if (kind === 'restState') return REST_STATE;
-  return field;
+  return compositeOf(kind, rules)?.register ?? field;
 }
 
 /** What a register shows: its value, and for free text the other concurrent texts kept beside it. */
@@ -107,11 +191,10 @@ function oldestHead<V>(reg: Register<V>): Version<V> | undefined {
 
 /**
  * What a register shows under a rule. Heads are already decided by `base` (register.ts), so every rule chooses
- * among the heads only. The composites resolve as whole units by their set rules (composite.ts); a register
- * holding nothing resolves to nothing. A derived field is never merged, so its register (there is none)
- * resolves to nothing.
+ * among the heads only. A composite resolves as one unit by its own resolver (composite.ts); a register holding
+ * nothing resolves to nothing. A derived field is never merged, so its register (there is none) resolves to nothing.
  */
-export function resolve<V>(kind: RuleKind, reg: Register<V>): Resolved<V | undefined> {
+export function resolve<V>(kind: string, reg: Register<V>, rules: MergeRules = RULES): Resolved<V | undefined> {
   switch (kind) {
     case 'derived':
       return { value: undefined };
@@ -129,11 +212,10 @@ export function resolve<V>(kind: RuleKind, reg: Register<V>): Resolved<V | undef
       }
       return also.length === 0 ? { value: shown } : { value: shown, also };
     }
-    case 'habitDay':
-      return { value: reg.heads.length === 0 ? undefined : resolveHabitDay(reg as Register<unknown> as Register<HabitDayState>) as V };
-    case 'restState':
-      return { value: reg.heads.length === 0 ? undefined : resolveRestState(reg as Register<unknown> as Register<RestState>) as V };
     case 'lww': case 'order': case 'alive':
       return { value: newestHead(reg)?.value };
   }
+  const unit = compositeOf(kind, rules);
+  if (unit === undefined) throw new Error(`no merge rule named ${kind}`);
+  return { value: reg.heads.length === 0 ? undefined : unit.resolve(reg as Register<unknown>) as V };
 }

@@ -4,7 +4,7 @@ import type { LockedTable } from '../vault/tags.ts';
 import { receive, type Hlc } from '../sync/merge/hlc.ts';
 import { LineError, stampOf, v1Allowed } from '../sync/merge/lineV2.ts';
 import { foldLine, shownRow, type RowState, type Stop } from '../sync/merge/fold.ts';
-import { ALIVE, HABIT_DAY, isMergeTable } from '../sync/merge/rules.ts';
+import { aliveRegister, isMergeTable } from '../sync/merge/rules.ts';
 import { WIPE_TABLES, openLine, stampOfLine, type ChangeLine, type Wipe } from './changes.ts';
 import { hlcRow } from './clock.ts';
 import { OWN_LAST_AT, OWN_NONE, keepsOwnClock, type Put, type Session } from './core.ts';
@@ -117,7 +117,7 @@ function plainOfRef(table: LockedTable, ref: string): Record<string, string> {
 
 /** Whether a half holds the row's alive-or-deleted state. */
 const holdsAlive = (table: LockedTable, half: RowState | undefined): boolean =>
-  half !== undefined && (table === 'observations' ? HABIT_DAY : ALIVE) in half.fields;
+  half !== undefined && aliveRegister(table) in half.fields;
 
 /**
  * The key whose line makes a row: the record key for every table whose rows hold anything under it or a plain

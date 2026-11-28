@@ -2,7 +2,7 @@ import { compareAt, type BaseRef, type Hlc } from './hlc.ts';
 import { READS_LINE_VERSION, READS_PAYLOAD_VERSION, stampOf, type LineStamp, type OrderedLine } from './lineV2.ts';
 import { EMPTY, add, newestHead, type Register, type Version } from './register.ts';
 import {
-  ALIVE, FIELD_RULES, FIRST, HABIT_DAY, REST_STATE, WORD_FIELDS, isMergeTable, registerOf, resolve, ruleOf, type MergeTable,
+  ALIVE, FIRST, RULES, aliveRegister, compositeOf, compositesOf, knowsTable, lifeOf, registerOf, resolve, ruleOf, type MergeRules,
 } from './rules.ts';
 
 // Folding change lines into a row (design §5.3, §5.5). A row's state is its registers: one per field, one per
@@ -83,20 +83,20 @@ function baseIn(stamp: LineStamp, name: string, reg: Register<unknown>): readonl
  * Returns the row state after the line (the same state for a line not about a row), or why it stopped.
  * Throws `LineError` for a v2 line whose clock, payload version or base makes no sense: it is damaged.
  */
-export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fields): { readonly row: RowState | undefined } | Stop {
+export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fields, rules: MergeRules = RULES): { readonly row: RowState | undefined } | Stop {
   const stop = (kind: Stop['kind']): Stop => ({ kind, line: line.id });
   if (line.v > READS_LINE_VERSION || !KINDS.has(line.kind)) return stop('newer-line');
   const stamp = stampOf(line);
   if (stamp.pv > READS_PAYLOAD_VERSION) return stop('newer-payload');
   if (NOT_ABOUT_A_ROW.has(line.kind) || line.table === undefined) return { row };
-  if (!isMergeTable(line.table)) return stop('unknown-table');
+  if (!knowsTable(line.table, rules)) return stop('unknown-table');
   const table = line.table;
   const changed = Object.keys(line.field_changes ?? {});
-  if (changed.some(f => ruleOf(table, f) === undefined)) return stop('unknown-field');
+  if (changed.some(f => ruleOf(table, f, rules) === undefined)) return stop('unknown-field');
 
   const state = row ?? EMPTY_ROW;
   const regs: Record<string, Register<unknown>> = { ...state.fields };
-  const words = WORD_FIELDS[table];
+  const words = rules.words[table] ?? [];
   const version = <V>(name: string, value: V): Version<V> => ({
     at: stamp.at, device: stamp.device, line: line.id, base: baseIn(stamp, name, regs[name] ?? EMPTY), value,
   });
@@ -125,32 +125,44 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
     }
   }
 
-  const composite = table === 'observations' ? HABIT_DAY : table === 'days' ? REST_STATE : undefined;
+  // a composite register merges its members as one unit (rules.ts COMPOSITES); one may hold the row's life
+  const composites = compositesOf(table, rules);
+  const life = lifeOf(table, rules);
   if (line.kind === 'delete') {
-    // a delete changes only whether the row is alive; its field registers stay as they were (§5.3, F11).
-    // A habit's day keeps what the delete took back, a recorded value or a plan, for the set rule (composite.ts)
-    if (table === 'observations') put(HABIT_DAY, { alive: false, cleared: tookBackValue(line) ? 'log' : 'plan' });
+    // a delete changes only whether the row is alive; its field registers stay as they were (§5.3, F11). A unit
+    // holding the life keeps what the delete took back (a habit's day: a recorded value or a plan) for its set rule
+    if (life?.life !== undefined) put(life.register, life.life.deleted(line.field_changes));
     else put(ALIVE, false);
     return { row: kept(regs) };
   }
 
-  if (STARTS.has(line.kind) && table !== 'observations') put(ALIVE, true);
-  let unit: Record<string, unknown> | undefined;
+  if (STARTS.has(line.kind) && life === undefined) put(ALIVE, true);
+  const units = new Map<string, Record<string, unknown>>();
+  const unitOf = (name: string): Record<string, unknown> => {
+    let unit = units.get(name);
+    if (unit === undefined) {
+      unit = { ...startOf(line.kind, stamp, regs[name], baseIn(stamp, name, regs[name] ?? EMPTY)) };
+      units.set(name, unit);
+    }
+    return unit;
+  };
   for (const f of changed) {
     if (state.wiped && words.includes(f)) continue;           // a wiped row's words never come back
-    const name = registerOf(table, f);
+    const name = registerOf(table, f, rules);
     if (name === undefined) continue;                         // derived: worked out after merging
     const value = Object.hasOwn(opened, f) ? opened[f] : undefined;
-    if (name === composite) {
-      unit ??= { ...startOf(line.kind, stamp, regs[name], baseIn(stamp, name, regs[name] ?? EMPTY)) };
+    if (composites.some(c => c.register === name)) {
+      const unit = unitOf(name);
       if (value === undefined) delete unit[f]; else unit[f] = value;
     } else {
       put(name, value);
     }
   }
-  if (composite !== undefined && (unit !== undefined || (STARTS.has(line.kind) && composite === HABIT_DAY))) {
-    unit ??= { ...startOf(line.kind, stamp, regs[composite], baseIn(stamp, composite, regs[composite] ?? EMPTY)) };
-    put(composite, { ...unit, alive: unit.alive ?? true });
+  for (const c of composites) {
+    // a line that starts the row's life starts the unit holding it, even with no member changed
+    if (!units.has(c.register) && !(STARTS.has(line.kind) && c.life !== undefined)) continue;
+    const unit = unitOf(c.register);
+    put(c.register, { ...unit, alive: unit.alive ?? true });
   }
   return { row: kept(regs) };
 }
@@ -160,23 +172,18 @@ export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fiel
  * for each, every head this device held (record/changes.ts). Its first-logged time is not one: the lowest stamp
  * decides it, never a base. None for a wipe or a line not about a row.
  */
-export function registersTouched(table: MergeTable, kind: string, changed: readonly string[]): string[] {
+export function registersTouched(table: string, kind: string, changed: readonly string[], rules: MergeRules = RULES): string[] {
   if (kind === 'wiped' || NOT_ABOUT_A_ROW.has(kind)) return [];
-  if (kind === 'delete') return [table === 'observations' ? HABIT_DAY : ALIVE];
+  if (kind === 'delete') return [aliveRegister(table, rules)];
   const out = new Set<string>();
-  if (STARTS.has(kind)) out.add(table === 'observations' ? HABIT_DAY : ALIVE);
+  if (STARTS.has(kind)) out.add(aliveRegister(table, rules));
   for (const f of changed) {
-    const name = registerOf(table, f);
+    const name = registerOf(table, f, rules);
     if (name !== undefined) out.add(name);
   }
   return [...out];
 }
 
-/** Whether a delete of a habit's day took back a recorded value (its line says the value it removed), not a plan. */
-function tookBackValue(line: FoldLine): boolean {
-  const change = line.field_changes?.value;
-  return change !== undefined && Object.hasOwn(change, 'old') && change.old !== undefined;
-}
 
 /**
  * The state a composite version starts from before the line's own changes: nothing for a line that starts a
@@ -198,7 +205,7 @@ function startOf(kind: string, stamp: LineStamp, reg: Register<unknown> | undefi
  * What a row shows: each field's value by its rule (a field holding nothing is left out), the other concurrent
  * texts kept beside a free-text field, whether the row is alive, and when it was first logged.
  */
-export function shownRow(table: MergeTable, row: RowState): {
+export function shownRow(table: string, row: RowState, rules: MergeRules = RULES): {
   readonly fields: Fields;
   readonly also: Readonly<Record<string, readonly unknown[]>>;
   readonly alive: boolean;
@@ -207,20 +214,20 @@ export function shownRow(table: MergeTable, row: RowState): {
   const fields: Record<string, unknown> = {};
   const also: Record<string, readonly unknown[]> = {};
   let unitAlive: boolean | undefined;
-  for (const [field, kind] of Object.entries(FIELD_RULES[table])) {
-    if (kind === 'habitDay' || kind === 'restState' || kind === 'derived') continue;
+  for (const [field, kind] of Object.entries(rules.fields[table] ?? {})) {
+    if (kind === 'derived' || compositeOf(kind, rules) !== undefined) continue;
     const reg = row.fields[field];
     if (reg === undefined) continue;
-    const shown = resolve(kind, reg);
+    const shown = resolve(kind, reg, rules);
     if (shown.value !== undefined) fields[field] = shown.value;
     if (shown.also !== undefined) also[field] = shown.also;
   }
-  for (const [name, kind] of [[HABIT_DAY, 'habitDay'], [REST_STATE, 'restState']] as const) {
-    const reg = row.fields[name];
-    if (reg === undefined) continue;
-    const unit = resolve(kind, reg).value as Composite | undefined;
-    if (unit === undefined) continue;
-    if (name === HABIT_DAY) unitAlive = unit.alive;
+  const life = lifeOf(table, rules);
+  for (const c of compositesOf(table, rules)) {
+    const reg = row.fields[c.register];
+    if (reg === undefined || reg.heads.length === 0) continue;
+    const unit = c.resolve(reg) as Composite;
+    if (c === life) unitAlive = unit.alive;
     for (const [f, value] of Object.entries(unit)) if (f !== 'alive' && value !== undefined) fields[f] = value;
   }
   // whether a plan keeps its run belongs to a plan: it shows only while the habit's day shows one
@@ -229,10 +236,11 @@ export function shownRow(table: MergeTable, row: RowState): {
   // the switch to private (reminder text is ruled lww, so it may be the newest head) never shows while it is private
   if (table === 'cues' && fields.private === true) delete fields.text;
   const aliveReg = row.fields[ALIVE];
-  const alive = !row.wiped && (table === 'observations'
+  const alive = !row.wiped && (life !== undefined
     ? (unitAlive ?? true)
     : ((aliveReg === undefined ? undefined : resolve('alive', aliveReg).value as boolean | undefined) ?? true));
   const first = row.fields[FIRST];
   const firstLoggedAt = first === undefined ? undefined : resolve('firstRecord', first).value as number | undefined;
-  return { fields: alive || table !== 'observations' ? fields : {}, also, alive, firstLoggedAt };
+  // a row whose life is its unit shows nothing once the unit is not alive (a cleared habit's day)
+  return { fields: alive || life === undefined ? fields : {}, also, alive, firstLoggedAt };
 }
