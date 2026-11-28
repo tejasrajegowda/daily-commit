@@ -4,6 +4,7 @@ import { indexObservations, isAsked } from '../rules/state.ts';
 import type { CueRecord, DayRecord, EntryRecord, HabitRecord, Model, NotYetRecord, ObservationRecord, ReviewRecord, Settings } from './model.ts';
 import type { Fields, Opened, Parts, Plain } from './payload.ts';
 import { planKeepsRun, restDayCounts } from './counted.ts';
+import { crossedValue, splitCrossing } from '../sync/merge/rules.ts';
 
 // The one place stored names meet the rules' names. Rows use snake_case; the app and the rules use
 // their own names and units. Value objects (times, fade, target, the settings' minutes) are stored
@@ -97,18 +98,18 @@ export function notYetFromParts(plain: Plain, opened: Opened): NotYetRecord {
 }
 
 export function cueToParts(c: CueRecord): Parts {
-  return {
-    plain: { id: c.id },
-    r: { habit_id: c.habitId, kind: c.kind, times: c.times, fade: c.fade, enabled: c.enabled, private: c.private, created_on: c.createdOn, text: c.private ? undefined : c.text },
-    w: { text: c.private ? c.text : undefined },
-  };
+  // a private reminder's text goes under the words key, a public one's under the record key (the crossing list)
+  const { r, w } = splitCrossing('cues', {
+    habit_id: c.habitId, kind: c.kind, times: c.times, fade: c.fade, enabled: c.enabled, private: c.private, created_on: c.createdOn, text: c.text,
+  });
+  return { plain: { id: c.id }, r, ...(w !== undefined && { w }) };
 }
 export function cueFromParts(plain: Plain, opened: Opened): CueRecord {
   const r = opened.r ?? NONE, w = opened.w ?? NONE;
   const isPrivate = r.private === true;
   return defined({
     id: key(plain, 'id'), habitId: (r.habit_id as string | null | undefined) ?? null, kind: r.kind as 'checkin' | 'cue',
-    text: ((isPrivate ? w.text : r.text) as string | undefined) ?? '', times: r.times as CueTimes, fade: r.fade as Cue['fade'],
+    text: (crossedValue('cues', r, w) as string | undefined) ?? '', times: r.times as CueTimes, fade: r.fade as Cue['fade'],
     enabled: r.enabled === true, createdOn: r.created_on as LocalDate, private: isPrivate,
   });
 }

@@ -2,7 +2,7 @@ import { compareAt, type BaseRef, type Hlc } from './hlc.ts';
 import { READS_LINE_VERSION, READS_PAYLOAD_VERSION, stampOf, type LineStamp, type OrderedLine } from './lineV2.ts';
 import { EMPTY, add, newestHead, type Register, type Version } from './register.ts';
 import {
-  ALIVE, FIRST, RULES, aliveRegister, compositeOf, compositesOf, knowsTable, lifeOf, registerOf, resolve, ruleOf, type MergeRules,
+  ALIVE, FIRST, RULES, aliveRegister, compositeOf, compositesOf, crossingOf, knowsTable, lifeOf, registerOf, resolve, ruleOf, type MergeRules,
 } from './rules.ts';
 
 // Folding change lines into a row (design §5.3, §5.5). A row's state is its registers: one per field, one per
@@ -232,9 +232,11 @@ export function shownRow(table: string, row: RowState, rules: MergeRules = RULES
   }
   // whether a plan keeps its run belongs to a plan: it shows only while the habit's day shows one
   if (table === 'observations' && fields.planned === undefined) delete fields.keeps_run;
-  // a private reminder keeps its text under the words key only (§5.4): a record-key text edit made concurrently with
-  // the switch to private (reminder text is ruled lww, so it may be the newest head) never shows while it is private
-  if (table === 'cues' && fields.private === true) delete fields.text;
+  // a private row keeps its crossing field (a reminder's text) under the words key only (§5.4, rules.ts SLOT_CROSSING):
+  // a record-key edit made concurrently with the switch to private (ruled lww, so it may be the newest head) never
+  // shows while the row is private
+  const crossing = crossingOf(table, rules);
+  if (crossing !== undefined && fields.private === true) delete fields[crossing];
   const aliveReg = row.fields[ALIVE];
   const alive = !row.wiped && (life !== undefined
     ? (unitAlive ?? true)

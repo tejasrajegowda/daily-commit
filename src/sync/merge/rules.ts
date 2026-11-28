@@ -123,6 +123,16 @@ export const COMPOSITES: Readonly<Record<string, CompositeRule>> = {
   },
 };
 
+/**
+ * Private text (§5.4; 0.3.0 ask A4): per table, the one field that sits under the words key while its row's
+ * `private` is true and under the record key otherwise. It decides where a write puts the field (`splitCrossing`:
+ * a switch between private and public moves it between the keys, so the write's log has a words line and a
+ * record-key line, record/changes.ts), where a read finds it (`crossedValue`), and that the record-key copy never
+ * shows while the row is private (fold.ts `shownRow`: a record-key edit made concurrently with the switch may be
+ * the newest head). A words-off device judges a line about such a row by its `private` (`WORDS_AUTHORITY`).
+ */
+export const SLOT_CROSSING: Readonly<Record<string, string>> = { cues: 'text' };
+
 /** Everything the merge decides by: the rules a device runs. */
 export interface MergeRules {
   /** each table's fields and the kind each merges by: a simple kind, or a composite's name */
@@ -131,10 +141,37 @@ export interface MergeRules {
   readonly words: Readonly<Record<string, readonly string[]>>;
   /** the composite registers, by kind name */
   readonly composites: Readonly<Record<string, CompositeRule>>;
+  /** per table, the field that crosses between the keys with the row's `private` */
+  readonly crossing: Readonly<Record<string, string>>;
 }
 
 /** Today's rules. */
-export const RULES: MergeRules = { fields: FIELD_RULES, words: WORD_FIELDS, composites: COMPOSITES };
+export const RULES: MergeRules = { fields: FIELD_RULES, words: WORD_FIELDS, composites: COMPOSITES, crossing: SLOT_CROSSING };
+
+/** The field of a table that crosses between the keys, if one does. */
+export function crossingOf(table: string, rules: MergeRules = RULES): string | undefined {
+  return Object.hasOwn(rules.crossing, table) ? rules.crossing[table] : undefined;
+}
+
+/**
+ * A row's locked values split between the keys by the crossing list: `fields` holds them all, the crossing field
+ * with its value whatever the row's privacy. Its value goes under the words key while `private` is true, under the
+ * record key otherwise; the other key's copy is left empty, so a switch moves it. A table with no crossing keeps
+ * everything under the record key here.
+ */
+export function splitCrossing(table: string, fields: Readonly<Record<string, unknown>>, rules: MergeRules = RULES): { readonly r: Readonly<Record<string, unknown>>; readonly w?: Readonly<Record<string, unknown>> } {
+  const field = crossingOf(table, rules);
+  if (field === undefined) return { r: { ...fields } };
+  const isPrivate = fields.private === true;
+  return { r: { ...fields, [field]: isPrivate ? undefined : fields[field] }, w: { [field]: isPrivate ? fields[field] : undefined } };
+}
+
+/** A row's crossing field as stored: under the words key while private, the record key otherwise. */
+export function crossedValue(table: string, r: Readonly<Record<string, unknown>>, w: Readonly<Record<string, unknown>>, rules: MergeRules = RULES): unknown {
+  const field = crossingOf(table, rules);
+  if (field === undefined) return undefined;
+  return r.private === true ? w[field] : r[field];
+}
 
 /** Whether the merge has rules for a table, by today's rules. */
 export function isMergeTable(table: string): table is MergeTable {
