@@ -7,7 +7,7 @@ import { exportVaultKeys, importMaster, openKeys, VK_ALG } from '../../vault/key
 import { systemRandom, type Random } from '../../vault/random.ts';
 import type { StoredVault } from '../../vault/stored.ts';
 import type { Unopened } from '../../vault/vault.ts';
-import { isNameId, isVaultTag, newNameId, vaultTag } from '../format/names.ts';
+import { fileName, isNameId, isVaultTag, newNameId, parseName, vaultTag, type JoinPart } from '../format/names.ts';
 import { currentCerts, plainP256, signCert, verifyCert, type Certificate, type SignedBlob } from './cert.ts';
 import { devicePublicJwks, makeDeviceKeys, sealDeviceKeys, type DeviceKeys, type DevicePublicJwks } from './deviceKeys.ts';
 import {
@@ -54,7 +54,7 @@ export interface JoinChannel {
   remove(name: string): Promise<void>;
 }
 
-export type JoinPart = 'req' | 'ape' | 'rev' | 'ans';
+export type { JoinPart } from '../format/names.ts';
 
 /** A request is taken only within 15 minutes of when it was made. */
 export const REQUEST_LIFETIME_MS = 15 * 60_000;
@@ -64,7 +64,6 @@ export const CLEANUP_AFTER_MS = 24 * 60 * 60_000;
 const MESSAGE_V = 1;
 const MAX_MESSAGE = 256 * 1024;
 const NONCE_BYTES = 32;
-const JOIN_ID = /^[0-9a-f]{32}$/;
 const PARTS: readonly JoinPart[] = ['req', 'ape', 'rev', 'ans'];
 
 // ---- names ----
@@ -74,16 +73,14 @@ export const joinPrefix = (tag: string): string => `dc1.${tag}.join.`;
 
 /** A join message's file name: `dc1.<vaultTag>.join.<joinId>.<part>`. */
 export function joinFileName(tag: string, joinId: string, part: JoinPart): string {
-  return `${joinPrefix(tag)}${joinId}.${part}`;
+  return fileName({ tag, kind: 'join', joinId, part });
 }
 
-/** A join file's id and part, or undefined for any other name. */
+/** A join file's id and part, or undefined for any other name, or one of another vault. */
 export function parseJoinFileName(name: string, tag: string): { readonly joinId: string; readonly part: JoinPart } | undefined {
-  const prefix = joinPrefix(tag);
-  if (!name.startsWith(prefix)) return undefined;
-  const [joinId, part, ...rest] = name.slice(prefix.length).split('.');
-  if (rest.length > 0 || joinId === undefined || !JOIN_ID.test(joinId) || !PARTS.includes(part as JoinPart)) return undefined;
-  return { joinId, part: part as JoinPart };
+  const p = parseName(name);
+  if (p?.kind !== 'join' || p.tag !== tag || p.joinId === undefined || p.part === undefined) return undefined;
+  return { joinId: p.joinId, part: p.part };
 }
 
 // ---- the messages: sorted JSON, every byte field base64url, nothing a device id ----
