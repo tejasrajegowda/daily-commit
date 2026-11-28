@@ -4,7 +4,7 @@ import type { LockedTable } from '../vault/tags.ts';
 import { receive, type Hlc } from '../sync/merge/hlc.ts';
 import { LineError, stampOf, v1Allowed } from '../sync/merge/lineV2.ts';
 import { foldLine, shownRow, type RowState, type Stop } from '../sync/merge/fold.ts';
-import { aliveRegister, isMergeTable } from '../sync/merge/rules.ts';
+import { RULES, aliveRegister, knowsTable, touchesWords, type MergeRules } from '../sync/merge/rules.ts';
 import { WIPE_TABLES, openLine, stampOfLine, type ChangeLine, type Wipe } from './changes.ts';
 import { hlcRow } from './clock.ts';
 import { OWN_LAST_AT, OWN_NONE, keepsOwnClock, type Put, type Session } from './core.ts';
@@ -50,6 +50,8 @@ export interface ApplyOptions {
   readonly expect: { readonly kind: 'own'; readonly device: string } | { readonly kind: 'relay' };
   /** the vault's origin device, for v1 lines (§5.2) */
   readonly originDevice: string;
+  /** the merge rules this device runs; today's by default (tests run older or test-only ones) */
+  readonly rules?: MergeRules;
 }
 
 /** What a received batch came to: lines stored, skipped (already here, or words this device keeps none of), refused. */
@@ -73,37 +75,7 @@ export interface PreparedApply {
   readonly apply: (model: Model) => void;
 }
 
-/** Tables every row of which holds words: a words-off device may send nothing about them (§3.6). */
-const WORDS_TABLES: ReadonlySet<string> = new Set(['entries', 'notyet', 'reviews']);
-
-/** Tables some of whose rows hold words (a day's intent, remark and bad-night note; a setting under the words key). */
-const SOME_WORDS_TABLES: ReadonlySet<string> = new Set(['days', 'settings']);
-
-/** Kinds that end or bring back a row. */
-const LIFE_KINDS: ReadonlySet<string> = new Set(['delete', 'wiped', 'recreate']);
-
 type Taken = { readonly row: ChangeRow; readonly line: ChangeLine; readonly slot: Slot };
-
-/**
- * Whether a line touches a row holding words (§3.6, R2-23), judged from the line alone, never from what this device
- * has merged so far, so every device decides the same whatever order lines arrive in:
- * - any words line, and anything about a page, a Not yet item or a review;
- * - ending or bringing back a day or a setting (either may hold words);
- * - for a reminder: a wipe, and any line whose own fields say it was or becomes private (making it private or
- *   public moves its text between the keys; a delete or a re-creation of a private one carries `private` true).
- *   An edit of a public reminder's text writes only record-key text, which a words-off device holds, so it is its
- *   to send; while the reminder is private that text never shows (sync/merge/fold.ts).
- */
-function touchesWords(line: ChangeLine, slot: Slot): boolean {
-  if (slot === 'w') return true;
-  if (line.table === undefined) return false;
-  if (WORDS_TABLES.has(line.table)) return true;
-  if (SOME_WORDS_TABLES.has(line.table)) return LIFE_KINDS.has(line.kind);
-  if (line.table !== 'cues') return false;
-  if (line.kind === 'wiped') return true;
-  const privacy = line.field_changes?.private;
-  return privacy !== undefined && (privacy.old === true || privacy.new === true);
-}
 
 /** The table a ref is about, and its key fields as plain text. */
 function plainOfRef(table: LockedTable, ref: string): Record<string, string> {
@@ -116,8 +88,8 @@ function plainOfRef(table: LockedTable, ref: string): Record<string, string> {
 }
 
 /** Whether a half holds the row's alive-or-deleted state. */
-const holdsAlive = (table: LockedTable, half: RowState | undefined): boolean =>
-  half !== undefined && aliveRegister(table) in half.fields;
+const holdsAlive = (table: LockedTable, half: RowState | undefined, rules: MergeRules): boolean =>
+  half !== undefined && aliveRegister(table, rules) in half.fields;
 
 /**
  * The key whose line makes a row: the record key for every table whose rows hold anything under it or a plain
@@ -137,10 +109,10 @@ const MAKING_KEY: Readonly<Record<LockedTable, Slot | 'either'>> = {
  * in the log and the registers but makes no row: one changed field is no row (a page with no date, a habit with no
  * kind).
  */
-function begun(table: LockedTable, halves: Halves): boolean {
+function begun(table: LockedTable, halves: Halves, rules: MergeRules): boolean {
   if (halves.r?.wiped === true || halves.w?.wiped === true) return true;
   const key = MAKING_KEY[table];
-  return key === 'either' ? holdsAlive(table, halves.r) || holdsAlive(table, halves.w) : holdsAlive(table, halves[key]);
+  return key === 'either' ? holdsAlive(table, halves.r, rules) || holdsAlive(table, halves.w, rules) : holdsAlive(table, halves[key], rules);
 }
 
 /** What a touched row comes to: as stored, and as memory holds it. */
@@ -162,7 +134,8 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
   let stop: Stop | undefined;
   const seen = new Set<string>();
   const taken: Taken[] = [];
-  const work = registerWork(db, s.cipher, openLine);
+  const rules = opts.rules ?? RULES;
+  const work = registerWork(db, s.cipher, openLine, rules);
 
   for (const row of rows) {
     if (seen.has(row.id) || (await db.changes.get(row.id)) !== undefined) { skipped++; continue; }
@@ -198,11 +171,11 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
     // a wipe exists only for the rows a wipe is made for (pages, Not yet items, reminders): no app writes another,
     // and it is terminal, so one about a habit, a day or a setting is refused from every device (F10)
     if (line.kind === 'wiped' && (line.table === undefined || !WIPE_TABLES.includes(line.table))) { refused++; continue; }
-    if (!origin.wordsOn && touchesWords(line, slot)) { refused++; continue; }
+    if (!origin.wordsOn && touchesWords(line, slot, rules)) { refused++; continue; }
 
     if (line.ref === undefined) {
       // not about a row (a usage event, a restore, a migration): collected as it is, once the merge can read it
-      const out = foldLine(undefined, { ...line, id: row.id }, {});
+      const out = foldLine(undefined, { ...line, id: row.id }, {}, rules);
       if ('kind' in out) { stop = out; break; }
       taken.push({ row, line, slot });
       continue;
@@ -245,10 +218,10 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
 
   // each touched row, worked out from its registers
   const byId = new Map(keep.map(t => [t.row.id, t.line] as const));
-  const refs = [...new Set(keep.flatMap(t => (t.line.ref !== undefined && t.line.table !== undefined && isMergeTable(t.line.table) ? [t.line.ref] : [])))];
+  const refs = [...new Set(keep.flatMap(t => (t.line.ref !== undefined && t.line.table !== undefined && knowsTable(t.line.table, rules) ? [t.line.ref] : [])))];
   const built: BuiltRow[] = [];
   for (const ref of refs) {
-    const row = await buildRow(db, s, ref, await work.get(ref), byId, keep);
+    const row = await buildRow(db, s, ref, await work.get(ref), byId, keep, rules);
     if (row !== undefined) built.push(row);
   }
 
@@ -312,14 +285,14 @@ async function reopenedOf(db: RecordDb, s: Session, ref: string, date: string, t
  * keeps (a words-off session keeps no words slot), or a tombstone; stamped by the line whose version shows last.
  * Nothing for a row whose life hasn't begun here (`begun`): it is built once its own line arrives.
  */
-async function buildRow(db: RecordDb, s: Session, ref: string, halves: Halves, received: ReadonlyMap<string, ChangeLine>, taken: readonly Taken[]): Promise<BuiltRow | undefined> {
+async function buildRow(db: RecordDb, s: Session, ref: string, halves: Halves, received: ReadonlyMap<string, ChangeLine>, taken: readonly Taken[], rules: MergeRules): Promise<BuiltRow | undefined> {
   const table = ref.slice(0, ref.indexOf('|')) as LockedTable;
-  if (!begun(table, halves)) return undefined;
-  const r = halves.r ? shownRow(table, halves.r) : undefined;
-  const w = halves.w ? shownRow(table, halves.w) : undefined;
+  if (!begun(table, halves, rules)) return undefined;
+  const r = halves.r ? shownRow(table, halves.r, rules) : undefined;
+  const w = halves.w ? shownRow(table, halves.w, rules) : undefined;
   const wiped = halves.r?.wiped === true || halves.w?.wiped === true;
   // the record half decides alive-or-deleted when it holds it; a row with only words lines (a Not yet item) has it there
-  const alive = !wiped && (holdsAlive(table, halves.r) ? r!.alive : holdsAlive(table, halves.w) ? w!.alive : true);
+  const alive = !wiped && (holdsAlive(table, halves.r, rules) ? r!.alive : holdsAlive(table, halves.w, rules) ? w!.alive : true);
 
   const top = newestVersion(halves);
   const winner = top === undefined ? undefined : await lineById(db, s, top.line, received);

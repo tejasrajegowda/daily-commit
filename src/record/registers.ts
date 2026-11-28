@@ -5,6 +5,7 @@ import { foldLine, type FoldLine, type RowState, type Stop } from '../sync/merge
 import { compareAt } from '../sync/merge/hlc.ts';
 import type { Version } from '../sync/merge/register.ts';
 import { stampOf } from '../sync/merge/lineV2.ts';
+import { RULES, type MergeRules } from '../sync/merge/rules.ts';
 import { jsonBytes, parseJsonBytes } from './bytes.ts';
 import { gunzip, gzip } from './backup/body.ts';
 import { lineValues, openLine, type ChangeLine } from './changes.ts';
@@ -78,8 +79,8 @@ export const isStop = (out: Halves | Stop): out is Stop => 'kind' in out;
  * words half away). `id` is the stored line's. The line's values are brought to today's payload shape first. Returns
  * why the merge stopped instead, changing nothing; throws `LineError` for a line whose order fields make no sense.
  */
-export function foldStep(halves: Halves, line: ChangeLine, id: string, slot: Slot): Halves | Stop {
-  const fold = (row: RowState | undefined) => foldLine(row, { ...line, id } satisfies FoldLine, lineValues(line, slot));
+export function foldStep(halves: Halves, line: ChangeLine, id: string, slot: Slot, rules: MergeRules = RULES): Halves | Stop {
+  const fold = (row: RowState | undefined) => foldLine(row, { ...line, id } satisfies FoldLine, lineValues(line, slot), rules);
   if (line.kind === 'wiped') {
     // the wipe takes the row's words lines out of the log, so the half folded from them goes too
     const out = fold(halves.r);
@@ -92,8 +93,8 @@ export function foldStep(halves: Halves, line: ChangeLine, id: string, slot: Slo
 }
 
 /** `foldStep` for a line this app wrote itself, which always reads: a stop throws. */
-export function foldInto(halves: Halves, line: ChangeLine, id: string, slot: Slot): Halves {
-  const out = foldStep(halves, line, id, slot);
+export function foldInto(halves: Halves, line: ChangeLine, id: string, slot: Slot, rules: MergeRules = RULES): Halves {
+  const out = foldStep(halves, line, id, slot, rules);
   if (isStop(out)) throw new Error(`the merge stopped on a line: ${out.kind}`);
   return out;
 }
@@ -117,11 +118,11 @@ export interface FoldItem {
  * elsewhere, out of order or in pieces (design §5.2). A line whose order fields make no sense, or that the merge
  * can't read, says nothing here, as at unlock.
  */
-export function foldInOrder(items: readonly FoldItem[]): Halves {
+export function foldInOrder(items: readonly FoldItem[], rules: MergeRules = RULES): Halves {
   let halves: Halves = {};
   for (const item of inMadeOrder(items)) {
     try {
-      halves = foldInto(halves, item.line, item.id, item.slot);
+      halves = foldInto(halves, item.line, item.id, item.slot, rules);
     } catch {
       // a line the merge can't apply is left out of what it holds
     }
@@ -150,6 +151,7 @@ export function inMadeOrder<T extends FoldItem>(items: readonly T[]): T[] {
  */
 export async function foldFromLog(
   db: RecordDb, cipher: RowCipher, ref: string, openLine: (cipher: RowCipher, row: ChangeRow) => Promise<ChangeLine>, extra: readonly FoldItem[] = [],
+  rules: MergeRules = RULES,
 ): Promise<Halves> {
   const items: FoldItem[] = [];
   for (const row of await linesOf(db, ref)) {
@@ -160,7 +162,7 @@ export async function foldFromLog(
     }
   }
   const stored = new Set(items.map(i => i.id));
-  return foldInOrder([...items, ...extra.filter(i => !stored.has(i.id))]);
+  return foldInOrder([...items, ...extra.filter(i => !stored.has(i.id))], rules);
 }
 
 /**
@@ -181,7 +183,7 @@ export interface RegisterWork {
   puts(): Promise<Put[]>;
 }
 
-export function registerWork(db: RecordDb, cipher: RowCipher, openLine: (cipher: RowCipher, row: ChangeRow) => Promise<ChangeLine>): RegisterWork {
+export function registerWork(db: RecordDb, cipher: RowCipher, openLine: (cipher: RowCipher, row: ChangeRow) => Promise<ChangeLine>, rules: MergeRules = RULES): RegisterWork {
   const held = new Map<string, Halves>();
   const touched = new Set<string>();
   return {
@@ -197,27 +199,27 @@ export function registerWork(db: RecordDb, cipher: RowCipher, openLine: (cipher:
           halves = undefined;                                   // derived: a register that won't open is worked out again
         }
       }
-      halves ??= await foldFromLog(db, cipher, ref, openLine);
+      halves ??= await foldFromLog(db, cipher, ref, openLine, [], rules);
       held.set(ref, halves);
       return halves;
     },
     fold(ref, line, id, slot) {
       const halves = held.get(ref);
       if (halves === undefined) throw new Error('a row\'s registers folded before they were read');
-      held.set(ref, foldInto(halves, line, id, slot));
+      held.set(ref, foldInto(halves, line, id, slot, rules));
       touched.add(ref);
     },
     step(ref, line, id, slot) {
       const halves = held.get(ref);
       if (halves === undefined) throw new Error('a row\'s registers folded before they were read');
-      const out = foldStep(halves, line, id, slot);
+      const out = foldStep(halves, line, id, slot, rules);
       if (isStop(out)) return out;
       held.set(ref, out);
       touched.add(ref);
       return undefined;
     },
     async refold(ref, extra) {
-      held.set(ref, await foldFromLog(db, cipher, ref, openLine, extra));
+      held.set(ref, await foldFromLog(db, cipher, ref, openLine, extra, rules));
       touched.add(ref);
     },
     async puts() {

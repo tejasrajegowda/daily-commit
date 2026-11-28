@@ -133,6 +133,28 @@ export const COMPOSITES: Readonly<Record<string, CompositeRule>> = {
  */
 export const SLOT_CROSSING: Readonly<Record<string, string>> = { cues: 'text' };
 
+/**
+ * Which lines about a table a words-off device may not send (design §3.6, R2-23; 0.3.0 ask A3), judged from the
+ * line alone, never from what a device has merged so far, so every device decides the same whatever order lines
+ * arrive in:
+ * - `all`: every line (each row holds words: a page, a Not yet item, a review);
+ * - `life`: a line that ends or brings back a row (delete, wipe, recreate), since some rows hold words (a day's
+ *   intent, remark and bad-night note; a setting under the words key);
+ * - `private`: a wipe, and any line whose own fields say the row was or becomes private (its crossing field moves
+ *   between the keys, SLOT_CROSSING; a delete or a re-creation of a private one carries `private` true). An edit of
+ *   a public row's crossing field writes only record-key text, which a words-off device holds, so it is its to send;
+ * - `none`: the table holds no words.
+ * Any words line is refused from a words-off device whatever its table.
+ */
+export type WordsAuthority = 'all' | 'life' | 'private' | 'none';
+
+export const WORDS_AUTHORITY: Readonly<Record<MergeTable, WordsAuthority>> = {
+  settings: 'life', habits: 'none', observations: 'none', days: 'life', entries: 'all', notyet: 'all', cues: 'private', reviews: 'all',
+};
+
+/** Kinds that end or bring back a row. */
+const LIFE_KINDS: ReadonlySet<string> = new Set(['delete', 'wiped', 'recreate']);
+
 /** Everything the merge decides by: the rules a device runs. */
 export interface MergeRules {
   /** each table's fields and the kind each merges by: a simple kind, or a composite's name */
@@ -143,10 +165,39 @@ export interface MergeRules {
   readonly composites: Readonly<Record<string, CompositeRule>>;
   /** per table, the field that crosses between the keys with the row's `private` */
   readonly crossing: Readonly<Record<string, string>>;
+  /** per table, which of its lines touch words (a words-off device may not send them) */
+  readonly authority: Readonly<Record<string, WordsAuthority>>;
 }
 
 /** Today's rules. */
-export const RULES: MergeRules = { fields: FIELD_RULES, words: WORD_FIELDS, composites: COMPOSITES, crossing: SLOT_CROSSING };
+export const RULES: MergeRules = { fields: FIELD_RULES, words: WORD_FIELDS, composites: COMPOSITES, crossing: SLOT_CROSSING, authority: WORDS_AUTHORITY };
+
+/** What the authority check reads of a line. */
+export interface JudgedLine {
+  readonly kind: string;
+  readonly table?: string;
+  readonly field_changes?: FieldChanges;
+}
+
+/**
+ * Whether a line touches a row holding words, so a words-off device may not send it (`WORDS_AUTHORITY`). A line
+ * about a table these rules don't know is judged by its slot only: an app that knows the table judges it again,
+ * by its own rules, when it folds the line (record/apply.ts, ask A1).
+ */
+export function touchesWords(line: JudgedLine, slot: 'r' | 'w', rules: MergeRules = RULES): boolean {
+  if (slot === 'w') return true;
+  if (line.table === undefined || !Object.hasOwn(rules.authority, line.table)) return false;
+  switch (rules.authority[line.table]) {
+    case 'all': return true;
+    case 'life': return LIFE_KINDS.has(line.kind);
+    case 'private': {
+      if (line.kind === 'wiped') return true;
+      const privacy = line.field_changes?.private;
+      return privacy !== undefined && (privacy.old === true || privacy.new === true);
+    }
+    default: return false;
+  }
+}
 
 /** The field of a table that crosses between the keys, if one does. */
 export function crossingOf(table: string, rules: MergeRules = RULES): string | undefined {
