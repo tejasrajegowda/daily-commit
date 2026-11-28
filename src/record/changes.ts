@@ -415,6 +415,18 @@ export const BASELINE_BATCH = 50;
 export const BASELINE_STAMP_AT = 'stamp_at';
 export const BASELINE_STAMP_BY = 'stamp_by';
 
+/**
+ * The stamps a row takes from the line that shows: when and on which device its values were written. That is the
+ * line's own, except for a baseline, which is written at an unlock about values written earlier: it carries the
+ * row's stamps from then (`runBaseline`). A baseline without them (written before they were kept)
+ * gives its own.
+ */
+export function stampOfLine(line: ChangeLine): { readonly at: number; readonly by: string } {
+  const at = line.detail?.[BASELINE_STAMP_AT], by = line.detail?.[BASELINE_STAMP_BY];
+  if (line.kind === 'baseline' && typeof at === 'number' && typeof by === 'string') return { at, by };
+  return { at: line.changed_at, by: line.device };
+}
+
 /** One sealed line under `r`, not about a single row's fields. */
 async function soloLine(cipher: RowCipher, id: string, line: ChangeLine): Promise<ChangeRow> {
   return { id, at: line.changed_at, ...(line.ref !== undefined && { ref: line.ref }), r: await sealLine(cipher, id, 'r', line) };

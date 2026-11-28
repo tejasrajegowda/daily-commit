@@ -16,7 +16,7 @@ import { exportBackup } from '../../src/record/backup/export.ts';
 import { readFrame } from '../../src/record/backup/format.ts';
 import { restore } from '../../src/record/backup/restore.ts';
 import { freshDb, openedRecord } from './helpers.ts';
-import { testClock } from './fixtures.ts';
+import { VAULT, WRAPPERS, testClock } from './fixtures.ts';
 import { memoryFiles } from './memoryFiles.ts';
 import { STUB_SECRETS, stubBackup } from './stubBackup.ts';
 import { stubCipher } from './stubCipher.ts';
@@ -98,3 +98,44 @@ for (const path of ['into an empty database', 'replacing everything'] as const) 
     assert.equal(judgedNow(target, s, undefined).today, '2026-01-05');
   });
 }
+
+/** A device that joined the vault: the vault, its wrappers and its own device id; nothing written by itself. */
+async function joined(): Promise<{ readonly core: RecordCore; readonly db: ReturnType<typeof freshDb> }> {
+  const db = freshDb();
+  await db.open();
+  await db.vault.put(VAULT);
+  await db.wrappers.bulkPut([...WRAPPERS]);
+  await db.device.put({ key: 'device_id', value: 'dev-joined' });
+  const core = openRecord({ db, now: testClock('2026-01-05T09:00:00Z').now });
+  await core.unlock(guarded(stubCipher()), guardedBackup(stubBackup()));
+  return { core, db };
+}
+
+test('a device that has only received keeps its own day: at its next unlock received stamps never become its clock', async () => {
+  const b = await joined();
+  assert.equal(b.core.session!.lastWriteMs, undefined, 'nothing written here yet');
+  const today = judgedNow(b.core, b.core.session!, undefined).today;
+  await receivedFarAhead(b.core);
+  assert.equal(judgedNow(b.core, b.core.session!, undefined).today, today);
+  await b.core.lock();
+  await b.core.unlock(guarded(stubCipher()), guardedBackup(stubBackup()));
+  assert.equal(b.core.session!.lastWriteMs, undefined, 'still nothing written here: no own clock is taken from received stamps');
+  assert.equal(judgedNow(b.core, b.core.session!, undefined).today, today, 'today is still this device\'s own');
+  // its first own change is stamped by its own clock
+  await mustSave(saveNotYet(b.core, { id: 'n-b', text: 'CANARY-TEST' }), 'not yet');
+  assert.ok((await ownLastStamp(b.db))! < JAN_6);
+});
+
+test('a payload migration on a device that has only received is stamped by its own clock', async () => {
+  const b = await joined();
+  const a = await openedRecord('2026-01-15T09:00:00Z');                  // ten days ahead
+  await mustSave(saveNotYet(a.core, { id: 'n-a', text: 'CANARY-TEST' }), 'not yet');
+  const rows: ChangeRow[] = (await a.core.db.changes.toArray()).sort((x, y) => (x.seq ?? 0) - (y.seq ?? 0)).map(({ seq: _seq, ...row }) => row);
+  const result = await b.core.apply(rows, trusting(a.core.session!.deviceId));
+  assert.ok(result.kind === 'Saved' && result.value.kind === 'applied' && result.value.stored === rows.length);
+  await b.core.lock();
+  assert.equal(await runMigrations(b.core, guarded(stubCipher()), [TEST_V2], 50), 1);
+  const line = await b.db.changes.orderBy('seq').last();
+  assert.ok(line?.at !== undefined && line.at < JAN_6, 'the migration line is stamped by this device\'s clock');
+  assert.equal(await ownLastStamp(b.db), line.at);
+});

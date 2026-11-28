@@ -1,14 +1,13 @@
 import Dexie from 'dexie';
 import { CipherError, type Slot } from '../vault/cipher.ts';
 import type { LockedTable } from '../vault/tags.ts';
-import { compareAt, receive, type Hlc } from '../sync/merge/hlc.ts';
+import { receive, type Hlc } from '../sync/merge/hlc.ts';
 import { LineError, stampOf, v1Allowed } from '../sync/merge/lineV2.ts';
 import { foldLine, shownRow, type RowState, type Stop } from '../sync/merge/fold.ts';
 import { ALIVE, HABIT_DAY, isMergeTable } from '../sync/merge/rules.ts';
-import type { Version } from '../sync/merge/register.ts';
-import { BASELINE_STAMP_AT, BASELINE_STAMP_BY, WIPE_TABLES, openLine, type ChangeLine, type Wipe } from './changes.ts';
+import { WIPE_TABLES, openLine, stampOfLine, type ChangeLine, type Wipe } from './changes.ts';
 import { hlcRow } from './clock.ts';
-import type { Put, Session } from './core.ts';
+import { OWN_LAST_AT, OWN_NONE, keepsOwnClock, type Put, type Session } from './core.ts';
 import { noteLines, reopenCounts } from './counted.ts';
 import type { RecordDb, TableName } from './db.ts';
 import {
@@ -17,7 +16,7 @@ import {
 } from './mapping.ts';
 import type { Model } from './model.ts';
 import { KEY_FIELDS, LOCKED, OTHER_PLAIN, sealParts, type Fields, type Opened, type Plain } from './payload.ts';
-import { registerWork, type Halves } from './registers.ts';
+import { newestVersion, registerWork, type Halves } from './registers.ts';
 import type { ChangeRow } from './rows.ts';
 
 // The third write kind (design §5.5 step 2, F17): lines received from another device. The other two kinds would both
@@ -121,16 +120,27 @@ const holdsAlive = (table: LockedTable, half: RowState | undefined): boolean =>
   half !== undefined && (table === 'observations' ? HABIT_DAY : ALIVE) in half.fields;
 
 /**
- * The change that shows last: the highest (at, device) among every head of a row's registers and the row's wipe.
- * A wipe is a change of its own: a row holding only words (a Not yet item) has no other line left once it is wiped.
+ * The key whose line makes a row: the record key for every table whose rows hold anything under it or a plain
+ * field besides the key (a page's date, a review's period: carried by the record-key line), so a row is never made
+ * without them; the words key for a Not yet item, which holds nothing else; either for a setting, which lives
+ * under one key or the other.
  */
-function newestVersion(halves: Halves): Pick<Version<unknown>, 'at' | 'device' | 'line'> | undefined {
-  let top: Pick<Version<unknown>, 'at' | 'device' | 'line'> | undefined;
-  for (const half of [halves.r, halves.w]) {
-    const candidates = [...Object.values(half?.fields ?? {}).flatMap(reg => reg.heads), ...(half?.wipe !== undefined ? [half.wipe] : [])];
-    for (const h of candidates) if (top === undefined || compareAt(h.at, h.device, top.at, top.device) > 0) top = h;
-  }
-  return top;
+const MAKING_KEY: Readonly<Record<LockedTable, Slot | 'either'>> = {
+  settings: 'either', habits: 'r', observations: 'r', days: 'r', entries: 'r', notyet: 'w', cues: 'r', reviews: 'r',
+};
+
+/**
+ * Whether a row's life has begun on this device: a line that makes it (create, baseline, recreate), ends it
+ * (delete) or wipes it has been folded, under the key that makes it. Lines from several devices arrive in any order,
+ * so an edit can come before the row it edits (this device applied the editing device's lines before the making
+ * device's), and a row's words line before its record-key line. Until the row's own line comes, such a line is kept
+ * in the log and the registers but makes no row: one changed field is no row (a page with no date, a habit with no
+ * kind).
+ */
+function begun(table: LockedTable, halves: Halves): boolean {
+  if (halves.r?.wiped === true || halves.w?.wiped === true) return true;
+  const key = MAKING_KEY[table];
+  return key === 'either' ? holdsAlive(table, halves.r) || holdsAlive(table, halves.w) : holdsAlive(table, halves[key]);
 }
 
 /** What a touched row comes to: as stored, and as memory holds it. */
@@ -237,11 +247,17 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
   const byId = new Map(keep.map(t => [t.row.id, t.line] as const));
   const refs = [...new Set(keep.flatMap(t => (t.line.ref !== undefined && t.line.table !== undefined && isMergeTable(t.line.table) ? [t.line.ref] : [])))];
   const built: BuiltRow[] = [];
-  for (const ref of refs) built.push(await buildRow(db, s, ref, await work.get(ref), byId, keep));
+  for (const ref of refs) {
+    const row = await buildRow(db, s, ref, await work.get(ref), byId, keep);
+    if (row !== undefined) built.push(row);
+  }
 
   const registerPuts = await work.puts();
   const puts: Put[] = [...built.map(b => b.put), ...registerPuts];
   if (hlc !== undefined && hlc !== s.hlc) puts.push({ table: 'device', row: hlcRow(hlc) });
+  // a record that keeps no own clock yet starts keeping one now, holding nothing: from here it holds received
+  // stamps, which must never be read as its own (record/core.ts `keepsOwnClock`)
+  if (keep.length > 0 && !(await keepsOwnClock(db))) puts.push({ table: 'device', row: { key: OWN_LAST_AT, value: OWN_NONE } });
   const tables = [...new Set<TableName>(['changes', 'device', 'registers', ...built.map(b => b.table)])];
   const stored = keep.length;
   const outcome: ApplyOutcome = stop
@@ -276,18 +292,6 @@ async function lineById(db: RecordDb, s: Session, id: string, received: Readonly
   }
 }
 
-/**
- * The stamps a row takes from the line that shows: when and on which device its values were written. That is the
- * line's own, except for a baseline, which is written at an unlock about values written earlier: it carries the
- * row's stamps from then (record/changes.ts `runBaseline`). A baseline without them (written before they were kept)
- * gives its own.
- */
-function stampOfLine(line: ChangeLine): { readonly at: number; readonly by: string } {
-  const at = line.detail?.[BASELINE_STAMP_AT], by = line.detail?.[BASELINE_STAMP_BY];
-  if (line.kind === 'baseline' && typeof at === 'number' && typeof by === 'string') return { at, by };
-  return { at: line.changed_at, by: line.device };
-}
-
 /** A day's reopen count, worked out from every line about it (design §5.3, F19): stored and received. */
 async function reopenedOf(db: RecordDb, s: Session, ref: string, date: string, taken: readonly Taken[]): Promise<number> {
   const lines: ChangeLine[] = [];
@@ -306,9 +310,11 @@ async function reopenedOf(db: RecordDb, s: Session, ref: string, date: string, t
 /**
  * One touched row as its registers show it: alive, sealed again with this session's keys in the slots its table
  * keeps (a words-off session keeps no words slot), or a tombstone; stamped by the line whose version shows last.
+ * Nothing for a row whose life hasn't begun here (`begun`): it is built once its own line arrives.
  */
-async function buildRow(db: RecordDb, s: Session, ref: string, halves: Halves, received: ReadonlyMap<string, ChangeLine>, taken: readonly Taken[]): Promise<BuiltRow> {
+async function buildRow(db: RecordDb, s: Session, ref: string, halves: Halves, received: ReadonlyMap<string, ChangeLine>, taken: readonly Taken[]): Promise<BuiltRow | undefined> {
   const table = ref.slice(0, ref.indexOf('|')) as LockedTable;
+  if (!begun(table, halves)) return undefined;
   const r = halves.r ? shownRow(table, halves.r) : undefined;
   const w = halves.w ? shownRow(table, halves.w) : undefined;
   const wiped = halves.r?.wiped === true || halves.w?.wiped === true;

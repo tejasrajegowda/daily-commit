@@ -4,11 +4,8 @@
 // did, and sizes and timings. It judges nothing; the test does, by design §5.1's exceptions. Invented data only.
 import { parentPort, workerData } from 'node:worker_threads';
 import assert from 'node:assert/strict';
-import type { Envelope, RowCipher } from '../../../src/vault/cipher.ts';
-import { SYNCED, type SyncedTable } from '../../../src/record/db.ts';
+import type { SyncedTable } from '../../../src/record/db.ts';
 import { openRecord, type RecordCore } from '../../../src/record/core.ts';
-import { refOf } from '../../../src/record/changes.ts';
-import { openParts, plainOf } from '../../../src/record/payload.ts';
 import { openRegister } from '../../../src/record/registers.ts';
 import type { ApplyOptions } from '../../../src/record/apply.ts';
 import type { ChangeRow } from '../../../src/record/rows.ts';
@@ -17,16 +14,9 @@ import { VAULT, WRAPPERS, testClock } from '../../record/fixtures.ts';
 import { stubBackup } from '../../record/stubBackup.ts';
 import { guardedBackup } from '../../record/txGuard.ts';
 import { longRunDb, quickCipher, threeYears, type Device, type Tally } from './threeYears.ts';
+import { readRows, type ReadRow } from './rows.ts';
 
-/** A stored row as it reads: its plain fields, its stamps, and its locked values opened. */
-export interface ReadRow {
-  readonly plain: Readonly<Record<string, unknown>>;
-  readonly updated_at: unknown;
-  readonly updated_by: unknown;
-  readonly deleted_at: unknown;
-  readonly r?: Readonly<Record<string, unknown>>;
-  readonly w?: Readonly<Record<string, unknown>>;
-}
+export type { ReadRow } from './rows.ts';
 
 /** One row that differs: the stored row (`a`) and the replayed one (`b`), and whether any line is about it. */
 export interface Difference {
@@ -55,25 +45,6 @@ export interface ReplayReport {
   readonly register: { readonly table: string; readonly bytes: number; readonly heads: number; readonly covered: number };
   readonly madeMs: number;
   readonly replayedMs: number;
-}
-
-/** Every row of every synced table, by ref, read with the record's own keys. */
-async function readRows(core: RecordCore): Promise<Map<string, ReadRow>> {
-  const cipher: RowCipher = core.session!.cipher;
-  const out = new Map<string, ReadRow>();
-  for (const table of SYNCED) {
-    for (const row of (await core.db.table(table).toArray()) as Record<string, unknown>[]) {
-      const plain = plainOf(table, row);
-      const opened = row.deleted_at === undefined
-        ? await openParts(cipher, table, plain, { r: row.r as Envelope | undefined, w: row.w as Envelope | undefined })
-        : {};
-      out.set(refOf(table, plain), {
-        plain, updated_at: row.updated_at, updated_by: row.updated_by, deleted_at: row.deleted_at,
-        ...(opened.r && { r: opened.r }), ...(opened.w && { w: opened.w }),
-      });
-    }
-  }
-  return out;
 }
 
 /** Every row that differs between the stored record and the replay. */

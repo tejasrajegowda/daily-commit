@@ -3,6 +3,7 @@ import type { RowCipher, Slot } from '../vault/cipher.ts';
 import { REGISTER_TAG } from '../vault/tags.ts';
 import { foldLine, type FoldLine, type RowState, type Stop } from '../sync/merge/fold.ts';
 import { compareAt } from '../sync/merge/hlc.ts';
+import type { Version } from '../sync/merge/register.ts';
 import { stampOf } from '../sync/merge/lineV2.ts';
 import { jsonBytes, parseJsonBytes } from './bytes.ts';
 import { gunzip, gzip } from './backup/body.ts';
@@ -22,6 +23,23 @@ import type { ChangeRow, RegisterRow } from './rows.ts';
 export interface Halves {
   readonly r?: RowState;
   readonly w?: RowState;
+}
+
+/**
+ * The change that shows last in a row: the highest (at, device) among every head of its registers and its wipe. It
+ * stamps the row (`updated_at`, `updated_by`) on every device alike, the one whose write made it included
+ * (record/core.ts, record/apply.ts), so rows converge stamps and all. With clocks that agree a local write is
+ * always the newest; after a far-ahead device's lines (the order clock is capped, design §5.2), a field the write
+ * left alone may still show a newer one. A wipe is a change of its own: a row holding only words (a Not yet item)
+ * has no other line left once it is wiped.
+ */
+export function newestVersion(halves: Halves): Pick<Version<unknown>, 'at' | 'device' | 'line'> | undefined {
+  let top: Pick<Version<unknown>, 'at' | 'device' | 'line'> | undefined;
+  for (const half of [halves.r, halves.w]) {
+    const candidates = [...Object.values(half?.fields ?? {}).flatMap(reg => reg.heads), ...(half?.wipe !== undefined ? [half.wipe] : [])];
+    for (const h of candidates) if (top === undefined || compareAt(h.at, h.device, top.at, top.device) > 0) top = h;
+  }
+  return top;
 }
 
 /** A row's registers, or undefined when none are stored. */

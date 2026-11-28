@@ -1,7 +1,7 @@
 import type { Envelope, RowCipher, Slot } from '../vault/cipher.ts';
 import { TABLE_TAGS, type LockedTable } from '../vault/tags.ts';
 import { jsonBytes, parseJsonBytes } from './bytes.ts';
-import { OWN_LAST_AT, newestStamp, ownLastStamp, type RecordCore } from './core.ts';
+import { OWN_LAST_AT, keepsOwnClock, newestStamp, ownLastStamp, type RecordCore } from './core.ts';
 import { nextStamp } from './time.ts';
 import { KEY_FIELDS, plainOf, rowId, type Fields } from './payload.ts';
 import { migrationLine } from './changes.ts';
@@ -56,8 +56,9 @@ async function migrateBatch(core: RecordCore, cipher: RowCipher, m: PayloadMigra
   // one line per batch that changed anything: which migration and how many rows, never the values. It is this
   // device's own change, so it is stamped by the own clock (design §5.2): the open session's, else the one kept,
   // never the newest stamp in storage, which holds received rows and lines stamped by other devices' clocks. Only a
-  // record from before the own clock (made wholly here) has none kept, and takes its newest stamp
-  const own = core.session?.lastWriteMs ?? (await ownLastStamp(db)) ?? (await newestStamp(db));
+  // record from before the own clock (made wholly here) keeps none, and takes its newest stamp; one that has only
+  // received keeps an own clock holding nothing (`OWN_NONE`), and goes by its wall clock
+  const own = core.session?.lastWriteMs ?? (await ownLastStamp(db)) ?? ((await keepsOwnClock(db)) ? undefined : await newestStamp(db));
   const at = nextStamp(core.now(), own);
   // its order-clock reading follows this device's clock: the open session's when there is one, else the one kept
   const clock = lineClock(core.session?.hlc ?? await storedHlc(db), at);

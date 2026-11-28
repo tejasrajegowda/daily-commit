@@ -13,7 +13,7 @@ import { createHabit, editHabit, type NewHabit } from '../../src/record/ops/habi
 import { logObservation, planDay } from '../../src/record/ops/observations.ts';
 import { closeDay, reopenDay, saveDayWords } from '../../src/record/ops/days.ts';
 import { saveEntry, saveNotYet, sweepTrash, trashEntry, trashNotYet, TRASH_MS } from '../../src/record/ops/words.ts';
-import { saveCue } from '../../src/record/ops/cues.ts';
+import { deleteCue, saveCue } from '../../src/record/ops/cues.ts';
 import { judgedNow } from '../../src/record/ops/common.ts';
 import { openSession } from '../../src/record/ops/session.ts';
 import { restDayCounts } from '../../src/record/counted.ts';
@@ -122,6 +122,76 @@ test('one line already stored among new ones: the new ones are stored, nothing a
   const c = await openedRecord();
   const twice = await applied(c.core, [...lines, lines[0]!], trusting(idOf(a)));
   assert.deepEqual(twice, { kind: 'applied', stored: lines.length, skipped: 1, refused: 0 });
+});
+
+test('a change that arrives before its row was made shows nothing until the row comes, then the row shows with it', async () => {
+  // A makes a habit, a page and a reminder; C gets them and edits each; B gets C's edits first (B applied C's lines
+  // before A's in one round): a habit with no kind or schedule, a page with no date, or a reminder with no times is
+  // no row at all, so B holds those edits in its registers and shows nothing of them until A's lines arrive
+  const a = await openedRecord(), b = await openedRecord(), c = await openedRecord();
+  const from = await lastSeq(a.core);
+  await mustSave(createHabit(a.core, { ...walk, cues: [{ id: 'c-walk', text: 'CANARY-TEST cue', times: { at: [480] }, private: false }] }), 'habit');
+  await mustSave(saveEntry(a.core, { id: 'e-page', body: 'CANARY-TEST page' }), 'page');
+  await mustSave(saveNotYet(a.core, { id: 'n-later', text: 'CANARY-TEST later' }), 'not yet');
+  const made = await linesAfter(a.core, from);
+  await applied(c.core, made, trusting(idOf(a)));
+  const cFrom = await lastSeq(c.core);
+  c.clock.advance(60_000);
+  await mustSave(editHabit(c.core, { id: 'h-walk', name: 'CANARY-TEST walk, renamed' }), 'rename');
+  await mustSave(saveEntry(c.core, { id: 'e-page', body: 'CANARY-TEST page, edited' }), 'page edit');
+  await mustSave(saveNotYet(c.core, { id: 'n-later', text: 'CANARY-TEST later, edited' }), 'not yet edit');
+  await mustSave(saveCue(c.core, { id: 'c-walk', habitId: 'h-walk', kind: 'cue', text: 'CANARY-TEST cue', times: { at: [540] }, enabled: true, private: false }), 'cue edit');
+  const edits = await linesAfter(c.core, cFrom);
+
+  const before = await dump(b.core);
+  const out = await applied(b.core, edits, trusting(idOf(a)));
+  assert.deepEqual(out, { kind: 'applied', stored: edits.length, skipped: 0, refused: 0 });
+  const m = b.core.session!.model;
+  assert.equal(m.habits.has('h-walk'), false, 'no habit from a rename alone');
+  assert.equal(m.entries.has('e-page'), false, 'no page from an edit alone');
+  assert.equal(m.notyet.has('n-later'), false, 'no Not yet item from an edit alone');
+  assert.equal(m.cues.has('c-walk'), false, 'no reminder from an edit alone');
+  const after = await dump(b.core);
+  for (const table of ['habits', 'entries', 'notyet', 'cues']) assert.deepEqual(after[table], before[table], `no ${table} row stored`);
+  assert.equal(after.changes!.length, before.changes!.length + edits.length, 'the edits are kept');
+
+  // once the rows arrive, B shows what C shows, in memory and as stored
+  await applied(b.core, made, trusting(idOf(a)));
+  for (const k of ['habits', 'entries', 'notyet', 'cues'] as const) {
+    assert.deepEqual([...b.core.session!.model[k]], [...c.core.session!.model[k]], k);
+  }
+  await b.core.lock();
+  await openSession(b.core, guarded(stubCipher()), guardedBackup(stubBackup()));
+  assert.equal(b.core.session!.model.habits.get('h-walk')?.name, 'CANARY-TEST walk, renamed');
+  assert.equal(b.core.session!.model.entries.get('e-page')?.body, 'CANARY-TEST page, edited');
+
+  // a page is made by its record-key line (it carries the date): its words line alone, even the one that made it,
+  // is no page yet; a Not yet item lives under the words key, so its words line makes it
+  const d = await openedRecord();
+  await applied(d.core, made.filter(r => r.w !== undefined), trusting(idOf(a)));
+  assert.equal(d.core.session!.model.entries.has('e-page'), false, 'no page from its words line alone');
+  assert.equal(d.core.session!.model.notyet.get('n-later')?.text, 'CANARY-TEST later');
+  await applied(d.core, made.filter(r => r.w === undefined), trusting(idOf(a)));
+  assert.equal(d.core.session!.model.entries.get('e-page')?.body, 'CANARY-TEST page');
+});
+
+test('a delete that arrives before its row was made leaves a tombstone, and the row never shows when it comes', async () => {
+  const a = await openedRecord(), b = await openedRecord(), c = await openedRecord();
+  const from = await lastSeq(a.core);
+  await mustSave(saveNotYet(a.core, { id: 'n-later', text: 'CANARY-TEST later' }), 'not yet');
+  await mustSave(saveCue(a.core, { id: 'k-one', habitId: null, kind: 'checkin', text: 'CANARY-TEST check-in', times: { at: [600] }, enabled: true, private: false }), 'check-in');
+  const made = await linesAfter(a.core, from);
+  await applied(c.core, made, trusting(idOf(a)));
+  const cFrom = await lastSeq(c.core);
+  c.clock.advance(60_000);
+  await mustSave(trashNotYet(c.core, { id: 'n-later' }), 'trash');
+  await mustSave(deleteCue(c.core, { id: 'k-one' }), 'delete');
+  await applied(b.core, await linesAfter(c.core, cFrom), trusting(idOf(a)));
+  assert.equal(b.core.session!.model.cues.has('k-one'), false);
+  assert.equal(b.core.session!.model.notyet.has('n-later'), false, 'a move to the trash alone is no item');
+  await applied(b.core, made, trusting(idOf(a)));
+  assert.equal(b.core.session!.model.cues.has('k-one'), false, 'the delete saw the reminder: it stays deleted');
+  assert.deepEqual(b.core.session!.model.notyet.get('n-later'), c.core.session!.model.notyet.get('n-later'));
 });
 
 /** A writes a page, trashes it, and its 7 days pass: the lines before the sweep, and the sweep's own. */
@@ -336,6 +406,35 @@ test('received lines never move this device\'s own clock, "today", or whether it
   await mustSave(editHabit(b.core, { id: 'h-walk', name: 'CANARY-TEST walk, renamed' }), 'rename');
   assert.ok(s.lastWriteMs! < Date.parse('2026-01-06T00:00:00Z'));
   assert.equal(b.core.session!.model.habits.get('h-walk')?.name, 'CANARY-TEST walk, renamed', 'an edit that saw the far-ahead value replaces it');
+});
+
+test('a row is stamped by one rule on every device: an edit made after a far-ahead device\'s values stamps it as a receiver does', async () => {
+  // with the order clock capped (drift guard), an edit that saw a far-ahead device's values carries a lower order
+  // clock than the fields it left alone; the row's stamp is the change that shows last by the order clock, on the
+  // device that wrote the edit and on every device that receives it alike
+  const ahead = await openedRecord('2027-01-05T09:00:00Z');                 // a year ahead
+  const here = await openedRecord();
+  const lines = await aWorks(ahead);
+  await applied(here.core, lines, trusting(idOf(ahead)));
+  const from = await lastSeq(here.core);
+  here.clock.advance(60_000);
+  await mustSave(editHabit(here.core, { id: 'h-walk', name: 'CANARY-TEST walk, renamed' }), 'rename');
+  await applied(ahead.core, await linesAfter(here.core, from), trusting(idOf(here)));
+  const stamps = async (d: Device) => {
+    const row = (await d.core.db.habits.get('h-walk')) as { updated_at: number; updated_by: string };
+    return { at: row.updated_at, by: row.updated_by };
+  };
+  assert.equal(ahead.core.session!.model.habits.get('h-walk')?.name, 'CANARY-TEST walk, renamed');
+  assert.deepEqual(await stamps(here), await stamps(ahead));
+  // with clocks that agree, a local edit is the newest change, so it stamps the row with its own stamp, as always
+  const from2 = await lastSeq(here.core);
+  here.clock.advance(60_000);
+  await mustSave(editHabit(here.core, { id: 'h-walk', name: 'CANARY-TEST walk, again' }), 'rename again');
+  const other = await openedRecord();
+  await applied(other.core, lines, trusting(idOf(ahead)));
+  await applied(other.core, await linesAfter(here.core, 0), trusting(idOf(here)));
+  assert.deepEqual(await stamps(other), await stamps(here));
+  assert.ok(from2 > 0);
 });
 
 test('received marks reach the count, and a day\'s reopen count is worked out from every device\'s lines', async () => {

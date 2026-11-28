@@ -1,18 +1,19 @@
 import type { BackupCipher, RowCipher } from '../vault/cipher.ts';
-import { SYNCED, type RecordDb, type TableName } from './db.ts';
+import { SYNCED, type RecordDb, type SyncedTable, type TableName } from './db.ts';
 import type { Model } from './model.ts';
 import { openModel, type RawTables } from './read.ts';
 import { writeQueue } from './queue.ts';
 import { locked, quotaFull, saved, type Refusal, type Result } from './results.ts';
 import { nextStamp } from './time.ts';
 import { uuidv7 } from './ids.ts';
-import { changeRows, openLine, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
+import { changeRows, openLine, refOf, stampOfLine, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
+import { plainOf } from './payload.ts';
 import type { ChangeRow } from './rows.ts';
 import { storeLines } from './seq.ts';
 import type { StoredLine } from './changes.ts';
 import { noteLines, readCountLines, withDerived } from './counted.ts';
 import { hlcRow, lineClock, storedHlc, type LineClock } from './clock.ts';
-import { registerWork } from './registers.ts';
+import { newestVersion, registerWork, type RegisterWork } from './registers.ts';
 import type { Hlc } from '../sync/merge/hlc.ts';
 import { prepareApply, type ApplyOptions, type ApplyOutcome } from './apply.ts';
 
@@ -167,15 +168,31 @@ export const isQuotaFull = (e: unknown): boolean =>
 /**
  * Device row: the stamp of the last write made on this device (design §5.2). Stored in every local
  * write's own transaction; lines and rows received from another device never move it, so their clock
- * can't move this device's "today" or its stamps. A restore removes it: the record it brings is then
- * this device's history, and the next unlock takes its newest stamp.
+ * can't move this device's "today" or its stamps. A restore sets it to the backup's own clock (the
+ * writer's, never a received stamp). `OWN_NONE` while this device has received but written nothing.
  */
 export const OWN_LAST_AT = 'own_last_at';
+
+/**
+ * The own clock's value on a record that has received lines but made no change of its own yet (a device that
+ * joined and has only taken in what others wrote): it has an own clock, which holds nothing yet. Without it, such
+ * a record would read as one from before the own clock, and its next unlock would take a received stamp as its own.
+ */
+export const OWN_NONE = 'none';
 
 /** The stamp of the last write made on this device, or undefined when none is stored. */
 export async function ownLastStamp(db: RecordDb): Promise<number | undefined> {
   const value = (await db.device.get(OWN_LAST_AT))?.value;
   return typeof value === 'number' ? value : undefined;
+}
+
+/**
+ * Whether the record keeps an own clock at all. Only a record from before it (0.1.x, made wholly on this device)
+ * keeps none, and only it may take its newest stamp as its own clock, once: every write keeps one, a restore sets
+ * one, and the first received batch on a record with none keeps `OWN_NONE`.
+ */
+export async function keepsOwnClock(db: RecordDb): Promise<boolean> {
+  return (await db.device.get(OWN_LAST_AT)) !== undefined;
 }
 
 /**
@@ -193,6 +210,32 @@ export async function newestStamp(db: RecordDb): Promise<number | undefined> {
   const line = await db.changes.orderBy('at').last();
   if (line?.at !== undefined && (latest === undefined || line.at > latest)) latest = line.at;
   return latest;
+}
+
+/**
+ * A write's rows, each stamped by the change that shows last in it (`newestVersion`), as a received batch stamps
+ * them (record/apply.ts), so every device holds the same stamps for the same lines. That is this write's own stamp
+ * whenever one of its lines shows last, which it always does unless a field it left alone shows a far-ahead
+ * device's change (the order clock is capped, design §5.2): then the row keeps that change's stamps.
+ */
+async function stampedByNewest(db: RecordDb, cipher: RowCipher, puts: readonly Put[], registers: RegisterWork, made: readonly ChangeRow[]): Promise<Put[]> {
+  const mine = new Set([...made, ...puts.filter(p => p.table === 'changes').map(p => p.row as ChangeRow)].map(l => l.id));
+  const refs = new Set(made.flatMap(l => (l.ref !== undefined ? [l.ref] : [])));
+  const out: Put[] = [];
+  for (const put of puts) {
+    if (put.table === 'changes' || !(SYNCED as readonly string[]).includes(put.table)) { out.push(put); continue; }
+    const table = put.table as SyncedTable;
+    const row = put.row as Readonly<Record<string, unknown>>;
+    const ref = refOf(table, plainOf(table, row));
+    const top = refs.has(ref) ? newestVersion(await registers.get(ref)) : undefined;
+    const stored = top === undefined || mine.has(top.line) ? undefined : await db.changes.get(top.line);
+    const line = stored === undefined ? undefined : await openLine(cipher, stored).catch(() => undefined);
+    // a line that won't open says nothing here, as in a received batch: the write's own stamp stays
+    if (line === undefined) { out.push(put); continue; }
+    const stamp = stampOfLine(line);
+    out.push({ table: put.table, row: { ...row, updated_at: stamp.at, updated_by: stamp.by, ...(row.deleted_at !== undefined && { deleted_at: stamp.at }) } });
+  }
+  return out;
 }
 
 export function openRecord(deps: RecordDeps): RecordCore {
@@ -231,6 +274,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
         // nothing left to store: the write changed nothing, so it moves no stamp and no clock
         if (puts.length === 0 && lines.length === 0 && wiping.lines.length === 0) return 'unchanged';
       }
+      puts = await stampedByNewest(db, log.cipher, puts, registers, [...lines, ...wiping.lines]);
       const registerPuts = await registers.puts();
       puts = [...puts, ...[...lines, ...wiping.lines].map((row): Put => ({ table: 'changes', row })), ...registerPuts];
       tables = withLog(tables);
@@ -280,9 +324,10 @@ export function openRecord(deps: RecordDeps): RecordCore {
         Object.fromEntries(await Promise.all(SYNCED.map(async t => [t, await db.table(t).toArray()] as const))) as unknown as RawTables);
       const device = await db.device.get('device_id');
       let lastWriteMs = await ownLastStamp(db);
-      if (lastWriteMs === undefined) {
-        // a record with no own clock yet is one from before it (0.1.x), made wholly on this device, so its newest
-        // stamp, once. A restore sets the own clock from the backup, so received stamps never get here
+      if (lastWriteMs === undefined && !(await keepsOwnClock(db))) {
+        // a record keeping no own clock is one from before it (0.1.x), made wholly on this device, so its newest
+        // stamp, once. A restore sets the own clock from the backup, and a record that has received keeps one (even
+        // `OWN_NONE`), so received stamps never get here
         lastWriteMs = await newestStamp(db);
         if (lastWriteMs !== undefined) await db.device.put({ key: OWN_LAST_AT, value: lastWriteMs });
       }
