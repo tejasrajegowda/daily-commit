@@ -262,8 +262,39 @@ test('DriveSync is registered before the bridge is built', () => {
 test('DriveSync answers exactly the calls the transport needs', () => {
   const src = read('sync/DriveSync.java');
   const methods = [...src.matchAll(/@PluginMethod\s+public void (\w+)\(PluginCall/g)].map(m => m[1]).sort();
-  assert.deepEqual(methods, ['authorize', 'create', 'forget', 'generateIds', 'list', 'read', 'remove', 'update']);
+  assert.deepEqual(methods, ['authorize', 'create', 'dry', 'forget', 'generateIds', 'list', 'read', 'remove', 'update']);
   assert.match(src, /@CapacitorPlugin\(name = "DriveSync"\)/);
+});
+
+// The dry switch (Task 4.4): the stand-in Drive and the gate handing it out are the tests app's only.
+const SRC = join(import.meta.dirname, '..', '..', 'android', 'app', 'src');
+const readSrc = (...p: string[]) => readFileSync(join(SRC, ...p), 'utf8');
+
+test('the dry switch: the release gate has no stand-in, the tests gate hands out DryDrive, and Gradle puts each in its own app', () => {
+  assert.match(liveLines(readSrc('dryOff', 'java', 'app', 'dailycommit', 'sync', 'DryGate.java')), /static DriveHttp stand\(\) \{ return null; \}/);
+  assert.match(liveLines(readSrc('dryOn', 'java', 'app', 'dailycommit', 'sync', 'DryGate.java')), /static DriveHttp stand\(\) \{ return new DryDrive\(\); \}/);
+  const gradle = readFileSync(join(SRC, '..', 'build.gradle'), 'utf8');
+  assert.match(gradle, /main\.java\.srcDirs \+= project\.hasProperty\('dcTests'\) \? \['src\/dry\/java', 'src\/dryOn\/java'\] : \['src\/dryOff\/java'\]/);
+  // DryDrive is nowhere in the main source set, so a release can only get it through -PdcTests
+  for (const f of ALL_JAVA()) assert.doesNotMatch(read(f), /DryDrive/, f);
+  const sync = liveLines(read('sync/DriveSync.java'));
+  assert.match(methodBody(read('sync/DriveSync.java'), 'public void dry('), /DriveHttp stand = DryGate\.stand\(\);\s*if \(stand == null\) throw new DriveCore\.Failed\(DriveCore\.Kind\.REFUSED\);/);
+  // dry mode never asks Play services: authorize answers from memory before ask()
+  const authorize = methodBody(read('sync/DriveSync.java'), 'public void authorize(');
+  assert.ok(authorize.indexOf('if (dry)') > 0 && authorize.indexOf('if (dry)') < authorize.indexOf('ask(asked)'), 'dry is answered before Play services is asked');
+  assert.doesNotMatch(sync, /Log\.|System\.(out|err)/);
+});
+
+test('the dry folders hold Java only and reach no network', () => {
+  for (const dir of ['dry', 'dryOn', 'dryOff']) {
+    const root = join(SRC, dir, 'java', 'app', 'dailycommit');
+    const files = ALL_JAVA(root);
+    assert.ok(files.length > 0, dir);
+    for (const f of files) {
+      assert.ok(f.endsWith('.java'), `${dir}/${f}`);
+      assert.deepEqual(networkUses(readFileSync(join(root, f), 'utf8')), [], `${dir}/${f}`);
+    }
+  }
 });
 
 test('DriveSync asks for exactly the checked grant: the given account, earlier grants opted out, never a prompt or a revoke', () => {

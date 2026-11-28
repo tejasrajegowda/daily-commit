@@ -46,6 +46,13 @@ android {
         defaultConfig.applicationIdSuffix ".tests"
         defaultConfig.manifestPlaceholders = [appLabel: "Daily Commit (tests)"]
     }
+    // DriveSync's dry switch (Task 4.4): the stand-in Drive (src/dry) and the gate that hands it out
+    // (src/dryOn) go into the tests app only; the release app gets the gate with none (src/dryOff). The
+    // JVM tests run the stand-in directly.
+    sourceSets {
+        main.java.srcDirs += project.hasProperty('dcTests') ? ['src/dry/java', 'src/dryOn/java'] : ['src/dryOff/java']
+        test.java.srcDirs += ['src/dry/java']
+    }
     lint {
         checkReleaseBuilds = false
     }

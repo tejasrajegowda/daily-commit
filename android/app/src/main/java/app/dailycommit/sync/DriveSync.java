@@ -58,11 +58,12 @@ public class DriveSync extends Plugin {
     private DriveCore.Grant grant;                     // worker thread only
     private ActivityResultLauncher<IntentSenderRequest> consent;
     private PluginCall waiting;                        // main thread only: the authorize call behind the consent screen
+    private boolean dry;                               // worker thread only: the tests app's dry mode is on
 
     @Override
     public void load() {
         client = Identity.getAuthorizationClient(getContext());
-        core = new DriveCore(new DriveHttp.Https(), new PlayTokens(), Thread::sleep, new SecureRandom());
+        core = live();
         // Registered while the bridge is being built, before the activity starts, as Android requires.
         consent = getBridge().registerForActivityResult(new ActivityResultContracts.StartIntentSenderForResult(), this::consented);
     }
@@ -75,6 +76,13 @@ public class DriveSync extends Plugin {
             DriveCore.Grant asked = DriveCore.Grant.of(strings(call.getArray("scopes")), call.getString("account"));
             grant = asked;
             core.useToken(null);
+            if (dry) {                                    // the tests app's dry mode: no Play services, a made-up token
+                core.useToken(DRY_TOKEN);
+                JSObject out = kind("ready");
+                out.put("account", JSObject.NULL);
+                call.resolve(out);
+                return;
+            }
             AuthorizationResult result;
             try {
                 result = ask(asked);
@@ -185,6 +193,37 @@ public class DriveSync extends Plugin {
             grant = null;
             call.resolve();
         });
+    }
+
+    /**
+     * { on } — the tests app's dry switch (Task 4.4): on, every call goes to a Drive held in memory and
+     * nothing is opened (no connection, no Play services); off, back to Google. The release app carries
+     * no stand-in (DryGate there has none), so it refuses; the APK check refuses a release that has one.
+     * Either way the held token and the grant asked for are dropped.
+     */
+    @PluginMethod
+    public void dry(PluginCall call) {
+        run(call, () -> {
+            DriveHttp stand = DryGate.stand();
+            if (stand == null) throw new DriveCore.Failed(DriveCore.Kind.REFUSED);
+            boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+            grant = null;
+            dry = on;
+            core = on ? new DriveCore(stand, new MadeUpTokens(), ms -> { }, new SecureRandom()) : live();
+            call.resolve();
+        });
+    }
+
+    private DriveCore live() {
+        return new DriveCore(new DriveHttp.Https(), new PlayTokens(), Thread::sleep, new SecureRandom());
+    }
+
+    private static final String DRY_TOKEN = "dry";
+
+    /** Dry mode's tokens: always the same made-up one; nothing to forget. */
+    private static final class MadeUpTokens implements DriveCore.Tokens {
+        @Override public String token() { return DRY_TOKEN; }
+        @Override public void clear(String token) { }
     }
 
     // ---- Play services ----

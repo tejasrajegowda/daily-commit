@@ -89,7 +89,22 @@ const NO_EXCLUDE_DESCENDANTS = new Set(['noExcludeDescendants', '8', '0x8']);   
  */
 export function apkProblems(apk: ApkView, id: string = RELEASE_ID): string[] {
   return [...manifestProblems(apk.manifest, id), ...configProblems(apk.config), ...assetProblems(apk, id), ...(apk.resources ? leakProblems(apk, id) : []),
-    ...internetProblems(apk), ...(apk.dex ? dexProblems(apk.dex) : []), ...(apk.plugins !== undefined ? pluginsProblems(apk.plugins) : [])];
+    ...internetProblems(apk), ...(apk.dex ? dexProblems(apk.dex) : []), ...(apk.dex && id !== TESTS_ID ? dryProblems(apk.dex) : []),
+    ...(apk.plugins !== undefined ? pluginsProblems(apk.plugins) : [])];
+}
+
+/** DriveSync's dry switch (Task 4.4) answers from a Drive held in memory; the stand-in is compiled into the tests app only. */
+const DRY_DRIVE = /^Lapp\/dailycommit\/sync\/DryDrive(\$[\w$]+)?;$/;
+const DRY_REF = /Lapp\/dailycommit\/sync\/DryDrive[;$]/;
+
+/** A release carries no stand-in Drive, and no class of ours names one: its dry switch can only refuse. */
+function dryProblems(dex: ReadonlyMap<string, string>): string[] {
+  const problems: string[] = [];
+  for (const [cls, text] of dex) {
+    if (DRY_DRIVE.test(cls)) problems.push(`dex: the release carries ${dotted(cls)}, the tests app's dry Drive`);
+    else if (DRY_REF.test(text)) problems.push(`dex: ${dotted(cls).split('.').pop()} names the tests app's dry Drive in a release`);
+  }
+  return problems;
 }
 
 /** INTERNET only when the APK holds DriveSync, the one door it is for (D-42). */

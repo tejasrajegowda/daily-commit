@@ -228,3 +228,17 @@ test('the tests-only panel is refused in the release APK and allowed in the test
   }));
   assert.deepEqual(apkProblems(tests, TESTS_ID), []);
 });
+
+test('the dry switch\'s stand-in Drive: refused in the release APK (as a class or named by one), allowed in the tests APK', () => {
+  const dry = (view: ApkView, body = '  Superclass        : \'Ljava/lang/Object;\'') => ({ ...view, dex: ourDexClasses(DEX_TEXT + dexClass('Lapp/dailycommit/sync/DryDrive;', body)) });
+  has(apkProblems(dry(syncApk())), /DryDrive/);
+  has(apkProblems({ ...syncApk(), dex: ourDexClasses(DEX_TEXT + dexClass('Lapp/dailycommit/sync/DryDrive$Page;', '')) }), /carries app\.dailycommit\.sync\.DryDrive\$Page/);
+  has(apkProblems(withClass('Lapp/dailycommit/sync/DryGate;', '|0000: new-instance v0, Lapp/dailycommit/sync/DryDrive; // type@0a10')), /DryGate names/);
+  const tests = syncApk({
+    manifest: syncApk().manifest.replaceAll('app.dailycommit.DYNAMIC_RECEIVER', 'app.dailycommit.tests.DYNAMIC_RECEIVER').replaceAll('package="app.dailycommit"', 'package="app.dailycommit.tests"'),
+  });
+  assert.deepEqual(apkProblems({ ...dry(tests), dex: ourDexClasses(DEX_TEXT + dexClass('Lapp/dailycommit/sync/DryDrive;', '')
+    + dexClass('Lapp/dailycommit/sync/DryGate;', '|0000: new-instance v0, Lapp/dailycommit/sync/DryDrive; // type@0a10')) }, TESTS_ID), []);
+  // the stand-in reaching the network is refused in the tests APK too: it is not DriveHttp
+  has(apkProblems(dry(tests, '|0000: new-instance v0, Ljava/net/URL; // type@0a01'), TESTS_ID), /reaches the network/);
+});

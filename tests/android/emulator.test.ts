@@ -36,6 +36,9 @@ test('the emulator runs on its own port, with no snapshot, no window, a software
   assert.equal(SERIAL, 'emulator-5556');
   assert.deepEqual(emulatorArgs('dc-api33'), ['-avd', 'dc-api33', '-port', '5556', '-memory', '3072', '-no-snapshot',
     '-no-boot-anim', '-no-audio', '-no-window', '-gpu', 'swiftshader_indirect']);
+  // the owner's one consent tap (socket checks, --consent) needs the window; nothing else changes
+  assert.deepEqual(emulatorArgs('dc-api33', { window: true }), ['-avd', 'dc-api33', '-port', '5556', '-memory', '3072', '-no-snapshot',
+    '-no-boot-anim', '-no-audio', '-gpu', 'swiftshader_indirect']);
 });
 
 test('another project\'s test phones are refused', () => {

@@ -210,76 +210,11 @@ async function main(args: readonly string[]): Promise<number> {
 
   say(`free memory before the emulator: ${(freemem() / GB).toFixed(1)} GB`);
   const onPhone = async () => {
-    // 3: the test phone, then the install
+    // 3: the test phone
     const booted = await startEmulator(avd);
     check('emulator booted', booted);
     if (!booted) return;
-    const named = adb(['-s', SERIAL, 'emu', 'avd', 'name']);
-    const phone = named.status === 0 && isDcTestPhone(named.out);
-    const shown = named.out.split(/\r?\n/).map(line => line.trim()).find(line => line !== '') ?? 'no name';
-    check('dc- test phone', phone, phone ? '' : shown);
-    if (!phone) return;
-    if (releaseSigned) {
-      // The copy already on the test phone was signed with the emulator-only key, so the first
-      // install is refused. Remove that copy once, here only, and install the release APK again.
-      // phone.ts itself never uninstalls.
-      const version = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
-      const opts = { apk: releaseApk, expectId: APP_ID, serial: SERIAL, version, pinnedCert: RELEASE_CERT_SHA256, secondCopy: existsSync(SECOND_COPY) };
-      let out = installOnPhone(phoneExec(), opts);
-      if (!out.ok && /different key/.test(out.why)) {
-        adb(['-s', SERIAL, 'uninstall', APP_ID]);
-        out = installOnPhone(phoneExec(), opts);
-      }
-      check('installed', out.ok, out.ok ? '' : out.why);
-    } else {
-      // A reinstall keeps the old reminder channel, so remove the app first, and only on a dc- phone.
-      adb(['-s', SERIAL, 'uninstall', APP_ID]);   // not installed yet is a normal result
-      check('installed', adb(['-s', SERIAL, 'install', '-r', SIGNED], 300_000).status === 0);
-    }
-
-    // 4: open it
-    check('started', adb(['-s', SERIAL, 'shell', 'am', 'start', '-W', '-n', `${APP_ID}/${ACTIVITY}`], 120_000).status === 0);
-
-    // 5: the first screen, read from the accessibility tree (removed at once) until its title is drawn;
-    // a software-drawn emulator takes 10-20 s to draw it, so a fixed wait is not enough
-    const opened = Date.now();
-    let loaded = false;
-    while (!loaded && Date.now() - opened < TITLE_WAIT_MS) {
-      // Drop a dump left by a killed run before reading. A failed dump must not count as this page.
-      adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
-      const dump = adb(['-s', SERIAL, 'shell', 'uiautomator', 'dump', UI_DUMP]);
-      const read = adb(['-s', SERIAL, 'shell', 'cat', UI_DUMP]);
-      loaded = dumpWroteFile(dump.status, dump.out, read.status) && pageLoaded(read.out, FIRST_SCREEN_TITLE);
-      adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
-      if (!loaded) await sleep(3_000);
-    }
-    const took = `${((Date.now() - opened) / 1000).toFixed(0)} s`;
-    check('first screen loaded from https://localhost (title matched)', loaded, loaded ? took : `not within ${took}`);
-
-    // Only when a phone was named. The default run keeps the same lines as before.
-    if (checkEdge) {
-      adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
-      const dump = adb(['-s', SERIAL, 'shell', 'uiautomator', 'dump', UI_DUMP]);
-      const read = adb(['-s', SERIAL, 'shell', 'cat', UI_DUMP]);
-      const bar = statusBarHeight(adb(['-s', SERIAL, 'shell', 'dumpsys', 'window', 'windows']).out);
-      const wrote = dumpWroteFile(dump.status, dump.out, read.status);
-      const clears = wrote && bar !== undefined && titleClearsStatusBar(read.out, bar);
-      check('title clears the status bar', clears, bar === undefined ? 'no status bar height' : `bar ${bar}`);
-      adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
-    }
-
-    // 6: the window
-    check('window is secure', windowIsSecure(adb(['-s', SERIAL, 'shell', 'dumpsys', 'window', 'windows']).out));
-
-    // 7: the reminder channel
-    const channel = channelProblems(adb(['-s', SERIAL, 'shell', 'dumpsys', 'notification', '--noredact']).out);
-    check('reminder channel is silent, badge-free and private', channel.length === 0, channel.join('; '));
-
-    // 8: alive, and nothing logged under the app's or Capacitor's tags
-    check('app is alive', /^\d+/.test(adb(['-s', SERIAL, 'shell', 'pidof', APP_ID]).out.trim()));
-    const logged = adb(['-s', SERIAL, 'logcat', '-d', '-s', 'DailyCommit:V', 'Capacitor:V', 'Capacitor/Console:V']).out
-      .split(/\r?\n/).filter(l => l.trim() !== '' && !l.startsWith('---------'));
-    check('nothing logged', logged.length === 0, logged.length ? `${logged.length} line(s)` : '');
+    await smokeSteps({ releaseApk, releaseSigned, checkEdge }, check);
   };
   try {
     await onPhone();
@@ -290,6 +225,84 @@ async function main(args: readonly string[]): Promise<number> {
   }
   say(failed ? `smoke: ${failed} FAIL` : 'smoke: every check PASS');
   return finish(lines, failed ? 1 : 0);
+}
+
+/** What the smoke steps need: the APK, whether it is already signed with the app's key, and whether to check the title's edge. */
+export interface SmokeOptions { readonly releaseApk: string; readonly releaseSigned: boolean; readonly checkEdge: boolean }
+
+/**
+ * The smoke's steps on a dc- test phone that is already booted: the install, the start, the first screen,
+ * the secure window, the reminder channel, alive, nothing logged. One check call per step. The socket
+ * checks (checks/sockets.ts, Task 4.4) run these same steps as their "sync off" run.
+ */
+export async function smokeSteps(o: SmokeOptions, check: (name: string, ok: boolean, detail?: string) => void): Promise<void> {
+  const { releaseApk, releaseSigned, checkEdge } = o;
+  const named = adb(['-s', SERIAL, 'emu', 'avd', 'name']);
+  const phone = named.status === 0 && isDcTestPhone(named.out);
+  const shown = named.out.split(/\r?\n/).map(line => line.trim()).find(line => line !== '') ?? 'no name';
+  check('dc- test phone', phone, phone ? '' : shown);
+  if (!phone) return;
+  if (releaseSigned) {
+    // The copy already on the test phone was signed with the emulator-only key, so the first
+    // install is refused. Remove that copy once, here only, and install the release APK again.
+    // phone.ts itself never uninstalls.
+    const version = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+    const opts = { apk: releaseApk, expectId: APP_ID, serial: SERIAL, version, pinnedCert: RELEASE_CERT_SHA256, secondCopy: existsSync(SECOND_COPY) };
+    let out = installOnPhone(phoneExec(), opts);
+    if (!out.ok && /different key/.test(out.why)) {
+      adb(['-s', SERIAL, 'uninstall', APP_ID]);
+      out = installOnPhone(phoneExec(), opts);
+    }
+    check('installed', out.ok, out.ok ? '' : out.why);
+  } else {
+    // A reinstall keeps the old reminder channel, so remove the app first, and only on a dc- phone.
+    adb(['-s', SERIAL, 'uninstall', APP_ID]);   // not installed yet is a normal result
+    check('installed', adb(['-s', SERIAL, 'install', '-r', SIGNED], 300_000).status === 0);
+  }
+
+  // 4: open it
+  check('started', adb(['-s', SERIAL, 'shell', 'am', 'start', '-W', '-n', `${APP_ID}/${ACTIVITY}`], 120_000).status === 0);
+
+  // 5: the first screen, read from the accessibility tree (removed at once) until its title is drawn;
+  // a software-drawn emulator takes 10-20 s to draw it, so a fixed wait is not enough
+  const opened = Date.now();
+  let loaded = false;
+  while (!loaded && Date.now() - opened < TITLE_WAIT_MS) {
+    // Drop a dump left by a killed run before reading. A failed dump must not count as this page.
+    adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
+    const dump = adb(['-s', SERIAL, 'shell', 'uiautomator', 'dump', UI_DUMP]);
+    const read = adb(['-s', SERIAL, 'shell', 'cat', UI_DUMP]);
+    loaded = dumpWroteFile(dump.status, dump.out, read.status) && pageLoaded(read.out, FIRST_SCREEN_TITLE);
+    adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
+    if (!loaded) await sleep(3_000);
+  }
+  const took = `${((Date.now() - opened) / 1000).toFixed(0)} s`;
+  check('first screen loaded from https://localhost (title matched)', loaded, loaded ? took : `not within ${took}`);
+
+  // Only when a phone was named. The default run keeps the same lines as before.
+  if (checkEdge) {
+    adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
+    const dump = adb(['-s', SERIAL, 'shell', 'uiautomator', 'dump', UI_DUMP]);
+    const read = adb(['-s', SERIAL, 'shell', 'cat', UI_DUMP]);
+    const bar = statusBarHeight(adb(['-s', SERIAL, 'shell', 'dumpsys', 'window', 'windows']).out);
+    const wrote = dumpWroteFile(dump.status, dump.out, read.status);
+    const clears = wrote && bar !== undefined && titleClearsStatusBar(read.out, bar);
+    check('title clears the status bar', clears, bar === undefined ? 'no status bar height' : `bar ${bar}`);
+    adb(['-s', SERIAL, 'shell', 'rm', '-f', UI_DUMP]);
+  }
+
+  // 6: the window
+  check('window is secure', windowIsSecure(adb(['-s', SERIAL, 'shell', 'dumpsys', 'window', 'windows']).out));
+
+  // 7: the reminder channel
+  const channel = channelProblems(adb(['-s', SERIAL, 'shell', 'dumpsys', 'notification', '--noredact']).out);
+  check('reminder channel is silent, badge-free and private', channel.length === 0, channel.join('; '));
+
+  // 8: alive, and nothing logged under the app's or Capacitor's tags
+  check('app is alive', /^\d+/.test(adb(['-s', SERIAL, 'shell', 'pidof', APP_ID]).out.trim()));
+  const logged = adb(['-s', SERIAL, 'logcat', '-d', '-s', 'DailyCommit:V', 'Capacitor:V', 'Capacitor/Console:V']).out
+    .split(/\r?\n/).filter(l => l.trim() !== '' && !l.startsWith('---------'));
+  check('nothing logged', logged.length === 0, logged.length ? `${logged.length} line(s)` : '');
 }
 
 function finish(lines: readonly string[], code: number): number {

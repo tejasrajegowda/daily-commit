@@ -128,8 +128,8 @@ function listed(timeoutMs?: number): boolean {
 }
 
 /** Starts it behind the memory gate ('emulator') and waits for sys.boot_completed and a real home screen (5 minutes at most). */
-export async function startEmulator(avd: string = AVD): Promise<boolean> {
-  const args = emulatorArgs(avd);
+export async function startEmulator(avd: string = AVD, opts: { readonly window?: boolean } = {}): Promise<boolean> {
+  const args = emulatorArgs(avd, opts);
   if (!(await waitForRoom('emulator'))) return false;
   const { emulator, env } = tools();
   // The emulator's own output goes to an ignored log, so a boot that stalls can be read afterwards.
@@ -254,11 +254,14 @@ async function stopEmulatorOnce(): Promise<boolean> {
   return false;
 }
 
-/** The emulator's arguments: its own port, no snapshot, no window, a software GPU, 3 GB. Only a dc- test phone. */
-export function emulatorArgs(avd: string): string[] {
+/**
+ * The emulator's arguments: its own port, no snapshot, no window, a software GPU, 3 GB. Only a dc- test phone.
+ * `window` shows it, for a step the owner does by hand on it (the socket checks' one consent tap).
+ */
+export function emulatorArgs(avd: string, opts: { readonly window?: boolean } = {}): string[] {
   if (!avd.startsWith('dc-')) throw new Error('emulator: only a dc- test phone may be started');
   return ['-avd', avd, '-port', String(PORT), '-memory', '3072', '-no-snapshot',
-    '-no-boot-anim', '-no-audio', '-no-window', '-gpu', 'swiftshader_indirect'];
+    '-no-boot-anim', '-no-audio', ...(opts.window === true ? [] : ['-no-window']), '-gpu', 'swiftshader_indirect'];
 }
 
 if (import.meta.main) {

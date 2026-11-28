@@ -1,4 +1,5 @@
-// Task 8a and 8b on the test phone. One process holds the emulator for the whole run.
+// Task 8a and 8b on the test phone, and the socket checks (Task 4.4, socketRuns.ts). One process holds the
+// emulator for the whole run.
 // adb is only ever aimed at emulator-5556.
 import { APP_ID, dataDir } from '../appId.ts';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -13,6 +14,7 @@ import { isDcTestPhone } from '../smoke.ts';
 import { checksA, Platform, type RunCtx } from './a.ts';
 import { checksB, loadTransport, putTransportBack, type BCtx } from './b.ts';
 import { seed, SEED_CANARIES, type Seed } from './seed.ts';
+import { runSockets } from './socketRuns.ts';
 
 const NAMES = ['A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8', 'A9', 'A10', 'A11', 'A12', 'A13', 'A14', 'A15', 'A16', 'A17', 'A18', 'A19'] as const;
 const BNAMES = ['B0', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8'] as const;
@@ -289,8 +291,9 @@ async function main(): Promise<number> {
     return 2;
   }
   if (argv[0] === '8b') return run8b(argv.slice(1));
+  if (argv[0] === 'sockets') return runSockets(argv.slice(1));
   if (argv[0] !== '8a') {
-    console.log('usage: node scripts/android/checks/run.ts 8a [--from A0] | 8b [--from B0]');
+    console.log('usage: node scripts/android/checks/run.ts 8a [--from A0] | 8b [--from B0] | sockets');
     return 2;
   }
   const rest = argv.slice(1);
