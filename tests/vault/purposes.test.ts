@@ -9,6 +9,7 @@ import { DEVKEYS_INFO } from '../../src/sync/keys/deviceKeys.ts';
 import { CERT_CONTEXT } from '../../src/sync/keys/cert.ts';
 import { ANSWER_CONTEXT, CODE_CONTEXT, COMMIT_CONTEXT, ID_CONTEXT, JOIN_INFO } from '../../src/sync/keys/join.ts';
 import { VAULT_TAG_CONTEXT } from '../../src/sync/format/names.ts';
+import { VAULT_FILE_INFO } from '../../src/sync/format/vaultFile.ts';
 
 // Every key-derivation purpose and domain-separation context in one list (0.3.0 ask A9), so a new one can't take a
 // string already in use, and two are kept for the calendar (event ids and the sealed event marker) before anything
@@ -23,7 +24,7 @@ test('A9: every purpose and reserved context is distinct, and none is used twice
     assert.match(s, /^dc\/[a-z0-9/]+\|?$/, s);
     assert.match(s, /\/v\d+(\/|\||$)/, `${s} names its version`);
   }
-  assert.deepEqual(Object.values(RESERVED).sort(), ['dc/calid/v1', 'dc/calmark/v1', 'dc/refresh/v1', 'dc/vaultfile/v1']);
+  assert.deepEqual(Object.values(RESERVED).sort(), ['dc/calid/v1', 'dc/calmark/v1', 'dc/refresh/v1']);
 });
 
 test('A9: the modules take their contexts from the list', () => {
@@ -37,6 +38,7 @@ test('A9: the modules take their contexts from the list', () => {
   assert.equal(ID_CONTEXT, PURPOSES.joinId);
   assert.equal(ANSWER_CONTEXT, PURPOSES.joinAnswer);
   assert.equal(VAULT_TAG_CONTEXT, PURPOSES.vaultTag);
+  assert.equal(VAULT_FILE_INFO, PURPOSES.vaultFile);
 });
 
 /** Every `dc/...` string literal in a source tree, by file. */

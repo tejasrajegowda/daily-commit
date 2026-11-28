@@ -33,12 +33,12 @@ export const PURPOSES = {
   joinProbe: 'dc/join/v1/probe',
   /** HKDF info: the device's own unlock code key, derived in the Java plugin (VaultCore.java) */
   ownCode: 'dc/owncode/v1',
+  /** HKDF info: the key that seals the vault row in the vault file, from the master key (sync/format/vaultFile.ts) */
+  vaultFile: 'dc/vaultfile/v1',
 } as const;
 
 /** Kept for work to come: nothing else may use these. */
 export const RESERVED = {
-  /** the vault file in the sync folder (joining by passphrase from the folder alone) */
-  vaultFile: 'dc/vaultfile/v1',
   /** the desktop app's sign-in refresh token, inside its wrap */
   refresh: 'dc/refresh/v1',
   /** calendar event ids made from the app's own ids */
