@@ -105,7 +105,7 @@ export async function importMaster(raw: Uint8Array<ArrayBuffer>): Promise<{ read
 
 /** A key wrapped under the master key, unwrapped into a key that can't be read back out. */
 async function unwrapUnder(master: CryptoKey, kid: string, id: string, wrap: Envelope, format: 'raw' | 'pkcs8',
-  alg: AlgorithmIdentifier | EcKeyImportParams, uses: readonly KeyUsage[]): Promise<CryptoKey> {
+  alg: AlgorithmIdentifier | EcKeyImportParams, uses: readonly KeyUsage[], extractable = false): Promise<CryptoKey> {
   if (typeof wrap.v !== 'number' || wrap.v < ENVELOPE_V || !Number.isInteger(wrap.v)) throw new CipherError('damaged');
   if (wrap.v > ENVELOPE_V) throw new CipherError('newer-app');
   if (wrap.k !== kid) throw new CipherError('other-vault');
@@ -113,7 +113,7 @@ async function unwrapUnder(master: CryptoKey, kid: string, id: string, wrap: Env
   const iv = stored(wrap.iv), ct = stored(wrap.ct);
   try {
     return await crypto.subtle.unwrapKey(format, ct, master, { name: 'AES-GCM', iv, additionalData: dkAad(wrap.v, id, kid) },
-      alg, false, [...uses]);
+      alg, extractable, [...uses]);
   } catch {
     throw new CipherError('damaged');
   }
@@ -166,6 +166,28 @@ export async function openDataKeys(master: CryptoKey, vault: Pick<StoredVault, '
     openDataKey(master, vault.kid, vault.keys.r.id, vault.keys.r.wrap),
   ]);
   return { w, r };
+}
+
+/** W, R and every version of S as raw bytes, for a join answer only (design §3.4). */
+export interface RawVaultKeys {
+  readonly w: Uint8Array<ArrayBuffer>;
+  readonly r: Uint8Array<ArrayBuffer>;
+  readonly s: readonly { readonly id: string; readonly madeAt: number; readonly key: Uint8Array<ArrayBuffer> }[];
+}
+
+/**
+ * The raw bytes of W, R and every S version, unwrapped under the master key into keys that can be
+ * read out only inside this call. It exists for one purpose: an approving device sealing them into
+ * a join answer, after the master key was opened again for that approval. The caller zero-fills
+ * every byte as soon as the answer is sealed. A master key from another vault fails as damaged.
+ */
+export async function exportVaultKeys(master: CryptoKey, vault: Pick<StoredVault, 'kid' | 'keys'>): Promise<RawVaultKeys> {
+  const raw = async (id: string, wrap: Envelope): Promise<Uint8Array<ArrayBuffer>> =>
+    new Uint8Array(await crypto.subtle.exportKey('raw', await unwrapUnder(master, vault.kid, id, wrap, 'raw', 'AES-GCM', ['encrypt', 'decrypt'], true)));
+  const versions = vault.keys.s ?? [];
+  const [w, r, ...s] = await Promise.all([raw(vault.keys.w.id, vault.keys.w.wrap), raw(vault.keys.r.id, vault.keys.r.wrap), ...versions.map(v => raw(v.id, v.wrap))]);
+  if (!w || !r) throw new CipherError('damaged');
+  return { w, r, s: versions.map((v, i) => ({ id: v.id, madeAt: v.made_at, key: s[i] ?? new Uint8Array(0) })) };
 }
 
 /** The backup key: HKDF-SHA256 over the master key, empty salt, info dc/backup/v1. */
