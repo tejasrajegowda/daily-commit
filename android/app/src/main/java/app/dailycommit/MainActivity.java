@@ -6,6 +6,7 @@ import app.dailycommit.shell.PageWalls;
 import app.dailycommit.shell.RefusingCookies;
 import app.dailycommit.shell.RefusingHttp;
 import app.dailycommit.shell.ShellPlugin;
+import app.dailycommit.sync.DriveSync;
 import app.dailycommit.vault.VaultPlugin;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.CapConfig;
@@ -30,6 +31,8 @@ public class MainActivity extends BridgeActivity {
         // bridge registers its built-ins first and these after them, so these are what the page reaches.
         registerPlugin(RefusingHttp.class);
         registerPlugin(RefusingCookies.class);
+        // The one native door to the internet: Google's Drive host only, sealed bytes only.
+        registerPlugin(DriveSync.class);
         super.onCreate(savedInstanceState);
         // The bridge is built and its first page asked for but not yet loaded: the walls go up now.
         PageWalls.apply(bridge);

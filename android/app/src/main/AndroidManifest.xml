@@ -9,7 +9,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The phone's own fingerprint or PIN prompt. Granted at install. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-    <!-- No INTERNET: the app's pages load from https://localhost without it, and the APK check refuses it. -->
+    <!-- The internet, for one purpose only: DriveSync, the app's one native door to Google's Drive host
+         (sync, off until the user turns it on). The page itself gets no network (the walls in shell/). -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Only backup/latest.dcbak, the locked snapshot, is ever backed up (res/xml/data_extraction_rules.xml).
          There are no rules for Android 11 and older: the app needs Android 13. -->
@@ -21,6 +23,7 @@
         android:label="${appLabel}"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/AppTheme">
 
         <activity
@@ -35,5 +38,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Play services' sign-in library brings an exported service for its older sign-in, which the app
+             doesn't use (it asks AuthorizationClient). No exported service of ours stays in the APK. -->
+        <service
+            android:name="com.google.android.gms.auth.api.signin.RevocationBoundService"
+            tools:node="remove" />
     </application>
 </manifest>

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 const JAVA = join(import.meta.dirname, '..', '..', 'android', 'app', 'src', 'main', 'java', 'app', 'dailycommit');
 const read = (f: string) => readFileSync(join(JAVA, f), 'utf8');
-export const PLAIN = ['vault/VaultCore.java', 'vault/KeyStoreLike.java', 'vault/CopyFile.java', 'vault/Hkdf.java', 'vault/Codec.java', 'shell/HandOff.java', 'shell/LockWatch.java', 'shell/ShellFiles.java'];
+export const PLAIN = ['vault/VaultCore.java', 'vault/KeyStoreLike.java', 'vault/CopyFile.java', 'vault/Hkdf.java', 'vault/Codec.java', 'shell/HandOff.java', 'shell/LockWatch.java', 'shell/ShellFiles.java', 'sync/DriveCore.java', 'sync/DriveJson.java', 'sync/DriveHttp.java'];
 export const VAULT = [...PLAIN.filter(f => f.startsWith('vault/')), 'vault/AndroidKeys.java', 'vault/VaultPlugin.java'];
 
 test('the native cores are plain Java, so the JVM tests run them as they are', () => {
@@ -225,4 +225,61 @@ test('the refusing stubs answer every call with a refusal and put nothing on the
     for (const m of methods) assert.equal(liveLines(m[2] ?? '').trim(), 'call.reject(PageWalls.REFUSED);', `${f} ${m[1]}`);
     assert.doesNotMatch(src, /addJavascriptInterface|CookieHandler|java\.net|HttpURLConnection/, f);
   }
+});
+
+// DriveSync (Task 4.2): the app's one native door to the internet.
+const SYNC = ['sync/DriveCore.java', 'sync/DriveJson.java', 'sync/DriveHttp.java', 'sync/DriveSync.java'];
+
+test('nothing in sync/ writes anything out: no log, no print, no stack trace', () => {
+  for (const f of SYNC) assert.doesNotMatch(read(f), /\bLog\.|System\.(out|err)|printStackTrace/, f);
+});
+
+test('in sync/, only DriveHttp reaches the network packages, and DriveCore builds every URL from the one host', () => {
+  for (const f of SYNC) {
+    const src = liveLines(read(f));
+    const net = /^import\s+(java\.net|javax\.net|okhttp3?|com\.squareup)\./m;
+    if (f === 'sync/DriveHttp.java') assert.match(src, net, f);
+    else assert.doesNotMatch(src, net, f);
+    if (f !== 'sync/DriveHttp.java') assert.doesNotMatch(src, /HttpURLConnection|HttpsURLConnection|Socket|URLConnection/, f);
+  }
+  // block comments and whole-line comments out; a "//" inside a string stays
+  const core = read('sync/DriveCore.java').replace(/\/\*[\s\S]*?\*\//g, '').split('\n').filter(l => !l.trim().startsWith('//')).join('\n');
+  assert.equal([...core.matchAll(/"https:\/\/"/g)].length, 1);
+  assert.match(core, /new StringBuilder\("https:\/\/"\)\.append\(HOST\)\.append\(path\)/);
+  const http = liveLines(read('sync/DriveHttp.java'));
+  assert.match(http, /c\.setInstanceFollowRedirects\(false\);/);
+  assert.match(http, /if \(CookieHandler\.getDefault\(\) != null\) throw new IllegalStateException/);
+  assert.doesNotMatch(http, /CookieHandler\.setDefault|CookieManager/);
+});
+
+test('DriveSync is registered before the bridge is built', () => {
+  const src = read('MainActivity.java');
+  const register = src.indexOf('registerPlugin(DriveSync.class)');
+  assert.ok(register > 0 && register < src.indexOf('super.onCreate('));
+});
+
+test('DriveSync answers exactly the calls the transport needs', () => {
+  const src = read('sync/DriveSync.java');
+  const methods = [...src.matchAll(/@PluginMethod\s+public void (\w+)\(PluginCall/g)].map(m => m[1]).sort();
+  assert.deepEqual(methods, ['authorize', 'create', 'forget', 'generateIds', 'list', 'read', 'remove', 'update']);
+  assert.match(src, /@CapacitorPlugin\(name = "DriveSync"\)/);
+});
+
+test('DriveSync asks for exactly the checked grant: the given account, earlier grants opted out, never a prompt or a revoke', () => {
+  const src = liveLines(read('sync/DriveSync.java'));
+  assert.match(src, /DriveCore\.Grant asked = DriveCore\.Grant\.of\(/);
+  assert.match(src, /\.setOptOutIncludingGrantedScopes\(g\.optOutIncludingGrantedScopes\)/);
+  assert.match(src, /if \(g\.account != null\) b\.setAccount\(new Account\(g\.account, "com\.google"\)\);/);
+  assert.match(src, /for \(String s : g\.scopes\) scopes\.add\(new Scope\(s\)\);/);
+  assert.equal([...src.matchAll(/new Scope\(/g)].length, 1);
+  assert.doesNotMatch(src, /setPrompt|revoke|Revoke|requestOfflineAccess|GoogleSignIn\.getClient|signOut/);
+});
+
+test('Google\'s consent screen is a hand-off our code started, and the mark ends when it answers', () => {
+  const src = liveLines(read('sync/DriveSync.java'));
+  const launch = src.indexOf('consent.launch(');
+  assert.ok(launch > 0);
+  assert.ok(src.lastIndexOf('HandOff.begin(SystemClock.elapsedRealtime());', launch) > src.lastIndexOf('getActivity().runOnUiThread(', launch));
+  assert.match(methodBody(read('sync/DriveSync.java'), 'private void consented('), /^\s*endHandOff\(\);/);
+  assert.equal([...src.matchAll(/HandOff\.end\(\)/g)].length, 1);
 });

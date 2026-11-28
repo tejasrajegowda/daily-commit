@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cleartext is off for every domain, and only the system's trusted roots count (never one a user added).
+  The one host the app contacts, www.googleapis.com (DriveSync), is pinned to Google's own roots: the
+  SHA-256 of the public key (SPKI) of GTS Root R1, R2, R3, R4 and GlobalSign Root CA - R4, as published
+  at https://pki.goog/repository/ (taken 2026-11-28). Pinning roots, not a certificate, survives Google
+  rotating its certificates. The pins expire one year after they were taken: after that Android checks
+  the host the ordinary way instead of refusing it, so an app left un-updated is never locked out.
+  tests/android/networkConfig.test.ts reads this file.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">www.googleapis.com</domain>
+        <pin-set expiration="2027-11-28">
+            <!-- GTS Root R1 -->
+            <pin digest="SHA-256">hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=</pin>
+            <!-- GTS Root R2 -->
+            <pin digest="SHA-256">Vfd95BwDeSQo+NUYxVEEIlvkOlWY2SalKK1lPhzOx78=</pin>
+            <!-- GTS Root R3 -->
+            <pin digest="SHA-256">QXnt2YHvdHR3tJYmQIr0Paosp6t/nggsEGD4QJZ3Q0g=</pin>
+            <!-- GTS Root R4 -->
+            <pin digest="SHA-256">mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=</pin>
+            <!-- GlobalSign Root CA - R4 -->
+            <pin digest="SHA-256">CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=</pin>
+        </pin-set>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>
