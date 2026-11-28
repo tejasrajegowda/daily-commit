@@ -10,6 +10,7 @@ import type { Unopened } from '../../vault/vault.ts';
 import type { Hlc } from '../merge/hlc.ts';
 import { readCertFile } from '../format/certFile.ts';
 import { fileName, isNameId, newNameId, parseName, vaultTag, type ParsedName } from '../format/names.ts';
+import { isRemoved, mergeRemoved, readRemovedFile, type RemovedEntry } from '../format/removed.ts';
 import { FileRefused } from '../format/sealed.ts';
 import { newestVaultFile, readVaultFile, type ReadVaultFile, type VaultFileHeader } from '../format/vaultFile.ts';
 import { currentCerts, signCert, verifyCert, type Certificate, type SignedBlob } from './cert.ts';
@@ -33,7 +34,13 @@ import { openSyncKeys, syncIsOn, type SyncKeys } from './syncKeys.ts';
 //
 // Limits, said plainly: no other device vouches for what the folder holds, so there is no seen vector to
 // hold the folder to (a joiner by approval gets the approver's, R2-19); the joiner starts with what it
-// had (a re-join's own seen) or nothing. The removed list is Task 3.5's: until it exists none is read.
+// had (a re-join's own seen) or nothing.
+//
+// The removed lists in the folder are read under S, each checked against VK (one that fails is left out), and joined
+// with what a re-joining record kept: a removed device never re-joins under its old id (a removed full device that
+// still knows the passphrase can join as a new device: the passphrase is the root of trust, by design). Removed
+// devices' certificates are kept among the certificates handed on: their lines still arrive, through relays, and are
+// judged by those certificates up to their watermarks (§3.5, §3.6).
 
 /** The Drive folder as a joiner sees it: every file name, and a file's bytes by name. */
 export interface FolderView {
@@ -62,6 +69,7 @@ export const OTHER_VAULT = 'the folder\'s vault is not this device\'s vault';
 export const STALE = 'the folder\'s vault row is older than this device\'s';
 export const WORDS_OFF_DEVICE = 'a device without words joins only by approval';
 export const IDENTITY = 'another device holds this name id';
+export const REMOVED_DEVICE = 'this device was removed: it can join again only as a new device';
 
 interface Candidate {
   readonly name: ParsedName;
@@ -122,6 +130,19 @@ async function vaultFiles(folder: FolderView, names: readonly ParsedName[]): Pro
     }
   }
   return { files, newer };
+}
+
+/** The removed lists of this vault in the folder, each checked against VK; any that fails is left out. */
+async function removedLists(folder: FolderView, names: readonly ParsedName[], tag: string, sync: SyncKeys): Promise<{ entries: RemovedEntry[]; blob: SignedBlob }[]> {
+  const out: { entries: RemovedEntry[]; blob: SignedBlob }[] = [];
+  for (const p of names) {
+    if (p.kind !== 'removed' || p.tag !== tag) continue;
+    const bytes = await folder.read(fileName(p));
+    if (!bytes) continue;
+    const read = await readRemovedFile(bytes, { tag, s: sync, vkPub: sync.vkPub });
+    if ('entries' in read) out.push(read);
+  }
+  return out;
 }
 
 /** The certificates of this vault in the folder, each checked against VK; any that fails is left out. */
@@ -215,6 +236,10 @@ async function finish(folder: FolderView, names: readonly ParsedName[], c: Candi
   const nameId = rejoin && local ? local.nameId : newNameId(random);
   if (deviceId === '' || !isNameId(nameId)) throw new TypeError('passphrase join: a malformed device id or name id');
 
+  const folderRemoved = await removedLists(folder, names, tag, sync);
+  const removedEntries = mergeRemoved(rejoin ? local?.removed ?? [] : [], ...folderRemoved.map(f => f.entries));
+  if (isRemoved(removedEntries, { device: deviceId, nameId })) return invalid(REMOVED_DEVICE);
+
   const found = await folderCerts(folder, names, tag, sync, row.vault_id);
   if (found.some(f => (f.cert.nameId === nameId) !== (f.cert.device === deviceId))) return invalid(IDENTITY);
   const prior = currentCerts(found.map(f => f.cert)).get(deviceId);
@@ -237,7 +262,8 @@ async function finish(folder: FolderView, names: readonly ParsedName[], c: Candi
     kind: 'Saved',
     value: {
       rejoin, vaultId: row.vault_id, origin: row.sync_origin, deviceId, nameId, wordsOn: true, vaultRow: row,
-      vkPub: sync.vkPub, device: made.keys, cert: back, certBlob, certs, certBlobs, removed: [],
+      vkPub: sync.vkPub, device: made.keys, cert: back, certBlob, certs, certBlobs,
+      removed: folderRemoved.map(f => f.blob), removedEntries,
       seen: rejoin && local ? { ...local.seen } : {}, atRest: { kind: 'full', master: raw, devkeys },
       wraps: c.read.header.wraps, wrapsAt: { t: c.read.header.at[0], c: c.read.header.at[1] },
     },

@@ -64,9 +64,10 @@ export const MAX_INFLATED = 16 * 1024 * 1024;
  * digest instead. A certificate file isn't signed as a file: its content is the certificate as VK
  * signed it (cert.ts), and that signature is what a reader trusts. A words-off device holds no VK,
  * yet uploads its own certificate file, and a file signature by the device's own key would need the
- * certificate to check it.
+ * certificate to check it. The removed list is the same (Task 3.5): its content is the list as VK
+ * signed it (removed.ts), one signature that also travels in join answers and is kept on the device.
  */
-export const SIGNED_KINDS: ReadonlySet<SealedKind> = new Set<SealedKind>(['manifest', 'removed', 'skey']);
+export const SIGNED_KINDS: ReadonlySet<SealedKind> = new Set<SealedKind>(['manifest', 'skey']);
 
 const SIG = { name: 'ECDSA', hash: 'SHA-256' } as const;
 type Need = 'required' | 'optional' | 'absent';

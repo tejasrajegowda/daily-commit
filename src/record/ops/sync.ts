@@ -1,3 +1,7 @@
+import { isRemovedEntry, mergeRemoved, type OriginLine, type RemovedEntry } from '../../sync/format/removed.ts';
+import { LineError, stampOf } from '../../sync/merge/lineV2.ts';
+import { openLine } from '../changes.ts';
+import type { RecordCore } from '../core.ts';
 import type { RecordDb } from '../db.ts';
 import type { DeviceRow } from '../rows.ts';
 
@@ -121,4 +125,73 @@ export function takeFileNumbers(db: RecordDb, kind: FileCounter, count = 1): Pro
 /** Takes the sequence for this device's next manifest: 1 first, then always higher (readers refuse a lower one, F20). */
 export function takeManifestSeq(db: RecordDb): Promise<number> {
   return take(db, COUNTERS.manifest, 1, Number.MAX_SAFE_INTEGER);
+}
+
+// ---- the removed list, kept on the device (design §3.5, R2-19) ----
+// Every device keeps the removed list it knows in the device row `sync_removed`, and only ever adds to it: deleting
+// the file in Drive, or a folder holding an older list, changes nothing here. Only entries already checked against
+// VK are kept (the caller runs them through unionRemoved first).
+
+const REMOVED = 'removed';
+
+/** The removed list kept on this device: none when there is none (or it was kept under another vault). Throws if it won't read. */
+export async function readRemoved(db: RecordDb): Promise<RemovedEntry[]> {
+  const value = await readSync(db, REMOVED);
+  if (value === undefined) return [];
+  let parsed: unknown;
+  try {
+    parsed = typeof value === 'string' ? JSON.parse(value) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  // a list that won't read is never taken as empty: that would let a removed device's files be read again
+  if (!Array.isArray(parsed) || !parsed.every(isRemovedEntry)) throw new Error('the removed list kept on this device does not read');
+  return mergeRemoved(parsed);
+}
+
+/**
+ * Adds entries (already checked against VK) to the removed list kept on this device, in one transaction, and returns
+ * the whole list. It only grows: an entry already kept keeps the larger watermarks and the later removal.
+ */
+export function keepRemoved(db: RecordDb, entries: readonly RemovedEntry[]): Promise<RemovedEntry[]> {
+  return db.transaction('rw', db.vault, db.device, async () => {
+    const vault = await db.vault.get('main');
+    if (!vault) throw new Error('no vault to bind a sync row to');
+    const all = mergeRemoved(await readRemoved(db), entries);
+    await db.device.put(syncRow(vault.vault_id, REMOVED, JSON.stringify(all)));
+    return all;
+  });
+}
+
+/**
+ * The lines this device holds whose origin is one of `devices` (in storing order, as they travel: no storing
+ * sequence), each with its origin and clock time, and the refs it holds a wipe for: what a removal relays
+ * (sync/keys/removal.ts). Opens every line, so it needs the record open, with the words key (a full device). A line
+ * that won't open is left out.
+ */
+export async function originLines(core: RecordCore, devices: ReadonlySet<string>): Promise<{ readonly lines: OriginLine[]; readonly wiped: Set<string> }> {
+  const session = core.session;
+  if (!session) throw new Error('the record is locked');
+  const lines: OriginLine[] = [];
+  const wiped = new Set<string>();
+  for (const stored of await core.db.changes.orderBy('seq').toArray()) {
+    const { seq: _seq, ...row } = stored;
+    let line;
+    try {
+      line = await openLine(session.cipher, row);
+    } catch {
+      continue;
+    }
+    if (line.kind === 'wiped' && line.ref !== undefined) wiped.add(line.ref);
+    if (!devices.has(line.device)) continue;
+    let t: number;
+    try {
+      t = stampOf(line).at.t;
+    } catch (e) {
+      if (e instanceof LineError) continue;
+      throw e;
+    }
+    lines.push({ row, device: line.device, t });
+  }
+  return { lines, wiped };
 }

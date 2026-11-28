@@ -15,7 +15,8 @@ import {
 import { signCert, verifyCert, type Certificate, type SignedBlob } from '../../src/sync/keys/cert.ts';
 import { deviceKeysHold, devicePublicJwks, makeDeviceKeys, openDeviceKeys } from '../../src/sync/keys/deviceKeys.ts';
 import type { LocalIdentity } from '../../src/sync/keys/joinFlow.ts';
-import { passphraseJoin, type FolderView, type PassphraseJoined } from '../../src/sync/keys/passphraseJoin.ts';
+import { passphraseJoin, REMOVED_DEVICE, type FolderView, type PassphraseJoined } from '../../src/sync/keys/passphraseJoin.ts';
+import { signRemoved, writeRemovedFile, type RemovedEntry } from '../../src/sync/format/removed.ts';
 import { addSyncKey, enableSync, openSyncKeys, type SyncKeys } from '../../src/sync/keys/syncKeys.ts';
 import { counterRandom, GOLDEN_CODE, GOLDEN_MADE, GOLDEN_PASSPHRASE } from '../vault/vectors.ts';
 import { freshVault, goldenVault } from '../vault/helpers.ts';
@@ -385,6 +386,36 @@ test('a re-join by passphrase keeps the device id and name id and takes the next
   assert.equal(fresh.rejoin, false);
   assert.equal(fresh.deviceId, 'device-canary-n');
   assert.notEqual(fresh.nameId, NAME_A);
+});
+
+test('a passphrase join reads the folder\'s removed lists against VK: a removed device never re-joins under its old id, and its certificate is kept (Task 3.5, K10)', async () => {
+  const h = await realHome();
+  const GONE = 'device-canary-gone', NAME_GONE = '0e'.repeat(16);
+  const entry: RemovedEntry = { device: GONE, nameId: NAME_GONE, watermark: 3, lineWatermark: T0, at: [T0 + 5, 0] };
+  const folder = await folderOfA(h);
+  folder.files.set(certName(h.tag, NAME_GONE), await writeCertFile(await certFor(h.vkPriv, h.row.vault_id, GONE, NAME_GONE, true), NAME_GONE, h.tag, h.sync));
+  const listName = fileName({ tag: h.tag, kind: 'removed' });
+  folder.files.set(listName, await writeRemovedFile(await signRemoved([entry], h.vkPriv), h.tag, h.sync));
+  // a new device: it gets the list, and the removed device's certificate stays among those it holds (its relayed lines are judged by it)
+  const fresh = joined(await passphraseJoin(folder, PASS, counterRandom(11_000), fixedIds('device-canary-n')));
+  assert.deepEqual(fresh.removedEntries, [entry]);
+  assert.equal(fresh.removed.length, 1);
+  assert.equal(fresh.certs.get(GONE)?.nameId, NAME_GONE);
+  // the removed device itself, re-joining under its old id: refused, and nothing made
+  const local: LocalIdentity = { vaultId: h.row.vault_id, deviceId: GONE, nameId: NAME_GONE, seen: {}, generation: h.row.generation, vkPub: h.row.keys.v?.pub, wordsOn: true };
+  const before = folder.snapshot();
+  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(11_100), { ...fixedIds(), local }), { kind: 'Invalid', reason: REMOVED_DEVICE });
+  assert.equal(folder.snapshot(), before);
+  // the list gone from the folder: the list its own record kept still refuses it
+  folder.files.delete(listName);
+  assert.deepEqual(await passphraseJoin(folder, PASS, counterRandom(11_200), { ...fixedIds(), local: { ...local, removed: [entry] } }), { kind: 'Invalid', reason: REMOVED_DEVICE });
+  // a list in the folder that VK didn't sign is left out
+  const stranger = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  folder.files.set(listName, await writeRemovedFile(await signRemoved([entry], stranger.privateKey), h.tag, h.sync));
+  const unlisted = joined(await passphraseJoin(folder, PASS, counterRandom(11_300), { ...fixedIds(), local }));
+  assert.deepEqual(unlisted.removedEntries, []);
+  assert.deepEqual(unlisted.removed, []);
+  assert.equal(unlisted.deviceId, GONE);
 });
 
 // ---- adopting wraps ----

@@ -134,3 +134,26 @@ export async function addSyncKey(master: CryptoKey, vault: StoredVault, random: 
   await openSyncKeys(master, next);
   return next;
 }
+
+/**
+ * A version of S made elsewhere (an S′ another full device boxed to this one, design §3.2), wrapped under M beside
+ * the row's own and kept with the time it was made there. The raw bytes are zero-filled. A version the row already
+ * holds by that id gives the row back unchanged. Rejects if sync is off, for a key that isn't 32 bytes or an id that
+ * is W's, R's or VK's, or with a CipherError if M doesn't open the row's keys.
+ */
+export async function addReceivedSyncKey(master: CryptoKey, vault: StoredVault, version: { readonly id: string; readonly madeAt: number; readonly key: Uint8Array<ArrayBuffer> }, random: Random, now: number): Promise<StoredVault> {
+  try {
+    const { s } = syncWraps(vault);
+    if (s.some(x => x.id === version.id)) return vault;
+    if (version.key.length !== KEY_BYTES || typeof version.id !== 'string' || version.id === '' || !Number.isSafeInteger(version.madeAt) || version.madeAt < 0) {
+      throw new TypeError('not a sync key version');
+    }
+    await openSyncKeys(master, vault);
+    const added: StoredSyncKey = { id: version.id, wrap: await wrapSyncKey(master, vault.kid, version.id, version.key.slice(), random), made_at: version.madeAt };
+    const next: StoredVault = { ...vault, generation: vault.generation + 1, keys: { ...vault.keys, s: [...s, added] }, updated_at: now };
+    await openSyncKeys(master, next);
+    return next;
+  } finally {
+    version.key.fill(0);
+  }
+}

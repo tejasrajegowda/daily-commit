@@ -16,6 +16,7 @@ import {
   type ApproverVault, type JoinChannel, type JoinResult, type JoinerState, type LocalIdentity, type MasterDoor,
 } from '../../src/sync/keys/joinFlow.ts';
 import { enableSync, openSyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { signRemoved, type RemovedEntry } from '../../src/sync/format/removed.ts';
 import { counterRandom, GOLDEN_MADE, GOLDEN_PASSPHRASE } from '../vault/vectors.ts';
 import { freshVault, goldenVault } from '../vault/helpers.ts';
 import { FakeChannel, manualClock } from './fakeChannel.ts';
@@ -163,6 +164,67 @@ test('the vault tag is the first 80 bits of SHA-256 over its context and the vau
   assert.notEqual(await vaultTag('vault-b'), expected);
   assert.ok(isNameId(newNameId(counterRandom(5))));
   assert.equal(joinFileName(expected, 'f'.repeat(32), 'req'), `dc1.${expected}.join.${'f'.repeat(32)}.req`);
+});
+
+// ---- the removed list (Task 3.5, K10) ----
+
+const GONE = 'device-canary-gone';
+const GONE_NAME = '0e'.repeat(16);
+const goneEntry = (device = GONE, nameId = GONE_NAME): RemovedEntry => ({ device, nameId, watermark: 3, lineWatermark: T0, at: [T0, 0] });
+
+test('a removed device can\'t come back under its old id: the approver shows no code for it, and approves nothing', async () => {
+  const h = await realHome();
+  const goneCert = await certFor(h.vkPriv, h.row.vault_id, GONE, GONE_NAME, true);
+  const list = await signRemoved([goneEntry()], h.vkPriv);
+  const channel = new FakeChannel(), clock = manualClock(T0);
+  const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local: localOf(h, GONE, GONE_NAME) });
+  const a = approverOn(h, channel, clock.now, { certs: [h.approverCert, goneCert], removed: [list] });
+  await j.start(h.tag);
+  await a.step();
+  await j.step();
+  const s = await a.step();
+  assert.equal(s.kind, 'refused');
+  assert.equal(s.kind === 'refused' && s.reason, 'removed');
+  assert.equal(a.code(), undefined);
+  assert.equal((await a.approve({ wordsOn: true })).kind, 'refused');
+  assert.equal((await channel.list(`dc1.${h.tag}.`)).some(n => n.endsWith('.ans')), false, 'no answer posted');
+  assert.ok((await channel.list(`dc1.${h.tag}.`)).some(n => n.endsWith('.rev')), 'the folder listing is read');
+});
+
+test('a join carries the removed lists VK signed, and only those; the removed device\'s certificate stays among the certificates', async () => {
+  const h = await realHome();
+  const goneCert = await certFor(h.vkPriv, h.row.vault_id, GONE, GONE_NAME, true);
+  const stranger = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const forged = await signRemoved([goneEntry('device-canary-forged', '0f'.repeat(16))], stranger.privateKey);
+  const list = await signRemoved([goneEntry()], h.vkPriv);
+  const channel = new FakeChannel(), clock = manualClock(T0);
+  const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice });
+  const a = approverOn(h, channel, clock.now, { certs: [h.approverCert, goneCert], removed: [forged, list] });
+  const r = await join(j, a, h.tag, true);
+  assert.deepEqual(r.removedEntries, [goneEntry()]);
+  assert.equal(r.removed.length, 1);
+  assert.equal(r.certs.get(GONE)?.nameId, GONE_NAME);
+  wipeJoinResult(r);
+});
+
+test('the new device refuses an answer from a removed approver: on the answer\'s own list, or on the one its record keeps', async () => {
+  const h = await realHome();
+  const selfListed = await signRemoved([goneEntry(APPROVER_DEVICE, APPROVER_NAME)], h.vkPriv);
+  {
+    const channel = new FakeChannel(), clock = manualClock(T0);
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice });
+    const a = approverOn(h, channel, clock.now, { removed: [selfListed] });
+    assert.deepEqual(await tryJoin(j, a, h.tag, true), { kind: 'refused', reason: 'removed' });
+    assert.equal(j.result(), undefined);
+  }
+  {
+    const channel = new FakeChannel(), clock = manualClock(T0);
+    const rejoining = 'device-canary-rejoining', rejoinName = '0d'.repeat(16);
+    const own = await certFor(h.vkPriv, h.row.vault_id, rejoining, rejoinName, true);
+    const j = new Joiner({ channel, clock: clock.now, newDeviceId: nextDevice, local: localOf(h, rejoining, rejoinName, { removed: [goneEntry(APPROVER_DEVICE, APPROVER_NAME)] }) });
+    const a = approverOn(h, channel, clock.now, { certs: [h.approverCert, own] });
+    assert.deepEqual(await tryJoin(j, a, h.tag, true), { kind: 'refused', reason: 'removed' });
+  }
 });
 
 // ---- the happy joins ----

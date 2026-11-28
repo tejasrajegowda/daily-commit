@@ -197,18 +197,22 @@ export interface HeldAuthority {
 /** What a segment's lines are applied under, or why the whole segment is refused. */
 export type SegmentAuthority =
   | Pick<ApplyOptions, 'expect' | 'originOf'>
-  | { readonly refused: 'cert' | 'relay-words-off' };
+  | { readonly refused: 'cert' | 'relay-words-off' | 'removed' };
 
 /**
  * The authority a segment of this kind from this writer (the device id its signed manifest names) carries: an own
  * segment expects only the writer's lines; a relay segment, any certified origin's, each judged by its own current
- * certificate and watermark. Refused whole: a writer holding no certificate ('cert'), and a relay segment whose
- * writer's current certificate is words off ('relay-words-off').
+ * certificate and watermark. Refused whole: a writer holding no certificate ('cert'), a relay segment whose writer's
+ * current certificate is words off ('relay-words-off'), and any segment of a removed writer ('removed'): once a device
+ * is removed its own files are not read at all. Every line of it a remover accepted comes through the remover's relay
+ * segments (Task 3.5), and a removed device that still holds S and its signing key could otherwise sign a manifest at
+ * or below its watermark listing new files, read by any reader that hadn't reached that sequence (a new joiner first).
  */
 export function segmentAuthority(kind: SegmentKind, writer: string, held: HeldAuthority): SegmentAuthority {
   const current = currentCerts(held.certs);
   const author = current.get(writer);
   if (author === undefined) return { refused: 'cert' };
+  if (held.watermarks.has(writer)) return { refused: 'removed' };
   if (kind === 'relay' && !author.wordsOn) return { refused: 'relay-words-off' };
   const originOf: ApplyOptions['originOf'] = device => {
     const cert = current.get(device);

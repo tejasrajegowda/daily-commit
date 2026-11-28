@@ -35,6 +35,10 @@ export const PURPOSES = {
   ownCode: 'dc/owncode/v1',
   /** HKDF info: the key that seals the vault row in the vault file, from the master key (sync/format/vaultFile.ts) */
   vaultFile: 'dc/vaultfile/v1',
+  /** the context the removed list is signed under with the vault signing key (sync/format/removed.ts) */
+  removed: 'dc/removed/v1',
+  /** HKDF info: the key that boxes a new sync key to one remaining device (sync/format/skey.ts) */
+  skey: 'dc/skey/v1',
 } as const;
 
 /** Kept for work to come: nothing else may use these. */

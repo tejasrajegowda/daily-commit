@@ -8,6 +8,7 @@ import { systemRandom, type Random } from '../../vault/random.ts';
 import type { StoredVault } from '../../vault/stored.ts';
 import type { Unopened } from '../../vault/vault.ts';
 import { fileName, isNameId, isVaultTag, newNameId, parseName, vaultTag, type JoinPart } from '../format/names.ts';
+import { isRemoved, mergeRemoved, verifyRemoved, type RemovedEntry } from '../format/removed.ts';
 import { currentCerts, plainP256, signCert, verifyCert, type Certificate, type SignedBlob } from './cert.ts';
 import { devicePublicJwks, makeDeviceKeys, sealDeviceKeys, type DeviceKeys, type DevicePublicJwks } from './deviceKeys.ts';
 import {
@@ -177,6 +178,8 @@ export interface LocalIdentity {
   readonly vkPub?: JsonWebKey;
   /** whether its own certificate said words on, once it had one: a re-join never changes it (§3.3) */
   readonly wordsOn?: boolean;
+  /** the removed list its record keeps (sync_removed): a re-join never takes an answer from a removed approver */
+  readonly removed?: readonly RemovedEntry[];
 }
 
 export interface JoinerDeps {
@@ -201,6 +204,8 @@ export type JoinerRefusal =
   | 'approver'
   /** its seen vector is below what this device has already seen, or (on a re-join) its vault row is older than this device's */
   | 'stale'
+  /** the approver, or this device itself, is on a removed list the answer carries or this device keeps */
+  | 'removed'
   /** its keys don't agree with its vault row */
   | 'keys';
 
@@ -242,8 +247,10 @@ export interface JoinResult {
   /** every current certificate, each checked against VK, by device id */
   readonly certs: ReadonlyMap<string, Certificate>;
   readonly certBlobs: readonly SignedBlob[];
-  /** the signed removed list(s) as the approver holds them; not yet checked: the reader of the removed list (Task 3.5) checks each against VK before using it */
+  /** the signed removed lists as the approver holds them, only those VK signed (any other is left out) */
   readonly removed: readonly SignedBlob[];
+  /** their union with what this device's record kept (on a re-join): every device removed, checked against VK */
+  readonly removedEntries: readonly RemovedEntry[];
   readonly seen: Readonly<Record<string, number>>;
   readonly atRest: KeysAtRest;
 }
@@ -418,6 +425,20 @@ export class Joiner {
     // a re-join keeps the kind of device it was: words-off is chosen once (§3.3)
     if (local?.wordsOn !== undefined && cert.wordsOn !== local.wordsOn) return this.#end({ kind: 'refused', reason: 'certificate' });
 
+    // the removed lists: only those VK signed count; a removed approver's answer, or one for a removed device, is refused
+    const removed: SignedBlob[] = [];
+    const lists: RemovedEntry[][] = [];
+    for (const blob of a.removed) {
+      const entries = await verifyRemoved(blob, vkPub);
+      if (!Array.isArray(entries)) continue;
+      removed.push(blob);
+      lists.push(entries);
+    }
+    const removedEntries = mergeRemoved(local?.removed ?? [], ...lists);
+    const approver = [...certs.values()].find(c => c.nameId === this.#approverName);
+    if (isRemoved(removedEntries, { device: approver?.device, nameId: this.#approverName })
+      || isRemoved(removedEntries, { device: this.#deviceId, nameId: this.#nameId })) return this.#end({ kind: 'refused', reason: 'removed' });
+
     // never an older view than this device has already seen from another device (R2-19), nor an older vault row
     if (local) {
       if (a.vaultRow.generation < local.generation) return this.#end({ kind: 'refused', reason: 'stale' });
@@ -432,7 +453,7 @@ export class Joiner {
     this.#result = {
       rejoin: this.#rejoin, vaultId: a.vaultId, origin: a.origin, deviceId: this.#deviceId, nameId: this.#nameId,
       wordsOn: cert.wordsOn, vaultRow: a.vaultRow, vkPub, device: keys, cert, certBlob: a.cert, certs,
-      certBlobs: [...a.certs], removed: [...a.removed], seen: { ...a.seen }, atRest,
+      certBlobs: [...a.certs], removed, removedEntries, seen: { ...a.seen }, atRest,
     };
     return this.#end({ kind: 'joined' });
   }
@@ -550,6 +571,8 @@ export type ApproverRefusal =
   | 'commitment'
   /** it names this approver itself, its name id is another device's, or its device id goes with another name id */
   | 'identity'
+  /** the device (by its id or name id) is on the removed list: a removed device never comes back under its old id */
+  | 'removed'
   /** a re-join approved with words on or off other than the device's current certificate says (§3.3: chosen once) */
   | 'words-change'
   /** the user said no */
@@ -585,6 +608,9 @@ interface HeldCerts {
   readonly held: readonly { readonly cert: Certificate; readonly blob: SignedBlob }[];
   /** the current certificate of each device */
   readonly current: ReadonlyMap<string, Certificate>;
+  /** the removed lists it holds that VK signed, and their union */
+  readonly removed: readonly SignedBlob[];
+  readonly removedEntries: readonly RemovedEntry[];
 }
 
 interface Taken {
@@ -642,7 +668,7 @@ export class Approver {
   /** The certificates it holds, each checked against VK (one that fails is left out), and the current one per device. */
   #certs(): Promise<HeldCerts> {
     this.#held ??= (async () => {
-      const { row, certs } = this.#deps.vault;
+      const { row, certs, removed } = this.#deps.vault;
       const pub = row.keys.v?.pub;
       if (!pub) throw new TypeError('join: sync is not on for this vault');
       const vkPub = await crypto.subtle.importKey('jwk', { kty: pub.kty, crv: pub.crv, x: pub.x, y: pub.y }, VK_ALG, true, ['verify']);
@@ -651,7 +677,15 @@ export class Approver {
         const c = await verifyCert(blob, vkPub, row.vault_id);
         if (!('refused' in c)) held.push({ cert: c, blob });
       }
-      return { held, current: currentCerts(held.map(h => h.cert)) };
+      const signed: SignedBlob[] = [];
+      const lists: RemovedEntry[][] = [];
+      for (const blob of removed) {
+        const entries = await verifyRemoved(blob, vkPub);
+        if (!Array.isArray(entries)) continue;
+        signed.push(blob);
+        lists.push(entries);
+      }
+      return { held, current: currentCerts(held.map(h => h.cert)), removed: signed, removedEntries: mergeRemoved(...lists) };
     })();
     return this.#held;
   }
@@ -754,8 +788,9 @@ export class Approver {
     const check = await checkReveal(reveal, t.c, key);
     if ('refused' in check) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: check.refused });
     // no code for a request this device can't approve; a re-join shows the device it replaces
-    const { current } = await this.#certs();
+    const { current, removedEntries } = await this.#certs();
     if (this.#identityClash(current, reveal.nameId, check.deviceId)) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'identity' });
+    if (isRemoved(removedEntries, { device: check.deviceId, nameId: reveal.nameId })) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'removed' });
     const was = current.get(check.deviceId);
     t.revBytes = revBytes.slice();
     t.reveal = reveal;
@@ -781,15 +816,16 @@ export class Approver {
     const t = this.#taken;
     if (this.#state.kind !== 'code' || !t?.reveal || !t.deviceId || !t.key) return this.#state;
     const { reveal, deviceId, key } = t;
-    const { row, removed, seen } = this.#deps.vault;
+    const { row, seen } = this.#deps.vault;
     const vkPubJwk = row.keys.v?.pub;
     const origin = row.sync_origin;
     if (!vkPubJwk || !origin) return this.#state;
 
     // the certificates it holds, each checked against VK; the new device's identity must not collide,
     // and a re-join keeps its kind (§3.3: words-off is chosen once)
-    const { held, current } = await this.#certs();
+    const { held, current, removed, removedEntries } = await this.#certs();
     if (this.#identityClash(current, reveal.nameId, deviceId)) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'identity' });
+    if (isRemoved(removedEntries, { device: deviceId, nameId: reveal.nameId })) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'removed' });
     const was = current.get(deviceId);
     if (was && was.wordsOn !== choice.wordsOn) return this.#finish({ kind: 'refused', joinId: t.joinId, reason: 'words-change' });
     const serial = (was?.serial ?? 0) + 1;
