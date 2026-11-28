@@ -153,6 +153,7 @@ function failableCore(core: RecordCore): { readonly core: RecordCore; failNext()
     core: {
       db: core.db,
       now: core.now,
+      rules: core.rules,
       get session() { return core.session; },
       newId: core.newId,
       hasVault: core.hasVault,

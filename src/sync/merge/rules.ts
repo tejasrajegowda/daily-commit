@@ -144,7 +144,8 @@ export const SLOT_CROSSING: Readonly<Record<string, string>> = { cues: 'text' };
  *   between the keys, SLOT_CROSSING; a delete or a re-creation of a private one carries `private` true). An edit of
  *   a public row's crossing field writes only record-key text, which a words-off device holds, so it is its to send;
  * - `none`: the table holds no words.
- * Any words line is refused from a words-off device whatever its table.
+ * Any words line, and any wipe (0.3.0 ask A2: a words-off device never holds words to wipe), touches words whatever
+ * the table.
  */
 export type WordsAuthority = 'all' | 'life' | 'private' | 'none';
 
@@ -181,11 +182,11 @@ export interface JudgedLine {
 
 /**
  * Whether a line touches a row holding words, so a words-off device may not send it (`WORDS_AUTHORITY`). A line
- * about a table these rules don't know is judged by its slot only: an app that knows the table judges it again,
- * by its own rules, when it folds the line (record/apply.ts, ask A1).
+ * about a table these rules don't know is judged by its slot and kind only: an app that knows the table judges it
+ * again, by its own rules, when it folds the line (record/apply.ts, ask A1).
  */
 export function touchesWords(line: JudgedLine, slot: 'r' | 'w', rules: MergeRules = RULES): boolean {
-  if (slot === 'w') return true;
+  if (slot === 'w' || line.kind === 'wiped') return true;
   if (line.table === undefined || !Object.hasOwn(rules.authority, line.table)) return false;
   switch (rules.authority[line.table]) {
     case 'all': return true;

@@ -8,8 +8,11 @@ import {
 // Folding change lines into a row (design §5.3, §5.5). A row's state is its registers: one per field, one per
 // composite (a habit's day, a day's rest state), one for alive-or-deleted, and one for when it was first logged.
 // Each line adds versions to the registers it touched, and what the row shows is resolved from them by each
-// field's rule. A line from a newer app, or about a table or field with no rule, stops instead (§5.5 step 5):
-// the caller stops applying that device's lines, keeps what it applied, and says "update the app".
+// field's rule. A line about a table with no rules waits instead (§5.5 step 5, 0.3.0 ask A1): the caller stores it
+// unapplied, marked waiting for a newer app, and every other line keeps applying; a wipe of such a row still folds,
+// so the row's words lines are dropped by ref whatever its table (ask A2). A line from a newer app (a newer line or
+// payload version), or a field of a known table with no rule, could change what a known row means: it stops instead,
+// and the caller stops applying that device's lines, keeps what it applied, and says "update the app".
 //
 // The fold is pure: the row passed in is never changed, and the same set of lines gives the same state
 // whatever order they arrive in, repeats included. v1 lines (from before sync, all from the vault's origin
@@ -30,8 +33,11 @@ export interface FoldLine extends OrderedLine {
   readonly first_logged_at?: number | null;
 }
 
-/** Why a line was not applied: a newer line or payload version, or a table or field this app has no rule for. */
-export type Stop = { readonly kind: 'newer-line' | 'newer-payload' | 'unknown-table' | 'unknown-field'; readonly line: string };
+/** Why a line stopped the merge: a newer line or payload version, or a field of a known table with no rule. */
+export type Stop = { readonly kind: 'newer-line' | 'newer-payload' | 'unknown-field'; readonly line: string };
+
+/** A line about a table these rules don't know: stored, unapplied, until an app whose rules know it folds it. */
+export type Waiting = { readonly kind: 'waiting'; readonly line: string };
 
 /** A row as the merge holds it: its registers by name, and whether it was deleted for good. */
 export interface RowState {
@@ -83,16 +89,18 @@ function baseIn(stamp: LineStamp, name: string, reg: Register<unknown>): readonl
  * Returns the row state after the line (the same state for a line not about a row), or why it stopped.
  * Throws `LineError` for a v2 line whose clock, payload version or base makes no sense: it is damaged.
  */
-export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fields, rules: MergeRules = RULES): { readonly row: RowState | undefined } | Stop {
+export function foldLine(row: RowState | undefined, line: FoldLine, opened: Fields, rules: MergeRules = RULES): { readonly row: RowState | undefined } | Stop | Waiting {
   const stop = (kind: Stop['kind']): Stop => ({ kind, line: line.id });
   if (line.v > READS_LINE_VERSION || !KINDS.has(line.kind)) return stop('newer-line');
   const stamp = stampOf(line);
   if (stamp.pv > READS_PAYLOAD_VERSION) return stop('newer-payload');
   if (NOT_ABOUT_A_ROW.has(line.kind) || line.table === undefined) return { row };
-  if (!knowsTable(line.table, rules)) return stop('unknown-table');
+  const known = knowsTable(line.table, rules);
+  // a wipe is terminal for its ref whatever the table: it folds even here, so the row's words lines are dropped
+  if (!known && line.kind !== 'wiped') return { kind: 'waiting', line: line.id };
   const table = line.table;
   const changed = Object.keys(line.field_changes ?? {});
-  if (changed.some(f => ruleOf(table, f, rules) === undefined)) return stop('unknown-field');
+  if (known && changed.some(f => ruleOf(table, f, rules) === undefined)) return stop('unknown-field');
 
   const state = row ?? EMPTY_ROW;
   const regs: Record<string, Register<unknown>> = { ...state.fields };

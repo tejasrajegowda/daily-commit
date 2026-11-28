@@ -11,6 +11,8 @@ import type { ChangeRow, VaultRow } from '../rows.ts';
 import { SEQ_NEXT, numberJoined, numberRestored } from '../seq.ts';
 import { REGISTERS_STALE } from '../registers.ts';
 import { clearSync } from '../ops/sync.ts';
+import { REFUSED_AFTER_UPDATE, WAITING_PREFIX, waitingRow } from '../waiting.ts';
+import { knowsTable } from '../../sync/merge/rules.ts';
 import { BODY_TABLES, gunzip, gzip, parseBody, readRaw, type StoredRows } from './body.ts';
 import { SAFETY, keepCopy } from './copies.ts';
 import { sealBackup, type SealedBackup } from './export.ts';
@@ -329,6 +331,14 @@ async function replaceAll(core: RecordCore, header: BackupHeader, stored: Stored
       // counters, manifest sequence) belonged to that old writer, so they go; sync-on makes new ones
       await db.device.put({ key: 'device_id', value: deviceId });
       await clearSync(db);
+      // lines waiting for a newer app (0.3.0 ask A1) are marked again from the restored log: the marks were this
+      // device's own and belonged to the log replaced. A backup carries no origin's words-on state, so each is taken
+      // as from a words-on device: the record the backup came from accepted it once, and a words line from a
+      // words-off origin was never stored at all
+      await db.device.where('key').startsWith(WAITING_PREFIX).delete();
+      await db.device.delete(REFUSED_AFTER_UPDATE);
+      const waiting = (stored.changes as readonly ChangeRow[]).filter(l => l.ref !== undefined && !knowsTable(l.ref.slice(0, l.ref.indexOf('|')), core.rules));
+      if (waiting.length > 0) await db.device.bulkPut(waiting.map(l => waitingRow(l.id, true)));
       // the registers go with the log they were folded from; the first unlock folds them again from this one
       await db.device.put({ key: REGISTERS_STALE, value: true });
       // restore runs locked, with no key to seal a line with: a plain marker waits for the next unlock,

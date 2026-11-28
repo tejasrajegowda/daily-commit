@@ -5,9 +5,10 @@ import { receive, type Hlc } from '../sync/merge/hlc.ts';
 import { LineError, stampOf, v1Allowed } from '../sync/merge/lineV2.ts';
 import { foldLine, shownRow, type RowState, type Stop } from '../sync/merge/fold.ts';
 import { RULES, aliveRegister, knowsTable, touchesWords, type MergeRules } from '../sync/merge/rules.ts';
-import { WIPE_TABLES, openLine, stampOfLine, type ChangeLine, type Wipe } from './changes.ts';
+import { WIPE_TABLES, dropRefusedWaiting, openLine, stampOfLine, type ChangeLine, type Wipe } from './changes.ts';
 import { hlcRow } from './clock.ts';
-import { OWN_LAST_AT, OWN_NONE, keepsOwnClock, type Put, type Session } from './core.ts';
+import { OWN_LAST_AT, OWN_NONE, keepsOwnClock, type Put, type RecordCore, type Session } from './core.ts';
+import { REFUSED_AFTER_UPDATE, WAITING_PREFIX, waitingKey, waitingMarks, waitingRow } from './waiting.ts';
 import { noteLines, reopenCounts } from './counted.ts';
 import type { RecordDb, TableName } from './db.ts';
 import {
@@ -34,8 +35,12 @@ import type { ChangeRow } from './rows.ts';
 //   them, sealed again with this device's keys and stamped with the line that shows, and nothing is logged locally:
 //   the received lines are the log. This device's own clock, "today" and "changed" never move; the order clock
 //   follows what it saw (capped by the drift guard, §5.2);
-// - a line from a newer app, or about a table or field this app has no rule for, stops the batch there (§5.5 step
-//   5): what came before it is kept, nothing after it is applied.
+// - a line about a table this app has no rules for waits (§5.5 step 5, 0.3.0 ask A1): stored as it came, unapplied,
+//   marked with its origin's words-on state at arrival (record/waiting.ts), while every other line keeps applying;
+//   the first unlock by an app whose rules know the table folds it (`foldWaiting`). A wipe of such a row is honoured
+//   by ref like any other (ask A2);
+// - a line from a newer app (a newer line or payload version), or a field of a known table with no rule, stops the
+//   batch there (§5.5 step 5): what came before it is kept, nothing after it is applied.
 // Everything is worked out here, before the transaction; the core stores the rows, registers and lines in one
 // transaction, so the log and the rows never disagree (record/core.ts).
 
@@ -54,10 +59,13 @@ export interface ApplyOptions {
   readonly rules?: MergeRules;
 }
 
-/** What a received batch came to: lines stored, skipped (already here, or words this device keeps none of), refused. */
+/**
+ * What a received batch came to: lines stored, skipped (already here, or words this device keeps none of), refused;
+ * and, when any, how many of those stored wait for a newer app (they are counted in `stored` too).
+ */
 export type ApplyOutcome =
-  | { readonly kind: 'applied'; readonly stored: number; readonly skipped: number; readonly refused: number }
-  | { readonly kind: 'stopped'; readonly stop: Stop; readonly stored: number; readonly skipped: number; readonly refused: number };
+  | { readonly kind: 'applied'; readonly stored: number; readonly skipped: number; readonly refused: number; readonly waiting?: number }
+  | { readonly kind: 'stopped'; readonly stop: Stop; readonly stored: number; readonly skipped: number; readonly refused: number; readonly waiting?: number };
 
 /** A received batch, worked out and sealed, ready for the core's one transaction. */
 export interface PreparedApply {
@@ -75,7 +83,11 @@ export interface PreparedApply {
   readonly apply: (model: Model) => void;
 }
 
-type Taken = { readonly row: ChangeRow; readonly line: ChangeLine; readonly slot: Slot };
+/**
+ * A line taken in: with its origin's words-on state, and whether it waits for a newer app (a line about a table these
+ * rules don't know; a wipe of one also folds now, so later words lines of its row are dropped).
+ */
+type Taken = { readonly row: ChangeRow; readonly line: ChangeLine; readonly slot: Slot; readonly wordsOn: boolean; readonly waiting: boolean };
 
 /** The table a ref is about, and its key fields as plain text. */
 function plainOfRef(table: LockedTable, ref: string): Record<string, string> {
@@ -169,30 +181,37 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
     // a line about a row names its table; one that doesn't is damaged
     if (line.ref !== undefined && line.table === undefined) { refused++; continue; }
     // a wipe exists only for the rows a wipe is made for (pages, Not yet items, reminders): no app writes another,
-    // and it is terminal, so one about a habit, a day or a setting is refused from every device (F10)
-    if (line.kind === 'wiped' && (line.table === undefined || !WIPE_TABLES.includes(line.table))) { refused++; continue; }
+    // and it is terminal, so one about a habit, a day or a setting is refused from every device (F10). A wipe of a
+    // table these rules don't know is honoured by ref (0.3.0 ask A2): the app that knows the table judges it
+    if (line.kind === 'wiped' && (line.table === undefined || (knowsTable(line.table, rules) && !WIPE_TABLES.includes(line.table)))) { refused++; continue; }
+    // a words-off origin may not touch words (a wipe included, whatever the table: it never holds words to wipe)
     if (!origin.wordsOn && touchesWords(line, slot, rules)) { refused++; continue; }
 
     if (line.ref === undefined) {
       // not about a row (a usage event, a restore, a migration): collected as it is, once the merge can read it
       const out = foldLine(undefined, { ...line, id: row.id }, {}, rules);
-      if ('kind' in out) { stop = out; break; }
-      taken.push({ row, line, slot });
+      if ('kind' in out) {
+        if (out.kind === 'waiting') { refused++; continue; }   // names a table but no row: damaged
+        stop = out;
+        break;
+      }
+      taken.push({ row, line, slot, wordsOn: origin.wordsOn, waiting: false });
       continue;
     }
     const halves = await work.get(line.ref);
     // a wipe is terminal: a words line about a wiped row is dropped on arrival (F10)
     if (slot === 'w' && halves.r?.wiped === true) { skipped++; continue; }
-    let stopped: Stop | undefined;
+    let out: ReturnType<typeof work.step>;
     try {
-      stopped = work.step(line.ref, line, row.id, slot);
+      out = work.step(line.ref, line, row.id, slot);
     } catch (e) {
       if (!(e instanceof LineError)) throw e;
       refused++;
       continue;
     }
-    if (stopped) { stop = stopped; break; }
-    taken.push({ row, line, slot });
+    if (out?.kind === 'waiting') { taken.push({ row, line, slot, wordsOn: origin.wordsOn, waiting: true }); continue; }
+    if (out) { stop = out; break; }
+    taken.push({ row, line, slot, wordsOn: origin.wordsOn, waiting: !knowsTable(line.table!, rules) });
   }
 
   // rows a received wipe covers: their words lines go, those stored and those that came before the wipe in this batch
@@ -227,16 +246,20 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
 
   const registerPuts = await work.puts();
   const puts: Put[] = [...built.map(b => b.put), ...registerPuts];
+  // the lines that wait for a newer app, each with its origin's words-on state at arrival (ask A3)
+  const waiting = keep.filter(t => t.waiting);
+  for (const t of waiting) puts.push({ table: 'device', row: waitingRow(t.row.id, t.wordsOn) });
   if (hlc !== undefined && hlc !== s.hlc) puts.push({ table: 'device', row: hlcRow(hlc) });
   // a record that keeps no own clock yet starts keeping one now, holding nothing: from here it holds received
   // stamps, which must never be read as its own (record/core.ts `keepsOwnClock`)
   if (keep.length > 0 && !(await keepsOwnClock(db))) puts.push({ table: 'device', row: { key: OWN_LAST_AT, value: OWN_NONE } });
   const tables = [...new Set<TableName>(['changes', 'device', 'registers', ...built.map(b => b.table)])];
   const stored = keep.length;
+  const told = waiting.length > 0 ? { waiting: waiting.length } : {};
   const outcome: ApplyOutcome = stop
-    ? { kind: 'stopped', stop, stored, skipped, refused }
-    : { kind: 'applied', stored, skipped, refused };
-  const counted = keep.filter(t => t.slot === 'r').map(t => ({ ...t.line, id: t.row.id }));
+    ? { kind: 'stopped', stop, stored, skipped, refused, ...told }
+    : { kind: 'applied', stored, skipped, refused, ...told };
+  const counted = keep.filter(t => t.slot === 'r' && !t.waiting).map(t => ({ ...t.line, id: t.row.id }));
   return {
     lines: keep.map(t => t.row),
     puts,
@@ -250,6 +273,80 @@ export async function prepareApply(db: RecordDb, wallMs: number, s: Session, row
       noteLines(model, counted);
     },
   };
+}
+
+/** What folding the waiting lines at an unlock came to. */
+export interface FoldWaitingOutcome {
+  /** lines folded into their rows and no longer waiting */
+  readonly folded: number;
+  /** lines the newer rules forbid from their words-off origin: taken out of the log, as on arrival they would have been */
+  readonly refused: number;
+  /** lines still waiting: their table is unknown to these rules too */
+  readonly waiting: number;
+}
+
+/**
+ * At unlock, after an update (0.3.0 asks A1, A3): every waiting line whose table these rules know is judged again by
+ * their authority with its origin's words-on state at arrival. One they forbid is taken out of the log (and its month
+ * files sealed again without it), and counted for the sync status to say once (`REFUSED_AFTER_UPDATE`); the others'
+ * rows are folded from the log, built, stored with their registers, and their marks removed, in one transaction.
+ * Memory follows. Rows then equal a fresh replay of the same lines. A line that won't open says nothing, as at unlock.
+ */
+export function foldWaiting(core: RecordCore, rules: MergeRules = core.rules): Promise<FoldWaitingOutcome> {
+  return core.serial(async () => {
+    const s = core.session;
+    if (!s) throw new Error('the record is locked');
+    const { db } = core;
+    const marks = await waitingMarks(db);
+    if (marks.length === 0) return { folded: 0, refused: 0, waiting: 0 };
+    const gone: string[] = [];
+    const refusedRows: ChangeRow[] = [];
+    const due: Taken[] = [];
+    let still = 0;
+    for (const mark of marks) {
+      const row = await db.changes.get(mark.key.slice(WAITING_PREFIX.length));
+      if (row === undefined) { gone.push(mark.key); continue; }
+      const table = row.ref?.slice(0, row.ref.indexOf('|'));
+      if (table === undefined || !knowsTable(table, rules)) { still++; continue; }
+      const slot: Slot = row.w !== undefined ? 'w' : 'r';
+      let line: ChangeLine;
+      try {
+        line = await openLine(s.cipher, row);
+      } catch {
+        gone.push(mark.key);                                    // damaged: never guessed at, as at unlock
+        continue;
+      }
+      const wordsOn = mark.value !== false;
+      if (!wordsOn && touchesWords(line, slot, rules)) { refusedRows.push(row); continue; }
+      due.push({ row, line, slot, wordsOn, waiting: false });
+    }
+    if (refusedRows.length > 0 || gone.length > 0) {
+      await db.transaction('rw', db.changes, db.device, async () => {
+        await db.device.bulkDelete(gone);
+        if (refusedRows.length === 0) return;
+        await dropRefusedWaiting(db, refusedRows);
+        const before = Number((await db.device.get(REFUSED_AFTER_UPDATE))?.value ?? 0);
+        await db.device.put({ key: REFUSED_AFTER_UPDATE, value: before + refusedRows.length });
+      });
+    }
+    if (due.length === 0) return { folded: 0, refused: refusedRows.length, waiting: still };
+    const work = registerWork(db, s.cipher, openLine, rules);
+    const built: BuiltRow[] = [];
+    for (const ref of new Set(due.map(t => t.line.ref!))) {
+      await work.refold(ref, []);
+      const row = await buildRow(db, s, ref, await work.get(ref), new Map(), [], rules);
+      if (row !== undefined) built.push(row);
+    }
+    const puts: Put[] = [...built.map(b => b.put), ...await work.puts()];
+    const tables = [...new Set<TableName>(['registers', 'device', ...built.map(b => b.table)])];
+    await db.transaction('rw', tables.map(t => db.table(t)), async () => {
+      for (const p of puts) await db.table(p.table).put(p.row);
+      await db.device.bulkDelete(due.map(t => waitingKey(t.row.id)));
+    });
+    for (const b of built) followRow(s.model, b);
+    noteLines(s.model, due.filter(t => t.slot === 'r').map(t => ({ ...t.line, id: t.row.id })));
+    return { folded: due.length, refused: refusedRows.length, waiting: still };
+  });
 }
 
 /** Opens a stored line's order fields and stamp, for the row it wins. */

@@ -15,6 +15,7 @@ import { hlcField, type LineClock } from './clock.ts';
 import type { RegisterWork } from './registers.ts';
 import { gunzip, gzip } from './backup/body.ts';
 import { markRewrite } from './backup/monthLog.ts';
+import { waitingKey } from './waiting.ts';
 
 // The change log (D-25): every change to the record is also written as a sealed line saying what a
 // value was, what it became, when the row was first logged, when it changed, and on which device.
@@ -318,15 +319,37 @@ export async function wipeRows(input: LogInput): Promise<{ readonly wipes: reado
 /**
  * Inside the write's transaction, the log's only delete: each wiped row's words lines go, once they
  * are checked to be exactly the ones read (anything else aborts the write), and the month files that
- * hold any of them are marked to be sealed again without them.
+ * hold any of them are marked to be sealed again without them. A wiped line waiting for a newer app (a
+ * row of a table this app has no rules for, 0.3.0 ask A2) takes its mark with it.
  */
 export async function wipeLines(db: RecordDb, wipes: readonly Wipe[]): Promise<void> {
   for (const wipe of wipes) {
     const now = new Set((await wordLines(db, wipe.ref)).map(l => l.id));
     if (wipe.ids.some(id => !now.has(id)) || (wipe.all && now.size !== wipe.ids.length)) throw new Error('the log changed while a wipe was prepared');
-    await db.changes.bulkDelete([...wipe.ids]);
+    await takeOut(db, wipe.ids);
   }
   await markRewrite(db, wipes.flatMap(w => w.seqs));
+}
+
+/**
+ * Inside a transaction over the log and the device rows, the log's other delete (0.3.0 ask A3): waiting lines that an
+ * update's rules refuse when they fold them, from a words-off origin that may not send them. An app that knew their
+ * table at arrival would never have stored them, so they go, with their marks, and the month files holding any are
+ * marked to be sealed again without them. Each must still be stored and waiting (anything else aborts the write).
+ */
+export async function dropRefusedWaiting(db: RecordDb, rows: readonly ChangeRow[]): Promise<void> {
+  const ids = rows.map(r => r.id);
+  const stored = await db.changes.bulkGet(ids);
+  const marked = await db.device.bulkGet(ids.map(waitingKey));
+  if (stored.some(r => r === undefined) || marked.some(m => m === undefined)) throw new Error('the log changed while refused lines were prepared');
+  await takeOut(db, ids);
+  await markRewrite(db, rows.flatMap(r => (typeof r.seq === 'number' ? [r.seq] : [])));
+}
+
+/** The one place lines leave the log: with any mark of theirs as waiting for a newer app. */
+async function takeOut(db: RecordDb, ids: readonly string[]): Promise<void> {
+  await db.changes.bulkDelete([...ids]);
+  await db.device.bulkDelete(ids.map(waitingKey));
 }
 
 /**

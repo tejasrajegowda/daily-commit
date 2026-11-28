@@ -233,8 +233,10 @@ describe('the change log', () => {
       // every line is added through the storing sequence, which numbers it (schema 3); it also numbers the
       // lines already stored, once, in schema 3's upgrade
       if (rel(f) === 'record/seq.ts') assert.deepEqual(writes, ['.changes.add'], 'the sequence only adds');
-      // the log's one delete (D-33): the trash's wipe, in the write that wipes the item, called only by the core
-      else if (rel(f) === 'record/changes.ts') assert.deepEqual(writes, ['.changes.bulkDelete'], 'the logger deletes only in the wipe');
+      // the log's deletes, through its one delete call: the trash's wipe (D-33), in the write that wipes the item,
+      // called only by the core; and a waiting line an update's rules refuse from a words-off origin (0.3.0 ask A3),
+      // which an app that knew its table would never have stored
+      else if (rel(f) === 'record/changes.ts') assert.deepEqual(writes, ['.changes.bulkDelete'], 'the logger deletes only in the wipe and the refusal of a waiting line');
       else assert.deepEqual(writes, [], `${rel(f)} writes to the change log`);
       // lines are stored by the core's writes, and by migrations' one line per batch in their own transaction
       // (they run before unlock, outside the core's writes)

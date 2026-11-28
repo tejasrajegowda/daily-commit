@@ -1,7 +1,7 @@
 import Dexie from 'dexie';
 import type { RowCipher, Slot } from '../vault/cipher.ts';
 import { REGISTER_TAG } from '../vault/tags.ts';
-import { foldLine, type FoldLine, type RowState, type Stop } from '../sync/merge/fold.ts';
+import { foldLine, type FoldLine, type RowState, type Stop, type Waiting } from '../sync/merge/fold.ts';
 import { compareAt } from '../sync/merge/hlc.ts';
 import type { Version } from '../sync/merge/register.ts';
 import { stampOf } from '../sync/merge/lineV2.ts';
@@ -71,15 +71,19 @@ export async function openRegister(cipher: RowCipher, row: RegisterRow): Promise
   return { ...(r && { r }), ...(w && { w }) };
 }
 
-/** Whether a fold step stopped: the merge can't apply the line (a newer app's, or about something it has no rule for). */
-export const isStop = (out: Halves | Stop): out is Stop => 'kind' in out;
+/**
+ * Whether a fold step didn't apply the line: it stopped (a newer app's line, or a field with no rule), or it waits (a
+ * table with no rules, 0.3.0 ask A1).
+ */
+export const isStop = (out: Halves | Stop | Waiting): out is Stop | Waiting => 'kind' in out;
 
 /**
  * Folds one line into a row's registers: into the half of its own key, a wipe into the record half (taking the
  * words half away). `id` is the stored line's. The line's values are brought to today's payload shape first. Returns
- * why the merge stopped instead, changing nothing; throws `LineError` for a line whose order fields make no sense.
+ * why the merge stopped, or that the line waits, instead, changing nothing; throws `LineError` for a line whose order
+ * fields make no sense.
  */
-export function foldStep(halves: Halves, line: ChangeLine, id: string, slot: Slot, rules: MergeRules = RULES): Halves | Stop {
+export function foldStep(halves: Halves, line: ChangeLine, id: string, slot: Slot, rules: MergeRules = RULES): Halves | Stop | Waiting {
   const fold = (row: RowState | undefined) => foldLine(row, { ...line, id } satisfies FoldLine, lineValues(line, slot), rules);
   if (line.kind === 'wiped') {
     // the wipe takes the row's words lines out of the log, so the half folded from them goes too
@@ -175,8 +179,8 @@ export interface RegisterWork {
   get(ref: string): Promise<Halves>;
   /** folds a line of this write into its row's registers (the row's registers must have been got first) */
   fold(ref: string, line: ChangeLine, id: string, slot: Slot): void;
-  /** the same for a received line: folds it, or returns why the merge stopped and changes nothing */
-  step(ref: string, line: ChangeLine, id: string, slot: Slot): Stop | undefined;
+  /** the same for a received line: folds it, or returns why the merge stopped or that the line waits, changing nothing */
+  step(ref: string, line: ChangeLine, id: string, slot: Slot): Stop | Waiting | undefined;
   /** a row's registers folded again from its stored lines and `extra` ones, in the order they were made */
   refold(ref: string, extra: readonly FoldItem[]): Promise<void>;
   /** the puts for every row a line was folded into */
@@ -238,9 +242,9 @@ export const REGISTERS_STALE = 'registers_stale';
  * Rebuilds every register if a restore marked them stale, then removes the mark; a rebuild stopped part-way leaves
  * the mark, and the next unlock starts it again. Returns how many rows' registers it stored (0 when none was due).
  */
-export async function rebuildStaleRegisters(core: RecordCore): Promise<number> {
+export async function rebuildStaleRegisters(core: RecordCore, rules: MergeRules = core.rules): Promise<number> {
   if ((await core.db.device.get(REGISTERS_STALE))?.value !== true) return 0;
-  const written = await rebuildRegisters(core);
+  const written = await rebuildRegisters(core, rules);
   await core.serial(() => core.db.device.delete(REGISTERS_STALE));
   return written;
 }
@@ -254,7 +258,7 @@ export const REBUILD_BATCH = 50;
  * a batch at a time, each in its own transaction, so a stop part-way leaves rows whose registers are simply missing,
  * and those are folded from their lines at their next touch. Returns how many rows' registers it stored.
  */
-export function rebuildRegisters(core: RecordCore): Promise<number> {
+export function rebuildRegisters(core: RecordCore, rules: MergeRules = core.rules): Promise<number> {
   return core.serial(async () => {
     const s = core.session;
     if (!s) throw new Error('the record is locked');
@@ -265,7 +269,7 @@ export function rebuildRegisters(core: RecordCore): Promise<number> {
     for (let i = 0; i < refs.length; i += REBUILD_BATCH) {
       const rows: RegisterRow[] = [];
       for (const ref of refs.slice(i, i + REBUILD_BATCH)) {
-        const halves = await foldFromLog(db, s.cipher, ref, openLine);
+        const halves = await foldFromLog(db, s.cipher, ref, openLine, [], rules);
         if (halves.r === undefined && halves.w === undefined) continue;
         rows.push(await sealRegister(s.cipher, ref, halves));
       }

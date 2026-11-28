@@ -16,6 +16,7 @@ import { hlcRow, lineClock, storedHlc, type LineClock } from './clock.ts';
 import { newestVersion, registerWork, type RegisterWork } from './registers.ts';
 import type { Hlc } from '../sync/merge/hlc.ts';
 import { prepareApply, type ApplyOptions, type ApplyOutcome } from './apply.ts';
+import { RULES, type MergeRules } from '../sync/merge/rules.ts';
 
 // The record's one way in and out. Writes run one at a time; each one prepares and locks its rows
 // first, then makes all its changes in one transaction that holds nothing but storage calls, so a
@@ -110,6 +111,8 @@ export type CommitOutcome = Refusal | 'committed' | 'unchanged' | 'quota-full';
 export interface RecordCore {
   readonly db: RecordDb;
   readonly now: () => number;
+  /** the merge rules this app runs (today's; a test runs an older app's or a test-only one's) */
+  readonly rules: MergeRules;
   /** the open record, or undefined while locked */
   readonly session: Session | undefined;
   /** a new row id: a sheet makes it when it opens, so saving twice writes one row */
@@ -158,6 +161,8 @@ export interface RecordDeps {
   readonly db: RecordDb;
   /** the clock: tests set it, the app passes Date.now */
   readonly now: () => number;
+  /** the merge rules; today's when not given */
+  readonly rules?: MergeRules;
 }
 
 class Refused extends Error {
@@ -246,6 +251,7 @@ async function stampedByNewest(db: RecordDb, cipher: RowCipher, puts: readonly P
 
 export function openRecord(deps: RecordDeps): RecordCore {
   const { db, now } = deps;
+  const rules = deps.rules ?? RULES;
   const serial = writeQueue();
   let session: Session | undefined;
 
@@ -257,7 +263,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
       const early = await check?.();
       if (early) return early;
       const clock = log.clock ?? lineClock(await storedHlc(db), log.stamp.updated_at);
-      const registers = registerWork(db, log.cipher, openLine);
+      const registers = registerWork(db, log.cipher, openLine, rules);
       // lines the plan made itself (a baseline, a wipe found at unlock) go into their rows' registers first: they
       // took their readings in prepare, before the lines below
       for (const p of puts) {
@@ -321,6 +327,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
   return {
     db,
     now,
+    rules,
     get session() { return session; },
     newId: () => uuidv7(now()),
     hasVault: async () => (await db.vault.count()) > 0,
@@ -395,7 +402,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
     apply: (rows, opts) => serial(async (): Promise<Result<ApplyOutcome>> => {
       const s = session;
       if (!s) return locked();
-      const prepared = await prepareApply(db, now(), s, rows, opts);
+      const prepared = await prepareApply(db, now(), s, rows, { ...opts, rules: opts.rules ?? rules });
       if (prepared.lines.length > 0) {
         try {
           await db.transaction('rw', prepared.tables.map(t => db.table(t)), async () => {

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fc from 'fast-check';
 import type { BaseRef } from '../../src/sync/merge/hlc.ts';
-import { foldLine, newValues, shownRow, type FoldLine, type RowState, type Stop } from '../../src/sync/merge/fold.ts';
+import { foldLine, newValues, shownRow, type FoldLine, type RowState, type Stop, type Waiting } from '../../src/sync/merge/fold.ts';
 import { LineError } from '../../src/sync/merge/lineV2.ts';
 import { ALIVE, type MergeTable } from '../../src/sync/merge/rules.ts';
 
@@ -43,7 +43,7 @@ function line(s: Spec): FoldLine {
 
 const at = (l: FoldLine): BaseRef => l.v === 1 ? [l.changed_at, 0, l.device] : [l.hlc![0], l.hlc![1], l.device];
 
-function isStop(x: { readonly row: RowState | undefined } | Stop): x is Stop {
+function isStop(x: { readonly row: RowState | undefined } | Stop | Waiting): x is Stop | Waiting {
   return 'kind' in x;
 }
 
@@ -155,13 +155,13 @@ test('a wiped reminder keeps no text, from either key, but keeps its other field
   assert.equal(shown.alive, false);
 });
 
-test('RF5: a line from a newer app, or about a table or field with no rule, stops with its id; the row is not touched', () => {
+test('RF5: a line from a newer app, or about a field with no rule, stops with its id; one about a table with no rules waits (0.3.0 ask A1); the row is not touched', () => {
   const create = line({ id: 'l-0', kind: 'create', t: 0, fields: { lights_out: 1380 } });
   const row = foldAll([create]);
-  const cases: [FoldLine, Stop['kind']][] = [
+  const cases: [FoldLine, Stop['kind'] | Waiting['kind']][] = [
     [line({ id: 'l-v3', v: 3, t: 10, fields: { lights_out: 1 } }), 'newer-line'],
     [line({ id: 'l-pv2', pv: 2, t: 10, fields: { lights_out: 1 } }), 'newer-payload'],
-    [line({ id: 'l-plan', table: 'planner', t: 10, fields: { slot: 1 } }), 'unknown-table'],
+    [line({ id: 'l-plan', table: 'planner', t: 10, fields: { slot: 1 } }), 'waiting'],
     [line({ id: 'l-field', t: 10, fields: { lights_out: 1, mood: 3 } }), 'unknown-field'],
     [line({ id: 'l-proto', t: 10, fields: { constructor: 1 } }), 'unknown-field'],
     [line({ id: 'l-kind', kind: 'merge', t: 10, fields: { lights_out: 1 } }), 'newer-line'],

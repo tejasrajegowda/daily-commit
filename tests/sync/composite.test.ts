@@ -7,7 +7,7 @@ import { add, EMPTY, type Register, type Version } from '../../src/sync/merge/re
 import {
   HABIT_DAY_FIELDS, REST_STATE_FIELDS, resolveHabitDay, resolveRestState, type HabitDayState, type RestState,
 } from '../../src/sync/merge/composite.ts';
-import { foldLine, newValues, shownRow, type FoldLine, type RowState, type Stop } from '../../src/sync/merge/fold.ts';
+import { foldLine, newValues, shownRow, type FoldLine, type RowState, type Stop, type Waiting } from '../../src/sync/merge/fold.ts';
 import { COMPOSITE_FIELDS, HABIT_DAY, resolve } from '../../src/sync/merge/rules.ts';
 import { validReason, validValue } from '../../src/record/validate.ts';
 import { DEFAULT_BOUNDARY, lastDayMinute } from '../../src/rules/clock.ts';
@@ -143,7 +143,7 @@ function line(s: Spec): FoldLine {
   };
 }
 const at = (l: FoldLine): BaseRef => [l.hlc![0], l.hlc![1], l.device];
-function isStop(x: { readonly row: RowState | undefined } | Stop): x is Stop {
+function isStop(x: { readonly row: RowState | undefined } | Stop | Waiting): x is Stop | Waiting {
   return 'kind' in x;
 }
 function foldAll(lines: readonly FoldLine[]): RowState | undefined {

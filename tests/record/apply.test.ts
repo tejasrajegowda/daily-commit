@@ -369,11 +369,13 @@ test('a line from a newer app stops the batch there: what came before is kept, n
   const a = await openedRecord(), b = await openedRecord();
   const lines = await aWorks(a);
   const at = a.clock.now() + 1;
-  const planner: ChangeLine = {
-    v: 2, kind: 'create', ref: 'planner|p-1', table: 'planner' as never, field_changes: { title: { new: 'CANARY-TEST' } }, first_logged_at: at,
+  // a field of a known table with no rule could change what a known row means: it stops (a table with no rules
+  // waits instead, 0.3.0 ask A1: tests/record/waiting.test.ts)
+  const newer: ChangeLine = {
+    v: 2, kind: 'update', ref: 'habits|h-walk', table: 'habits', field_changes: { mood: { new: 3 } }, first_logged_at: at,
     changed_at: at, device: idOf(a), hlc: [at, 0], pv: 1, base: {},
   };
-  const odd: ChangeRow = { id: 'line-planner-test', at, ref: 'planner|p-1', r: await sealLine(stubCipher(), 'line-planner-test', 'r', planner) };
+  const odd: ChangeRow = { id: 'line-newer-field', at, ref: 'habits|h-walk', r: await sealLine(stubCipher(), 'line-newer-field', 'r', newer) };
   const k = Math.floor(lines.length / 2);
   const batch = [...lines.slice(0, k), odd, ...lines.slice(k)];
   const before = await lastSeq(b.core);
@@ -381,11 +383,11 @@ test('a line from a newer app stops the batch there: what came before is kept, n
   assert.equal(result.kind, 'Saved');
   const out = result.kind === 'Saved' ? result.value : undefined;
   assert.equal(out?.kind, 'stopped');
-  assert.deepEqual(out?.kind === 'stopped' && out.stop, { kind: 'unknown-table', line: 'line-planner-test' });
+  assert.deepEqual(out?.kind === 'stopped' && out.stop, { kind: 'unknown-field', line: 'line-newer-field' });
   assert.equal(out?.kind === 'stopped' && out.stored, k);
   assert.deepEqual((await linesAfter(b.core, before)).map(r => r.id), lines.slice(0, k).map(r => r.id));
   // a line of a newer line version stops too
-  const v3: ChangeRow = { id: 'line-v3-test', at, ref: 'habits|h-walk', r: await sealLine(stubCipher(), 'line-v3-test', 'r', { ...planner, v: 3 as never, ref: 'habits|h-walk', table: 'habits' }) };
+  const v3: ChangeRow = { id: 'line-v3-test', at, ref: 'habits|h-walk', r: await sealLine(stubCipher(), 'line-v3-test', 'r', { ...newer, v: 3 as never }) };
   const r3 = await b.core.apply([v3, ...lines.slice(k)], trusting(idOf(a)));
   assert.deepEqual(r3.kind === 'Saved' && r3.value, { kind: 'stopped', stop: { kind: 'newer-line', line: 'line-v3-test' }, stored: 0, skipped: 0, refused: 0 });
 });

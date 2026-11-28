@@ -7,13 +7,15 @@ import { SNAPSHOT_CAP_MS, SNAPSHOT_SEQ, sealSnapshot, writeSnapshot, type Sealed
 import { sweepTrash } from './words.ts';
 import { cleanWiped, finishRestore, runBaseline } from '../changes.ts';
 import { rebuildStaleRegisters } from '../registers.ts';
+import { foldWaiting } from '../apply.ts';
 import { LOG_ARCHIVE, monthWork, removeRetired, writeMonths, type MonthWork } from '../backup/monthLog.ts';
 
 /**
  * Unlocks the record. Any change to the shape of locked values runs first, so the record opens in
  * the current shape; then a restore gets its line in the change log, rows with no line yet get their
- * baseline line, the merge registers are folded again from a restored log, words the trash already wiped are made sure gone (once, and after a restore), and
- * anything whose 7 days in the trash are over is wiped. The app unlocks through this.
+ * baseline line, the merge registers are folded again from a restored log, lines that waited for a newer app are
+ * folded once this app's rules know their table (0.3.0 ask A1), words the trash already wiped are made sure gone
+ * (once, and after a restore), and anything whose 7 days in the trash are over is wiped. The app unlocks through this.
  */
 export async function openSession(core: RecordCore, cipher: RowCipher, backup?: BackupCipher, migrations: readonly PayloadMigration[] = MIGRATIONS): Promise<void> {
   await runMigrations(core, cipher, migrations);
@@ -21,6 +23,7 @@ export async function openSession(core: RecordCore, cipher: RowCipher, backup?: 
   await finishRestore(core);
   await runBaseline(core);
   await rebuildStaleRegisters(core);
+  await foldWaiting(core);
   await cleanWiped(core);
   await sweepTrash(core);
 }

@@ -41,6 +41,8 @@ test('A3: the data gives today\'s decisions', () => {
     [l('cues', 'delete', { private: { old: false } }), 'r', false],
     // a table these rules don't know: only its slot says, here
     [l('planner', 'delete'), 'r', false], [l('planner', 'update'), 'w', true],
+    // a wipe, whatever the table: a words-off device never holds words to wipe (A2)
+    [l('planner', 'wiped'), 'r', true], [l('habits', 'wiped'), 'r', true],
   ];
   for (const [line, slot, touches] of cases) assert.equal(touchesWords(line, slot), touches, `${line.table} ${line.kind} ${slot}`);
 });
