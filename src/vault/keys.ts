@@ -9,8 +9,10 @@ import type { StoredVault, StoredWrap } from './stored.ts';
 
 // The key hierarchy. One master key, made at first run, is wrapped by the passphrase and by the
 // recovery code. It wraps the words key (W) and the record key (R), and the backup key is derived
-// from it. Once a vault is open only W, R and the backup key are held, none of them readable by
-// script; the master key's raw bytes are zero-filled as soon as they have been imported.
+// from it. Once sync is turned on it also wraps every version of the sync key (S) and the private
+// half of the vault signing key (VK), each bound to its own id like W and R. Once a vault is open
+// only W, R and the backup key are held, none of them readable by script; the master key's raw
+// bytes are zero-filled as soon as they have been imported.
 
 /** The version of every envelope this app makes. */
 export const ENVELOPE_V = 1;
@@ -87,10 +89,13 @@ export async function wrapMaster(
   return { method, kid, generation, kdf, iv: toBase64url(iv), ct: toBase64url(ct), created_at: now, updated_at: now };
 }
 
-/** The master key, imported twice: to open W and R, and to derive the backup key. The raw bytes are zero-filled. */
+/**
+ * The master key, imported twice: to wrap and open the keys it holds, and to derive the backup key.
+ * The raw bytes are zero-filled. Neither import can be read back out.
+ */
 export async function importMaster(raw: Uint8Array<ArrayBuffer>): Promise<{ readonly master: CryptoKey; readonly base: CryptoKey }> {
   try {
-    const master = await importAesKey(raw, ['unwrapKey']);
+    const master = await importAesKey(raw, ['wrapKey', 'unwrapKey']);
     const base = await crypto.subtle.importKey('raw', raw, 'HKDF', false, ['deriveKey']);
     return { master, base };
   } finally {
@@ -98,18 +103,60 @@ export async function importMaster(raw: Uint8Array<ArrayBuffer>): Promise<{ read
   }
 }
 
-async function openDataKey(master: CryptoKey, kid: string, id: string, wrap: Envelope): Promise<DataKey> {
+/** A key wrapped under the master key, unwrapped into a key that can't be read back out. */
+async function unwrapUnder(master: CryptoKey, kid: string, id: string, wrap: Envelope, format: 'raw' | 'pkcs8',
+  alg: AlgorithmIdentifier | EcKeyImportParams, uses: readonly KeyUsage[]): Promise<CryptoKey> {
   if (typeof wrap.v !== 'number' || wrap.v < ENVELOPE_V || !Number.isInteger(wrap.v)) throw new CipherError('damaged');
   if (wrap.v > ENVELOPE_V) throw new CipherError('newer-app');
   if (wrap.k !== kid) throw new CipherError('other-vault');
+  if (typeof id !== 'string' || id === '') throw new CipherError('damaged');
   const iv = stored(wrap.iv), ct = stored(wrap.ct);
   try {
-    const key = await crypto.subtle.unwrapKey('raw', ct, master, { name: 'AES-GCM', iv, additionalData: dkAad(wrap.v, id, kid) },
-      'AES-GCM', false, ['encrypt', 'decrypt']);
-    return { id, key };
+    return await crypto.subtle.unwrapKey(format, ct, master, { name: 'AES-GCM', iv, additionalData: dkAad(wrap.v, id, kid) },
+      alg, false, [...uses]);
   } catch {
     throw new CipherError('damaged');
   }
+}
+
+/** A key wrapped under the master key, bound to its own id and the master key's: the shape W and R are stored in. */
+async function wrapUnder(master: CryptoKey, kid: string, id: string, key: CryptoKey, format: 'raw' | 'pkcs8', random: Random): Promise<Envelope> {
+  const iv = random(IV_BYTES);
+  const ct = await crypto.subtle.wrapKey(format, key, master, { name: 'AES-GCM', iv, additionalData: dkAad(ENVELOPE_V, id, kid) });
+  return { v: ENVELOPE_V, k: kid, iv: toBase64url(iv), ct: toBase64url(new Uint8Array(ct)) };
+}
+
+async function openDataKey(master: CryptoKey, kid: string, id: string, wrap: Envelope): Promise<DataKey> {
+  return { id, key: await unwrapUnder(master, kid, id, wrap, 'raw', 'AES-GCM', ['encrypt', 'decrypt']) };
+}
+
+/** The vault signing key's algorithm: ECDSA on P-256. */
+export const VK_ALG = Object.freeze({ name: 'ECDSA', namedCurve: 'P-256' } as const);
+
+/** One version of the sync key from its 32 raw bytes, wrapped under the master key; the bytes are zero-filled. */
+export async function wrapSyncKey(master: CryptoKey, kid: string, id: string, raw: Uint8Array<ArrayBuffer>, random: Random): Promise<Envelope> {
+  try {
+    if (raw.length !== KEY_BYTES) throw new RangeError('a sync key is 32 bytes');
+    const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', true, ['encrypt']);
+    return await wrapUnder(master, kid, id, key, 'raw', random);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+/** One version of the sync key, opened under the master key. A wrong master key or a moved id fails as damaged. */
+export function openSyncKey(master: CryptoKey, kid: string, id: string, wrap: Envelope): Promise<CryptoKey> {
+  return unwrapUnder(master, kid, id, wrap, 'raw', 'AES-GCM', ['encrypt', 'decrypt']);
+}
+
+/** The vault signing key's private half, wrapped under the master key as PKCS #8; its bytes never reach script. */
+export function wrapSigningKey(master: CryptoKey, kid: string, id: string, priv: CryptoKey, random: Random): Promise<Envelope> {
+  return wrapUnder(master, kid, id, priv, 'pkcs8', random);
+}
+
+/** The vault signing key's private half, opened under the master key; it can sign and can't be read back out. */
+export function openSigningKey(master: CryptoKey, kid: string, id: string, wrap: Envelope): Promise<CryptoKey> {
+  return unwrapUnder(master, kid, id, wrap, 'pkcs8', VK_ALG, ['sign']);
 }
 
 /** Opens W and R from their wraps in the vault row. A master key from another vault fails as damaged. */
