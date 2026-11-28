@@ -60,7 +60,7 @@ const exactKeys = (value: object, keys: readonly string[]): boolean => {
 const nonEmpty = (value: unknown): value is string => typeof value === 'string' && value !== '';
 
 /** A public P-256 key with nothing else in it: x and y each 32 bytes of base64url. */
-function plainP256(value: unknown): value is JsonWebKey {
+export function plainP256(value: unknown): value is JsonWebKey {
   if (typeof value !== 'object' || value === null || Array.isArray(value) || !exactKeys(value, JWK_FIELDS)) return false;
   const { kty, crv, x, y } = value as Record<string, unknown>;
   if (kty !== 'EC' || crv !== 'P-256' || typeof x !== 'string' || typeof y !== 'string') return false;
