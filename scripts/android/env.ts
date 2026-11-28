@@ -42,7 +42,7 @@ export function childEnv(tc: Toolchain, env: Env): Record<string, string> {
 }
 
 /** Paths of the tools a build or a check needs, by name. */
-export function toolPaths(tc: Toolchain): Readonly<Record<'java' | 'keytool' | 'adb' | 'emulator' | 'sdkmanager' | 'avdmanager' | 'apkanalyzer' | 'apksigner' | 'zipalign' | 'platform', string>> {
+export function toolPaths(tc: Toolchain): Readonly<Record<'java' | 'keytool' | 'adb' | 'emulator' | 'sdkmanager' | 'avdmanager' | 'apkanalyzer' | 'apksigner' | 'zipalign' | 'dexdump' | 'platform', string>> {
   const bin = join(tc.sdk, 'cmdline-tools', 'latest', 'bin');
   const tools = join(tc.sdk, 'build-tools', BUILD_TOOLS);
   return {
@@ -55,6 +55,7 @@ export function toolPaths(tc: Toolchain): Readonly<Record<'java' | 'keytool' | '
     apkanalyzer: join(bin, 'apkanalyzer.bat'),
     apksigner: join(tools, 'apksigner.bat'),
     zipalign: join(tools, 'zipalign.exe'),
+    dexdump: join(tools, 'dexdump.exe'),
     platform: join(tc.sdk, 'platforms', PLATFORM, 'android.jar'),
   };
 }

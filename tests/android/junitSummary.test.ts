@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { failingTests, junitSummary } from '../../scripts/android/build.ts';
+import { readFileSync } from 'node:fs';
+import { failingTests, gradleTasks, junitSummary } from '../../scripts/android/build.ts';
 
 test('the JUnit result files are added up', () => {
   const a = '<testsuite name="a" tests="12" skipped="0" failures="1" errors="0" time="0.1">';
@@ -19,4 +20,12 @@ test('a failure is named as itself, not as the passing test before it', () => {
     + '</testsuite>';
   assert.deepEqual(failingTests([xml]), ['x.WatchTest.failsSecond', 'x.WatchTest.errsFourth']);
   assert.deepEqual(failingTests(['<testsuite><testcase name="ok" classname="x.A"/></testsuite>']), []);
+});
+
+test('each build keeps its own Gradle history, so one never clears or replays the other\'s outputs', () => {
+  assert.deepEqual(gradleTasks('release'), ['--project-cache-dir', '.gradle-release', 'assembleRelease']);
+  assert.deepEqual(gradleTasks('release-tests'), ['--project-cache-dir', '.gradle-tests', 'assembleRelease', '-PdcTests']);
+  assert.deepEqual(gradleTasks('test'), [':app:testDebugUnitTest']);
+  const ignored = readFileSync(new URL('../../android/.gitignore', import.meta.url), 'utf8').split(/\r?\n/);
+  for (const dir of ['.gradle-release/', '.gradle-tests/']) assert.ok(ignored.includes(dir), dir);
 });

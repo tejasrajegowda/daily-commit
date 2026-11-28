@@ -2,6 +2,9 @@
 // hostname would be a new origin, and the stored record lives under the old one), no debuggable
 // build, no web debugging or logging, web assets that pass the release check and are exactly what
 // was synced, and the leak paths: backup rules, permissions, what other apps can reach, the web view.
+// From 0.2.0 (D-42) also the internet: INTERNET only beside DriveSync, no other class of ours reaching
+// the network, every plugin of ours registered (the refusing stubs among them), the npm plugins exactly
+// the expected ones, DriveCore carrying exactly the reviewed routes, and no tests-only panel in a release.
 // Run by `npm run android:build`, or on its own with `npm run android:check`.
 // node scripts/android/apk-check.ts → one line per problem, exit 1 if there is any.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -11,6 +14,9 @@ import { runSyncCommand } from './proc.ts';
 import { childEnv, toolchain, toolPaths } from './env.ts';
 import { RELEASE_CERT_SHA256, signersOf } from './signing.ts';
 import { ACTIVITY, APP_ID, RELEASE_ID, TESTS_ID } from './appId.ts';
+import { constStrings, dumpOurClasses, OUR_PREFIX, registeredPlugins, staticValue } from './dex.ts';
+import { EXPECTED_OURS, EXPECTED_SYNCED, syncedClasses } from './pluginInventory.ts';
+import { DRIVE_HOST, DRIVE_ROUTES } from './routes.ts';
 
 export const UNSIGNED_APK = 'android/app/build/outputs/apk/release/app-release-unsigned.apk';
 export const SIGNED_APK = 'android/app/build/outputs/apk/release/app-release.apk';
@@ -33,6 +39,8 @@ export function newestReleaseApk(id: string = APP_ID): string | undefined {
   return best?.path;
 }
 const PUBLIC_DIR = 'android/app/src/main/assets/public';
+/** Where the APK's dex files are put for dexdump: a build output folder, overwritten each run. */
+const DEX_DIR = 'android/app/build/outputs/dex-check';
 const TEXT = new Set(['.html', '.js', '.mjs', '.css', '.json', '.txt', '.svg', '.map']);
 
 export interface ApkView {
@@ -41,11 +49,22 @@ export interface ApkView {
   readonly publicFiles: ReadonlyMap<string, string>;  // android/app/src/main/assets/public/**, text files' text
   readonly apkPublicList: readonly string[];          // the APK's entries under assets/public/, relative
   readonly resources?: ReadonlyMap<string, string>;   // Task 2a: res/xml/…, res/layout/… as decoded XML
+  readonly dex?: ReadonlyMap<string, string>;         // Task 4.3: our classes (Lapp/dailycommit/…;) as dexdump prints them
+  readonly plugins?: string;                          // Task 4.3: assets/capacitor.plugins.json
 }
 
-/** The app has no internet: its pages load from https://localhost through Capacitor's own request handling,
- *  proven on the emulator without the permission, so a build that asks for it is refused. */
-export const INTERNET_ALLOWED = false;
+/** D-42: the internet for one purpose only, sync through Google Drive. INTERNET is allowed only when the APK holds DriveSync. */
+export const INTERNET = 'android.permission.INTERNET';
+const DRIVE_SYNC = 'Lapp/dailycommit/sync/DriveSync;';
+const DRIVE_CORE = 'Lapp/dailycommit/sync/DriveCore;';
+const MAIN_ACTIVITY = 'Lapp/dailycommit/MainActivity;';
+/** The one network class: DriveHttp and what javac makes inside it (DriveHttp$Https, its lambdas). */
+const NETWORK_CLASS = /^Lapp\/dailycommit\/sync\/DriveHttp(\$[\w$]+)?;$/;
+/** PageWalls clears the process cookie handler, and that is all it may name of java.net. */
+const PAGE_WALLS = 'Lapp/dailycommit/shell/PageWalls;';
+const COOKIE_HANDLER = 'Ljava/net/CookieHandler;';
+/** What reaching the network looks like in a class's dex text. */
+const NETWORK_REFS = /Ljava\/net\/[\w$/]+;|Ljavax\/net\/[\w$/]+;|okhttp|HttpURLConnection|Lorg\/chromium\/net\/[\w$/]+;/gi;
 export const RULES_PATH = 'res/xml/data_extraction_rules.xml';
 export const LAYOUT_PATH = 'res/layout/capacitor_bridge_layout_main.xml';
 const ALLOWED_PERMISSIONS = new Set([
@@ -54,7 +73,7 @@ const ALLOWED_PERMISSIONS = new Set([
   'android.permission.USE_BIOMETRIC',            // the phone's own fingerprint or PIN prompt
   'android.permission.RECEIVE_BOOT_COMPLETED',   // the notification plugin's: reminders after a restart
   'android.permission.WAKE_LOCK',
-  ...(INTERNET_ALLOWED ? ['android.permission.INTERNET'] : []),
+  INTERNET,                                      // only beside DriveSync (internetProblems)
 ]);
 /** AndroidX's own permission is named after the app id, so it follows the id of the build being checked. */
 const receiverPermission = (id: string) => `${id}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`;
@@ -69,7 +88,65 @@ const NO_EXCLUDE_DESCENDANTS = new Set(['noExcludeDescendants', '8', '0x8']);   
  * capacitor.config.json is the release id in both builds: it is not what Android calls the app.
  */
 export function apkProblems(apk: ApkView, id: string = RELEASE_ID): string[] {
-  return [...manifestProblems(apk.manifest, id), ...configProblems(apk.config), ...assetProblems(apk), ...(apk.resources ? leakProblems(apk, id) : [])];
+  return [...manifestProblems(apk.manifest, id), ...configProblems(apk.config), ...assetProblems(apk, id), ...(apk.resources ? leakProblems(apk, id) : []),
+    ...internetProblems(apk), ...(apk.dex ? dexProblems(apk.dex) : []), ...(apk.plugins !== undefined ? pluginsProblems(apk.plugins) : [])];
+}
+
+/** INTERNET only when the APK holds DriveSync, the one door it is for (D-42). */
+function internetProblems(apk: ApkView): string[] {
+  const asked = tags(apk.manifest).some(t => (t.name === 'uses-permission' || t.name === 'uses-permission-sdk-23') && attr(t.attrs, 'android:name') === INTERNET);
+  if (!asked) return [];
+  if (apk.dex === undefined) return ['manifest: INTERNET is requested and the dex was not read to check it is for DriveSync'];
+  return apk.dex.has(DRIVE_SYNC) ? [] : [`manifest: INTERNET is requested without ${dotted(DRIVE_SYNC)} in the dex`];
+}
+
+const dotted = (descriptor: string) => descriptor.replace(/^L/, '').replace(/;$/, '').replaceAll('/', '.');
+
+/** Our classes as built: one network class, every plugin of ours registered, DriveCore holding the reviewed routes and host. */
+function dexProblems(dex: ReadonlyMap<string, string>): string[] {
+  const problems: string[] = [];
+  for (const [cls, text] of dex) {
+    if (!cls.startsWith(OUR_PREFIX) || NETWORK_CLASS.test(cls)) continue;
+    const refs = [...new Set([...text.matchAll(NETWORK_REFS)].map(m => m[0]))];
+    const reaching = cls === PAGE_WALLS ? refs.filter(r => r !== COOKIE_HANDLER) : refs;
+    if (reaching.length) problems.push(`dex: ${dotted(cls)} reaches the network (${reaching.join(', ')}); only sync/DriveHttp may`);
+  }
+  const main = dex.get(MAIN_ACTIVITY);
+  if (main === undefined) problems.push(`dex: ${ACTIVITY} is missing`);
+  else {
+    const registered = registeredPlugins(main);
+    if (registered.join(',') !== EXPECTED_OURS.join(',')) {
+      problems.push(`dex: MainActivity registers ${registered.join(', ') || 'nothing'}, not ${EXPECTED_OURS.join(', ')}`);
+    }
+  }
+  if (dex.has(DRIVE_SYNC)) {
+    const core = dex.get(DRIVE_CORE);
+    if (core === undefined) problems.push(`dex: DriveSync without ${dotted(DRIVE_CORE)}`);
+    else {
+      if (staticValue(core, 'HOST') !== DRIVE_HOST) problems.push(`dex: DriveCore's host is not ${DRIVE_HOST}`);
+      // every row's path is there; besides them, only an {id} row's path up to the id (DriveCore appends the id)
+      const paths = new Set(constStrings(core).filter(s => s.startsWith('/') && s !== '/'));
+      const reviewed = DRIVE_ROUTES.map(r => r.path);
+      const idStarts = reviewed.filter(p => p.includes('{id}')).map(p => p.slice(0, p.indexOf('{id}')));
+      const missing = reviewed.filter(p => !paths.has(p));
+      const extra = [...paths].filter(p => !reviewed.includes(p) && !idStarts.includes(p));
+      if (missing.length || extra.length) {
+        problems.push(`dex: DriveCore's route paths differ from the reviewed table: ${[...missing.map(p => `missing ${p}`), ...extra.map(p => `not in the table ${p}`)].join(', ')}`);
+      }
+    }
+  }
+  return problems;
+}
+
+/** The npm plugins cap sync put into the APK: exactly the expected ones. */
+function pluginsProblems(json: string): string[] {
+  let classes: string[];
+  try {
+    classes = syncedClasses(json).sort();
+  } catch {
+    return ['assets: capacitor.plugins.json is not a readable list'];
+  }
+  return classes.join(',') === EXPECTED_SYNCED.join(',') ? [] : [`assets: capacitor.plugins.json lists ${classes.join(', ')}, not ${EXPECTED_SYNCED.join(', ')}`];
 }
 
 interface Tag { readonly name: string; readonly attrs: string; readonly body: string }
@@ -187,8 +264,9 @@ function configProblems(text: string): string[] {
   return problems;
 }
 
-function assetProblems(apk: ApkView): string[] {
-  const problems = releaseProblems(apk.publicFiles).map(p => `assets/public/${p}`);
+function assetProblems(apk: ApkView, id: string): string[] {
+  // only the tests app may carry the tests-only panel (Ruling P10), whatever the web build was told
+  const problems = releaseProblems(apk.publicFiles, { testsBuild: id === TESTS_ID }).map(p => `assets/public/${p}`);
   const synced = [...apk.publicFiles.keys()].sort();
   const packed = [...apk.apkPublicList].sort();
   if (synced.join('\n') !== packed.join('\n')) problems.push(`assets/public: the APK carries ${packed.length} file(s), ${synced.length} were synced`);
@@ -257,6 +335,8 @@ if (import.meta.main) {
       publicFiles: readPublic(PUBLIC_DIR),
       apkPublicList,
       resources: new Map([RULES_PATH, LAYOUT_PATH].flatMap(p => { const xml = readResource(p, env, tool, apk); return xml === undefined ? [] : [[p, xml] as const]; })),
+      dex: dumpOurClasses(apk, toolPaths(tc).dexdump, DEX_DIR),
+      plugins: apkanalyzer('files cat --file /assets/capacitor.plugins.json', env, tool, apk),
     }, id);
     // When a certificate is pinned, the signed APK must carry that one signer. An empty pin is Step 0, still to come.
     if ((apk === SIGNED_APK || apk === TESTS_APK) && RELEASE_CERT_SHA256 !== '') {

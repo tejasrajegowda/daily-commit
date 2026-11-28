@@ -6,8 +6,10 @@
 
 export const RELEASE_ID = 'app.dailycommit';
 export const TESTS_ID = 'app.dailycommit.tests';
+/** The Java package of our native code, the same in both builds (not an app id, though the text is the release id's). */
+export const JAVA_PACKAGE = 'app.dailycommit';
 /** The launcher screen's class, the same in both builds. A relative `.MainActivity` would resolve under the tests id to a class that doesn't exist. */
-export const ACTIVITY = 'app.dailycommit.MainActivity';
+export const ACTIVITY = `${JAVA_PACKAGE}.MainActivity`;
 
 /** The flags that say a run is about the tests build. */
 const TESTS_FLAGS = ['--tests', '--tablet', '--tests-build'];

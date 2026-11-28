@@ -1,0 +1,156 @@
+import { fromBase64url, toBase64url } from '../vault/encoding.ts';
+
+// The one door between the sync engine and Google Drive. The engine knows only DriveTransport; on
+// Android it is the DriveSync plugin (the app's only native network code), adapted here. Bytes cross
+// the bridge as base64url, every failure comes back as DriveFailed with one of six kinds, and an
+// answer of the wrong shape is refused rather than passed on.
+
+/** One file in the app's Drive folder, as a listing gives it. */
+export interface DriveFile { readonly id: string; readonly name: string; readonly size: number }
+
+/** Why a Drive call failed: no connection, the grant is gone, Drive is full, no such file, Google's side, or anything else. */
+export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused';
+
+export interface DriveTransport {
+  /** Gets a token for the app folder. Interactive may show Google's consent screen; otherwise it never does. */
+  authorize(interactive: boolean): Promise<'ready' | DriveError>;
+  /** Every file of the app folder, every page of the listing. */
+  list(): Promise<readonly DriveFile[]>;
+  generateIds(count: number): Promise<readonly string[]>;
+  /** Creates the file under an id from generateIds; a retried create whose first try landed answers exists. */
+  create(id: string, name: string, bytes: Uint8Array): Promise<'created' | 'exists'>;
+  update(id: string, bytes: Uint8Array): Promise<void>;
+  /** The file's bytes, or undefined when Drive no longer has it. */
+  read(id: string): Promise<Uint8Array | undefined>;
+  /** Deletes the file for good (never the trash); one already gone is done. */
+  remove(id: string): Promise<void>;
+  /** Drops the token and the grant asked for on this device. Google's grant itself is never revoked. */
+  forget(): Promise<void>;
+}
+
+export class DriveFailed extends Error {
+  readonly kind: DriveError;
+  constructor(kind: DriveError) {
+    super(`Drive: ${kind}`);
+    this.name = 'DriveFailed';
+    this.kind = kind;
+  }
+}
+
+/** The only scope the app asks for: its own hidden folder in the user's Drive. */
+export const APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+
+/** The DriveSync plugin's calls as the bridge carries them (android/.../sync/DriveSync.java). Failures reject with the kind as code. */
+export interface DriveSyncPlugin {
+  authorize(o: { interactive: boolean; scopes: string[]; account?: string }): Promise<
+    { readonly kind: 'ready'; readonly account: string | null } | { readonly kind: 'auth' | 'offline' | 'refused' }>;
+  list(): Promise<{ readonly files: readonly { readonly id: string; readonly name: string; readonly size: number }[] }>;
+  generateIds(o: { count: number }): Promise<{ readonly ids: readonly string[] }>;
+  create(o: { id: string; name: string; bytes: string }): Promise<{ readonly result: 'created' | 'exists' }>;
+  update(o: { id: string; bytes: string }): Promise<void>;
+  read(o: { id: string }): Promise<{ readonly bytes: string }>;
+  remove(o: { id: string }): Promise<void>;
+  forget(): Promise<void>;
+}
+
+export interface DriveOptions {
+  /** The account Google gave with an earlier grant, so a later authorize names it and no chooser appears. */
+  readonly account?: string | null;
+  /** Told the account each time Google gives one with a grant, so the caller can keep it. */
+  readonly onAccount?: (account: string) => void;
+}
+
+const KINDS: ReadonlySet<string> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused']);
+
+/** The kind a rejection carries; a code outside the six (or none) is refused. */
+function kindOf(e: unknown): DriveError {
+  const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
+  return typeof code === 'string' && KINDS.has(code) ? (code as DriveError) : 'refused';
+}
+
+const refused = (): never => { throw new DriveFailed('refused'); };
+const isCount = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+
+/** Runs one plugin call; any rejection becomes DriveFailed with its kind. */
+async function call<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (e) {
+    throw new DriveFailed(kindOf(e));
+  }
+}
+
+function bytesFrom(text: unknown): Uint8Array {
+  if (typeof text !== 'string') return refused();
+  try {
+    return fromBase64url(text);
+  } catch {
+    return refused();
+  }
+}
+
+/** The Android DriveTransport over the DriveSync plugin. */
+export function capacitorDrive(plugin: DriveSyncPlugin, options: DriveOptions = {}): DriveTransport {
+  let account = options.account ?? null;
+  return {
+    async authorize(interactive) {
+      let answer: unknown;
+      try {
+        answer = await plugin.authorize({ interactive, scopes: [APPDATA_SCOPE], ...(account !== null && { account }) });
+      } catch (e) {
+        return kindOf(e);
+      }
+      const a = (typeof answer === 'object' && answer !== null ? answer : {}) as { kind?: unknown; account?: unknown };
+      if (a.kind === 'ready') {
+        if (a.account !== null && typeof a.account !== 'string') return 'refused';
+        if (typeof a.account === 'string') {
+          account = a.account;
+          options.onAccount?.(a.account);
+        }
+        return 'ready';
+      }
+      return a.kind === 'auth' || a.kind === 'offline' ? a.kind : 'refused';
+    },
+    async list() {
+      const got = await call(() => plugin.list());
+      const files: unknown = (got as { files?: unknown } | undefined)?.files;
+      if (!Array.isArray(files)) return refused();
+      return files.map((f: unknown) => {
+        const { id, name, size } = (typeof f === 'object' && f !== null ? f : {}) as { id?: unknown; name?: unknown; size?: unknown };
+        if (typeof id !== 'string' || typeof name !== 'string' || !isCount(size)) return refused();
+        return { id, name, size };
+      });
+    },
+    async generateIds(count) {
+      if (!isCount(count) || count < 1 || count > 1000) return refused();
+      const ids: unknown = (await call(() => plugin.generateIds({ count })) as { ids?: unknown } | undefined)?.ids;
+      if (!Array.isArray(ids) || ids.length !== count || !ids.every(i => typeof i === 'string')) return refused();
+      return ids as string[];
+    },
+    async create(id, name, bytes) {
+      const result: unknown = (await call(() => plugin.create({ id, name, bytes: toBase64url(bytes) })) as { result?: unknown } | undefined)?.result;
+      return result === 'created' || result === 'exists' ? result : refused();
+    },
+    async update(id, bytes) {
+      await call(() => plugin.update({ id, bytes: toBase64url(bytes) }));
+    },
+    async read(id) {
+      let got: { bytes?: unknown } | undefined;
+      try {
+        got = await plugin.read({ id });
+      } catch (e) {
+        const kind = kindOf(e);
+        if (kind === 'missing') return undefined;
+        throw new DriveFailed(kind);
+      }
+      return bytesFrom(got?.bytes);
+    },
+    async remove(id) {
+      await call(() => plugin.remove({ id }));
+    },
+    async forget() {
+      account = null;
+      await call(() => plugin.forget());
+    },
+  };
+}

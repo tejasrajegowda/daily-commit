@@ -7,14 +7,20 @@ import { extname, join, relative, sep } from 'node:path';
 
 /** Text that only the harness or the tests contain. */
 const HARNESS_MARKS = ['seedRecord', 'fakePlugin', 'HARNESS_', 'CANARY'];
+/** The mark the tests-only sync panel carries (Ruling P10): compiled in only for the tests app, never in a release. */
+export const TESTS_PANEL_MARK = 'dc-sync-tests-panel';
 const TEXT = new Set(['.html', '.js', '.mjs', '.css', '.json', '.txt', '.svg', '.map']);
 
-/** Every problem with a build, given as its files' paths (with "/") and text. */
-export function releaseProblems(files: ReadonlyMap<string, string>): string[] {
+/**
+ * Every problem with a build, given as its files' paths (with "/") and text. `testsBuild` is the tests
+ * app's bundle, the only one that may carry the tests-only panel.
+ */
+export function releaseProblems(files: ReadonlyMap<string, string>, options: { readonly testsBuild?: boolean } = {}): string[] {
   const problems: string[] = [];
   for (const [path, text] of files) {
     if (/harness/i.test(path)) problems.push(`${path}: a harness file`);
     for (const mark of HARNESS_MARKS) if (text.includes(mark)) problems.push(`${path}: contains ${mark}`);
+    if (!options.testsBuild && text.includes(TESTS_PANEL_MARK)) problems.push(`${path}: contains ${TESTS_PANEL_MARK} (the tests-only panel)`);
     if (!path.endsWith('.html')) continue;
     for (const tag of text.matchAll(/<script\b([^>]*)>/gi)) if (!/\bsrc\s*=/.test(tag[1] ?? '')) problems.push(`${path}: an inline script`);
     if (/<style\b/i.test(text)) problems.push(`${path}: a style element`);
@@ -59,7 +65,9 @@ function readBuild(dir: string): Map<string, string> {
 }
 
 if (import.meta.main) {
-  const problems = releaseProblems(readBuild('dist'));
+  // the tests app's bundle (DC_TESTS_BUILD=1, set by scripts/android/build.ts release-tests) may carry the panel;
+  // the release APK's check refuses it whatever this run was told (scripts/android/apk-check.ts)
+  const problems = releaseProblems(readBuild('dist'), { testsBuild: process.env.DC_TESTS_BUILD === '1' });
   for (const p of problems) console.log(p);
   console.log(problems.length ? `release check: ${problems.length} problem(s)` : 'release check: clean');
   process.exitCode = problems.length ? 1 : 0;

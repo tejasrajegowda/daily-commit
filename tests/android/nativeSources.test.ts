@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { DRIVE_HOST, DRIVE_ROUTES, readRoutes } from '../../scripts/android/routes.ts';
 import { join } from 'node:path';
 
 const JAVA = join(import.meta.dirname, '..', '..', 'android', 'app', 'src', 'main', 'java', 'app', 'dailycommit');
@@ -282,4 +283,69 @@ test('Google\'s consent screen is a hand-off our code started, and the mark ends
   assert.ok(src.lastIndexOf('HandOff.begin(SystemClock.elapsedRealtime());', launch) > src.lastIndexOf('getActivity().runOnUiThread(', launch));
   assert.match(methodBody(read('sync/DriveSync.java'), 'private void consented('), /^\s*endHandOff\(\);/);
   assert.equal([...src.matchAll(/HandOff\.end\(\)/g)].length, 1);
+});
+
+// The internet amendment (Task 4.3): one network class in the whole app, and every request a row of one table.
+const ALL_JAVA = (dir: string = JAVA, at = ''): string[] => readdirSync(join(dir)).flatMap(name => {
+  const p = join(dir, name);
+  return statSync(p).isDirectory() ? ALL_JAVA(p, `${at}${name}/`) : [`${at}${name}`];
+});
+
+/** What a source file reaches of the network: imports of network packages, and network types named in code. */
+export function networkUses(src: string): string[] {
+  const live = liveLines(src);
+  const uses = [...live.matchAll(/^import\s+(?:static\s+)?((?:java\.net|javax\.net|okhttp3?|com\.squareup\.okhttp|org\.chromium\.net)\.[\w.*]+);/gm)].map(m => m[1] ?? '');
+  const code = live.replace(/^import\s.*$/gm, '');
+  for (const m of code.matchAll(/\b(?:java\.net\.\w+|javax\.net\.[\w.]+|okhttp3?\b|HttpURLConnection|HttpsURLConnection|URLConnection|SSLSocket\w*|Socket\b|DatagramSocket|SocketChannel|Cronet\w*)/g)) uses.push(m[0]);
+  return uses;
+}
+
+test('in the whole app, only sync/DriveHttp.java reaches the network; PageWalls only clears the process cookie handler', () => {
+  const files = ALL_JAVA();
+  assert.ok(files.includes('sync/DriveHttp.java') && files.includes('shell/PageWalls.java') && files.length >= 20, files.join(' '));
+  for (const f of files) {
+    const uses = networkUses(read(f));
+    if (f === 'sync/DriveHttp.java') assert.ok(uses.length > 0, f);
+    else if (f === 'shell/PageWalls.java') assert.deepEqual(uses, ['java.net.CookieHandler'], f);
+    else assert.deepEqual(uses, [], f);
+  }
+  assert.match(liveLines(read('shell/PageWalls.java')), /CookieHandler\.setDefault\(null\);/);
+  assert.doesNotMatch(liveLines(read('shell/PageWalls.java')), /CookieHandler\.setDefault\((?!null\))/);
+});
+
+test('the network check sees an import, a type named in full, and the usual network classes', () => {
+  assert.deepEqual(networkUses('import java.net.URL;\nclass A {}'), ['java.net.URL']);
+  assert.deepEqual(networkUses('class A { Object u = new java.net.URL("x"); }'), ['java.net.URL']);
+  assert.deepEqual(networkUses('import okhttp3.OkHttpClient;'), ['okhttp3.OkHttpClient']);
+  assert.deepEqual(networkUses('class A { HttpURLConnection c; }'), ['HttpURLConnection']);
+  assert.deepEqual(networkUses('class A { javax.net.ssl.SSLSocketFactory f; }'), ['javax.net.ssl.SSLSocketFactory']);
+  assert.deepEqual(networkUses('// java.net.URL in a comment\nclass A {}'), []);
+});
+
+test('our native code is Java only: no Kotlin file of ours', () => {
+  const main = join(import.meta.dirname, '..', '..', 'android', 'app', 'src', 'main');
+  const kotlin = (dir: string): string[] => readdirSync(dir).flatMap(n => {
+    const p = join(dir, n);
+    return statSync(p).isDirectory() ? kotlin(p) : n.endsWith('.kt') || n.endsWith('.kts') ? [p] : [];
+  });
+  assert.deepEqual(kotlin(main), []);
+});
+
+test('every request DriveCore can make is a row of its one table, and the table is exactly the reviewed routes', () => {
+  const core = read('sync/DriveCore.java');
+  assert.deepEqual(readRoutes(core), DRIVE_ROUTES);
+  assert.match(core, new RegExp(`public static final String HOST = "${DRIVE_HOST.replace(/\./g, '\.')}";`));
+  for (const r of DRIVE_ROUTES) {
+    assert.ok(['GET', 'POST', 'PATCH', 'DELETE'].includes(r.method), r.path);
+    assert.match(r.path, /^\/(upload\/)?drive\/v3\/files(\/generateIds|\/\{id\})?$/, r.path);
+  }
+  // a request is sent only once it is matched to a row, here and again in DriveHttp before a connection opens
+  assert.match(liveLines(core), /for \(Route route : ROUTES\) if \(route\.matches\(/);
+});
+
+test('the route reader takes rows as written and refuses one it can\'t read', () => {
+  const src = 'List<Route> ROUTES = list(\n new Route("GET", "/a", "k", V, "j", "x"),\n new Route("DELETE", "/b/{id}"));';
+  assert.deepEqual(readRoutes(src), [{ method: 'GET', path: '/a', query: [['k', 'V'], ['j', '"x"']] }, { method: 'DELETE', path: '/b/{id}', query: [] }]);
+  assert.throws(() => readRoutes('List<Route> ROUTES = list(new Route(METHOD, "/a"));'));
+  assert.throws(() => readRoutes('List<Route> ROUTES = list(new Route("GET", "/a", "k"));'));
 });

@@ -1,8 +1,10 @@
 # daily-commit
 
-A small, private habit tracker and day planner with a built-in diary. Local-first and
-offline: everything is stored on the device, and anything written in it is encrypted before it
-is stored.
+A small, private habit tracker and day planner with a built-in diary. Local-first: everything
+is stored on the device, and anything written in it is encrypted before it is stored. From 0.2.0
+the app may use the internet for one purpose only, syncing its locked record through the user's
+own Google Drive app folder: sync is off until the user turns it on, with sync off the app never
+opens a connection, and only Google hosts are contacted, with only data sealed on the device.
 
 **Status:** in development (Beta 1: an Android app built from this repo and installed directly on
 a phone; no store listing).

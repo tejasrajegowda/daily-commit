@@ -44,6 +44,18 @@ export function failingTests(xmlTexts: readonly string[]): string[] {
   return names;
 }
 
+/**
+ * Gradle's arguments for each mode. The release and tests apps each keep their own Gradle history
+ * (--project-cache-dir): with one shared history, building one app made Gradle clear the other's build
+ * folder as stale outputs and then replay the other's last run of the same task against files it had
+ * just removed (a release build failing in dexBuilderRelease on the tests build's R.jar).
+ */
+export function gradleTasks(mode: 'release' | 'release-tests' | 'test'): string[] {
+  if (mode === 'release') return ['--project-cache-dir', '.gradle-release', 'assembleRelease'];
+  if (mode === 'release-tests') return ['--project-cache-dir', '.gradle-tests', 'assembleRelease', '-PdcTests'];
+  return [':app:testDebugUnitTest'];
+}
+
 function stamp(d: Date): string {
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
@@ -83,9 +95,20 @@ async function gradle(mode: string, tasks: readonly string[], java: string, env:
   return code;
 }
 
-function npmBuild(): number {
+/**
+ * The web build's environment: DC_TESTS_BUILD=1 for the tests app (Vite compiles the tests-only panel in), and
+ * never set for the release, even when the shell had it.
+ */
+export function webBuildEnv(tests: boolean, env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) if (v !== undefined && k !== 'DC_TESTS_BUILD') out[k] = v;
+  if (tests) out.DC_TESTS_BUILD = '1';
+  return out;
+}
+
+function npmBuild(tests: boolean): number {
   // npm is a shell script on Windows, so it goes through the shell as one fixed string
-  return runSyncCommand('npm run build', { stdio: 'inherit', shell: true }).status ?? 1;
+  return runSyncCommand('npm run build', { stdio: 'inherit', shell: true, env: webBuildEnv(tests, process.env) }).status ?? 1;
 }
 
 function node(args: readonly string[], env: Record<string, string>): number {
@@ -111,12 +134,12 @@ async function main(mode: string | undefined): Promise<number> {
   let code: number;
   if (mode === 'release' || mode === 'release-tests') {
     const tests = mode === 'release-tests';
-    code = npmBuild();
+    code = npmBuild(tests);
     if (code === 0) code = node(['node_modules/@capacitor/cli/bin/capacitor', 'sync', 'android'], env);
-    if (code === 0) code = await gradle(mode, tests ? ['assembleRelease', '-PdcTests'] : ['assembleRelease'], java, env);
+    if (code === 0) code = await gradle(mode, gradleTasks(mode), java, env);
     if (code === 0) code = node(tests ? ['scripts/android/apk-check.ts', '--tests-build'] : ['scripts/android/apk-check.ts'], env);
   } else {
-    code = await gradle(mode, [':app:testDebugUnitTest'], java, env);
+    code = await gradle(mode, gradleTasks(mode), java, env);
     const xml = existsSync(RESULTS_DIR)
       ? readdirSync(RESULTS_DIR).filter(f => f.endsWith('.xml')).map(f => readFileSync(join(RESULTS_DIR, f), 'utf8'))
       : [];

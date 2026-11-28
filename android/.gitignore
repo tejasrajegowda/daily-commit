@@ -21,6 +21,9 @@ out/
 
 # Gradle files
 .gradle/
+# each app build keeps its own Gradle history (scripts/android/build.ts gradleTasks)
+.gradle-release/
+.gradle-tests/
 build/
 
 # Local configuration file (sdk path, etc)
