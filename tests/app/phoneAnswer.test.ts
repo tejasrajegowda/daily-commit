@@ -12,7 +12,7 @@ test('the give-up is 15 seconds, on the calls that need no one\'s finger', async
 
 test('an answer in time is the answer, and no timer is left behind', async () => {
   const p = answering(fakePlugin().plugin, 60_000);
-  assert.deepEqual(await p.status(), { modes: [] });                     // the test would hang a minute if the timer stayed
+  assert.deepEqual(await p.status(), { modes: [], flavours: {} });                  // the test would hang a minute if the timer stayed
 });
 
 test('the phone\'s own prompt has no give-up: the person is in it', async () => {

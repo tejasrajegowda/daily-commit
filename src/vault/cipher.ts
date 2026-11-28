@@ -22,8 +22,11 @@ export interface EnvelopeContext {
   readonly slot: Slot;
 }
 
-/** Why a locked value would not open. Never "wrong passphrase": that is a different question. */
-export type OpenFailure = 'newer-app' | 'other-vault' | 'damaged';
+/**
+ * Why a locked value would not open. Never "wrong passphrase": that is a different question.
+ * `no-words-key`: a words-off device (design §3.3) holds no words key, so it can neither seal nor open words.
+ */
+export type OpenFailure = 'newer-app' | 'other-vault' | 'damaged' | 'no-words-key';
 
 export class CipherError extends Error {
   readonly failure: OpenFailure;
@@ -39,6 +42,8 @@ export class CipherError extends Error {
  * never made inside a storage transaction: the transaction would end before the answer came back.
  */
 export interface RowCipher {
+  /** set when it holds the record key only: sealing or opening a `w` slot rejects with CipherError('no-words-key') */
+  readonly wordsOff?: boolean;
   seal(ctx: EnvelopeContext, plain: Uint8Array): Promise<Envelope>;
   open(ctx: EnvelopeContext, env: Envelope): Promise<Uint8Array>;
 }

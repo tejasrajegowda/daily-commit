@@ -19,6 +19,7 @@ import java.io.File;
 import java.io.IOException;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -26,7 +27,8 @@ import java.util.function.Consumer;
 import org.json.JSONObject;
 
 /**
- * The vault's five calls (src/vault/plugin.ts). The work runs on one thread, in order; the phone's
+ * The vault's five calls (src/vault/plugin.ts). A copy holds the master key or a words-off device's
+ * data payload (its flavour); the bridge carries either as base64url text, for a moment. The work runs on one thread, in order; the phone's
  * own prompt runs on the main thread and is marked as a hand-off the app started itself.
  * Ending that mark goes through the shell, which locks if the activity is no longer started.
  * Nothing here logs.
@@ -58,8 +60,11 @@ public class VaultPlugin extends Plugin {
             for (VaultCore.Mode mode : core.status()) modes.put(mode.id);
             String codeAlias = core.aliasOf(VaultCore.Mode.OWN_CODE);
             String level = codeAlias == null ? null : keys.levelOf(codeAlias);
+            JSObject flavours = new JSObject();
+            for (Map.Entry<VaultCore.Mode, VaultCore.Flavour> e : core.flavours().entrySet()) flavours.put(e.getKey().id, e.getValue().id);
             JSObject out = new JSObject();
             out.put("modes", modes);
+            out.put("flavours", flavours);
             // put(name, null) drops the name. The bridge must see codeKey as null.
             out.put("codeKey", level == null ? JSONObject.NULL : level);
             call.resolve(out);
@@ -70,10 +75,11 @@ public class VaultPlugin extends Plugin {
     public void enrol(PluginCall call) {
         run(call, () -> {
             VaultCore.Mode mode = VaultCore.Mode.of(call.getString("mode", ""));
-            byte[] key = Codec.fromBase64url(call.getString("masterKey", ""));
+            VaultCore.Flavour flavour = VaultCore.Flavour.of(call.getString("flavour", VaultCore.Flavour.MASTER.id));
+            byte[] key = Codec.fromBase64url(call.getString("secret", ""));
             try {
                 if (mode == VaultCore.Mode.OWN_CODE) {
-                    core.enrolCode(key, call.getString("code"));
+                    core.enrolCode(flavour, key, call.getString("code"));
                     call.resolve();
                     return;
                 }
@@ -81,7 +87,7 @@ public class VaultPlugin extends Plugin {
                     call.reject("This phone has no screen lock.", "no-screen-lock");
                     return;
                 }
-                VaultCore.Step step = core.beginEnrol(mode, key);
+                VaultCore.Step step = core.beginEnrol(mode, flavour, key);
                 prompt(step, mode == VaultCore.Mode.FINGERPRINT ? "Not now" : null, allowed -> run(call, () -> {
                     if (!allowed) {
                         core.cancelled(step);
@@ -113,7 +119,7 @@ public class VaultPlugin extends Plugin {
                     return;
                 }
                 VaultCore.Opened opened = core.finishOpen(step);
-                call.resolve(opened.kind == VaultCore.Opened.Kind.KEY ? keyResult(opened.key()) : kind("Missing"));
+                call.resolve(opened.kind == VaultCore.Opened.Kind.KEY ? keyResult(opened.flavour, opened.key()) : kind("Missing"));
             }));
         });
     }
@@ -123,7 +129,7 @@ public class VaultPlugin extends Plugin {
         run(call, () -> {
             VaultCore.CodeCheck check = core.verifyCode(call.getString("code", ""));
             if (check.kind == VaultCore.CodeCheck.Kind.KEY) {
-                call.resolve(keyResult(check.key()));
+                call.resolve(keyResult(check.flavour, check.key()));
             } else if (check.kind == VaultCore.CodeCheck.Kind.WRONG_CODE) {
                 JSObject out = kind("WrongCode");
                 out.put("triesLeft", check.triesLeft);
@@ -210,9 +216,11 @@ public class VaultPlugin extends Plugin {
         return out;
     }
 
-    private static JSObject keyResult(byte[] key) {
-        JSObject out = kind("Key");
-        out.put("masterKey", Codec.toBase64url(key));
+    /** A master copy answers Key with the master key; a data copy answers Data with its payload. */
+    private static JSObject keyResult(VaultCore.Flavour flavour, byte[] key) {
+        boolean master = flavour == VaultCore.Flavour.MASTER;
+        JSObject out = kind(master ? "Key" : "Data");
+        out.put(master ? "masterKey" : "payload", Codec.toBase64url(key));
         Arrays.fill(key, (byte) 0);
         return out;
     }

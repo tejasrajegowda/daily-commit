@@ -6,6 +6,7 @@
 // words are `CANARY-TEST n`.
 import assert from 'node:assert/strict';
 import { openRecord, type RecordCore } from '../../src/record/core.ts';
+import { CipherError, type RowCipher } from '../../src/vault/cipher.ts';
 import type { RecordDb } from '../../src/record/db.ts';
 import type { ApplyOptions } from '../../src/record/apply.ts';
 import { openLine } from '../../src/record/changes.ts';
@@ -81,8 +82,22 @@ const START = '2026-01-05';                      // a Monday, the fixtures' Day 
 /** A device's clock: the world's plus its offset. */
 const clockOf = (world: World, offsetMs: number) => () => world.t + offsetMs;
 
+/**
+ * A words-off device's stand-in cipher: the record key only, as `rowCipher({ r })` is on the device (Task 2.3), so
+ * any words slot it is asked to seal or open is refused, and a write that needs words is refused with it.
+ */
+function recordKeyOnly(): RowCipher {
+  const inner = quickCipher();
+  const refuse = (slot: string) => { if (slot === 'w') throw new CipherError('no-words-key'); };
+  return {
+    wordsOff: true,
+    seal: async (ctx, plain) => { refuse(ctx.slot); return inner.seal(ctx, plain); },
+    open: async (ctx, env) => { refuse(ctx.slot); return inner.open(ctx, env); },
+  };
+}
+
 async function unlockAs(d: Pick<SimDevice, 'core' | 'kind'>): Promise<void> {
-  if (d.kind === 'words-off') await d.core.unlock(quickCipher(), undefined, { wordsOff: true });
+  if (d.kind === 'words-off') await openSession(d.core, recordKeyOnly());
   else await openSession(d.core, quickCipher(), guardedBackup(stubBackup()));
 }
 
@@ -232,7 +247,7 @@ export async function restart(d: SimDevice): Promise<void> {
 /** A device locked and opened again with nothing run at the unlock: what it opens to is what it stored. */
 export async function reopenOnly(d: SimDevice): Promise<Model> {
   await d.core.lock();
-  if (d.kind === 'words-off') await d.core.unlock(quickCipher(), undefined, { wordsOff: true });
+  if (d.kind === 'words-off') await d.core.unlock(recordKeyOnly());
   else await d.core.unlock(quickCipher(), guardedBackup(stubBackup()));
   return d.core.session!.model;
 }
@@ -525,9 +540,8 @@ export async function assertConverged(sim: Sim): Promise<Model> {
     assert.deepEqual(await lineIds(d), rLines, `${d.name} holds every record-key line and no words line`);
     assert.ok([...d.own.values()].every(l => l.w === undefined), `${d.name} wrote no words line`);
     for (const [ref, row] of await readRows(d.core)) {
-      // no words in any row (its own writes still seal an empty words slot under the stand-in cipher, which holds
-      // every key; an R-only session that refuses a words write is Task 2.3)
-      assert.deepEqual(Object.keys(row.w ?? {}).filter(k => k !== 'pv'), [], `${d.name} holds no words in ${ref}`);
+      // no words slot in any row: its cipher holds the record key only, so even an empty one is never sealed
+      assert.equal(row.w, undefined, `${d.name} holds no words slot in ${ref}`);
       const twin = rows.get(ref);
       assert.ok(twin !== undefined, `${d.name}'s ${ref} is on ${first.name} too`);
       assert.deepEqual({ plain: row.plain, r: row.r, deleted: row.deleted_at !== undefined }, { plain: twin.plain, r: twin.r, deleted: twin.deleted_at !== undefined }, `${d.name}'s ${ref} holds what ${first.name}'s does under the record key`);

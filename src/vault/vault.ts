@@ -1,5 +1,6 @@
 import { backupCipher } from './backupCipher.ts';
 import { CipherError, type BackupCipher, type OpenFailure, type RowCipher, type Secret } from './cipher.ts';
+import type { WordsOffKeys } from './dataCopy.ts';
 import type { KekSecret } from './kdf.ts';
 import { openKeys, unwrapMaster, wrapMaster, SecretError, type OpenKeys } from './keys.ts';
 import type { Random } from './random.ts';
@@ -25,8 +26,15 @@ export type Unopened =
 
 export type UnlockResult = { readonly kind: 'Unlocked'; readonly keys: OpenKeys } | Unopened;
 
-/** The ciphers a record session runs on, made from an open vault. */
-export function sessionCiphers(keys: OpenKeys, random?: Random): { readonly cipher: RowCipher; readonly backup: BackupCipher } {
+/**
+ * The ciphers a record session runs on, made from an open vault. A words-off device's keys (design §3.3)
+ * give a cipher with the record key alone, which refuses every words slot, and no backup cipher: it holds
+ * no master key, so it makes no backups.
+ */
+export function sessionCiphers(keys: OpenKeys, random?: Random): { readonly cipher: RowCipher; readonly backup: BackupCipher };
+export function sessionCiphers(keys: OpenKeys | WordsOffKeys, random?: Random): { readonly cipher: RowCipher; readonly backup?: BackupCipher };
+export function sessionCiphers(keys: OpenKeys | WordsOffKeys, random?: Random): { readonly cipher: RowCipher; readonly backup?: BackupCipher } {
+  if ('wordsOff' in keys) return { cipher: rowCipher({ r: keys.r }, random) };
   return { cipher: rowCipher(keys, random), backup: backupCipher(keys) };
 }
 

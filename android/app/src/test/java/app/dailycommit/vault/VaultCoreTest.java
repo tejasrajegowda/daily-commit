@@ -8,9 +8,12 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import app.dailycommit.vault.VaultCore.CodeCheck;
+import app.dailycommit.vault.VaultCore.Flavour;
 import app.dailycommit.vault.VaultCore.Mode;
 import app.dailycommit.vault.VaultCore.Opened;
 import app.dailycommit.vault.VaultCore.Step;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -18,6 +21,8 @@ import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.zip.CRC32;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
@@ -334,6 +339,177 @@ public class VaultCoreTest {
         enrolCode(KEY, CODE);
         keys.keys.remove(core.aliasOf(Mode.OWN_CODE));
         assertEquals(CodeCheck.Kind.MISSING, core.verifyCode(CODE).kind);
+    }
+
+    // ── Task 2.3: a second flavour of copy, holding a words-off device's data keys instead of the master key ──
+
+    /** A words-off device's payload: invented bytes, longer than any master key. */
+    private static byte[] payload(int length, int seed) {
+        byte[] b = new byte[length];
+        for (int i = 0; i < b.length; i++) b[i] = (byte) (seed * 17 + i * 7);
+        return b;
+    }
+
+    private static final byte[] DATA = payload(600, 3);
+
+    private void enrolData(Mode mode, byte[] data) throws Exception {
+        Step step = core.beginEnrol(mode, Flavour.DATA, data);
+        core.finishEnrol(step);
+        Opened back = open(mode);
+        assertEquals(Opened.Kind.KEY, back.kind);
+        assertEquals(Flavour.DATA, back.flavour);
+        assertArrayEquals(data, back.key());
+    }
+
+    private void enrolDataCode(byte[] data, String code) throws Exception {
+        core.enrolCode(Flavour.DATA, data, code);
+        CodeCheck back = core.verifyCode(code);
+        assertEquals(CodeCheck.Kind.KEY, back.kind);
+        assertEquals(Flavour.DATA, back.flavour);
+        assertArrayEquals(data, back.key());
+    }
+
+    @Test public void aSixHundredBytePayloadEnrolsAndOpensInEveryMode() throws Exception {
+        enrolData(Mode.PHONE_LOCK, DATA);
+        enrolDataCode(DATA, CODE);
+        enrolData(Mode.FINGERPRINT, DATA);
+        restart();
+        Opened lock = open(Mode.PHONE_LOCK), finger = open(Mode.FINGERPRINT);
+        CodeCheck code = core.verifyCode(CODE);
+        for (Opened o : List.of(lock, finger)) {
+            assertEquals(Flavour.DATA, o.flavour);
+            assertArrayEquals(DATA, o.key());
+        }
+        assertEquals(Flavour.DATA, code.flavour);
+        assertArrayEquals(DATA, code.key());
+        assertEquals(Map.of(Mode.PHONE_LOCK, Flavour.DATA, Mode.OWN_CODE, Flavour.DATA, Mode.FINGERPRINT, Flavour.DATA), core.flavours());
+    }
+
+    @Test public void aMasterCopyStillOpensAsAMasterCopy() throws Exception {
+        enrol(Mode.PHONE_LOCK, KEY);
+        enrolCode(KEY, CODE);
+        assertEquals(Flavour.MASTER, open(Mode.PHONE_LOCK).flavour);
+        assertEquals(Flavour.MASTER, core.verifyCode(CODE).flavour);
+        assertEquals(Map.of(Mode.PHONE_LOCK, Flavour.MASTER, Mode.OWN_CODE, Flavour.MASTER), core.flavours());
+    }
+
+    @Test public void aPayloadIsOneTo4096Bytes_andAMasterKeyStays32() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> core.beginEnrol(Mode.PHONE_LOCK, Flavour.DATA, new byte[0]));
+        assertThrows(IllegalArgumentException.class, () -> core.beginEnrol(Mode.PHONE_LOCK, Flavour.DATA, new byte[VaultCore.MAX_DATA_BYTES + 1]));
+        assertThrows(IllegalArgumentException.class, () -> core.enrolCode(Flavour.DATA, new byte[VaultCore.MAX_DATA_BYTES + 1], CODE));
+        assertThrows(IllegalArgumentException.class, () -> core.beginEnrol(Mode.PHONE_LOCK, Flavour.MASTER, DATA));
+        assertThrows(IllegalArgumentException.class, () -> core.enrolCode(Flavour.MASTER, DATA, CODE));
+        enrolData(Mode.PHONE_LOCK, payload(VaultCore.MAX_DATA_BYTES, 5));
+        enrolData(Mode.PHONE_LOCK, payload(1, 6));
+        assertEquals(Flavour.MASTER, Flavour.of("master"));
+        assertEquals(Flavour.DATA, Flavour.of("data"));
+        assertThrows(IllegalArgumentException.class, () -> Flavour.of("words"));
+    }
+
+    @Test public void theFifthWrongCodeDeletesADataCopyToo() throws Exception {
+        enrolDataCode(DATA, CODE);
+        enrolData(Mode.FINGERPRINT, DATA);
+        String codeAlias = core.aliasOf(Mode.OWN_CODE), fingerAlias = core.aliasOf(Mode.FINGERPRINT);
+        for (int left = 4; left >= 1; left--) assertEquals(left, wrong());
+        assertEquals(0, wrong());
+        assertEquals(List.of(), core.status());
+        assertFalse(keys.aliases().contains(codeAlias));
+        assertFalse(keys.aliases().contains(fingerAlias));
+        restart();
+        assertEquals(List.of(), core.status());
+        assertEquals(CodeCheck.Kind.MISSING, core.verifyCode(CODE).kind);
+    }
+
+    @Test public void theFlavourSurvivesARestart() throws Exception {
+        enrolData(Mode.PHONE_LOCK, DATA);
+        enrolCode(KEY, CODE);
+        restart();
+        assertEquals(Flavour.DATA, core.flavours().get(Mode.PHONE_LOCK));
+        assertEquals(Flavour.MASTER, core.flavours().get(Mode.OWN_CODE));
+        Opened lock = open(Mode.PHONE_LOCK);
+        assertEquals(Flavour.DATA, lock.flavour);
+        assertArrayEquals(DATA, lock.key());
+        assertArrayEquals(KEY, core.verifyCode(CODE).key());
+    }
+
+    /** The copies file exactly as the app wrote it before copies had a flavour: magic "DCV1", no flavour byte. */
+    private static byte[] fileBeforeFlavours(int wrongTries, Map<Mode, CopyFile.Copy> copies) throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        DataOutputStream data = new DataOutputStream(buf);
+        data.writeInt(0x44435631);
+        data.writeInt(wrongTries);
+        data.writeByte(copies.size());
+        for (Map.Entry<Mode, CopyFile.Copy> e : copies.entrySet()) {
+            CopyFile.Copy c = e.getValue();
+            data.writeUTF(e.getKey().id);
+            data.writeUTF(c.alias);
+            data.writeShort(c.iv.length);
+            data.write(c.iv);
+            data.writeInt(c.ct.length);
+            data.write(c.ct);
+            data.writeShort(c.salt == null ? 0 : c.salt.length);
+            if (c.salt != null) data.write(c.salt);
+        }
+        data.flush();
+        CRC32 crc = new CRC32();
+        crc.update(buf.toByteArray());
+        data.writeLong(crc.getValue());
+        data.flush();
+        return buf.toByteArray();
+    }
+
+    @Test public void aCopyWrittenBeforeFlavoursReadsAsMaster() throws Exception {
+        enrol(Mode.PHONE_LOCK, KEY);
+        enrolCode(KEY, CODE);
+        assertEquals(4, wrong());                        // one wrong try counted: the old file carries the count too
+        CopyFile.State state = CopyFile.read(dir);
+        Files.write(new File(dir, CopyFile.NAME).toPath(), fileBeforeFlavours(state.wrongTries, state.copies));
+        restart();
+        assertEquals(List.of(Mode.PHONE_LOCK, Mode.OWN_CODE), core.status());
+        assertEquals(Map.of(Mode.PHONE_LOCK, Flavour.MASTER, Mode.OWN_CODE, Flavour.MASTER), core.flavours());
+        Opened lock = open(Mode.PHONE_LOCK);
+        assertEquals(Flavour.MASTER, lock.flavour);
+        assertArrayEquals(KEY, lock.key());
+        assertEquals(3, wrong());
+        assertArrayEquals(KEY, core.verifyCode(CODE).key());
+        assertFalse(new File(dir, CopyFile.ASIDE).exists());
+    }
+
+    // the flavour is bound into each copy's sealing, so relabelling a copy in the file opens nothing
+    @Test public void aCopyRelabelledInTheFileOpensNothing() throws Exception {
+        byte[] data32 = payload(32, 9);
+        enrolData(Mode.PHONE_LOCK, data32);
+        enrol(Mode.FINGERPRINT, KEY);
+        enrolCode(KEY, CODE);
+        CopyFile.State state = CopyFile.read(dir);
+        CopyFile.Copy lock = state.copies.get(Mode.PHONE_LOCK), finger = state.copies.get(Mode.FINGERPRINT), code = state.copies.get(Mode.OWN_CODE);
+        state.copies.put(Mode.PHONE_LOCK, new CopyFile.Copy(lock.alias, lock.iv, lock.ct, lock.salt, Flavour.MASTER));
+        state.copies.put(Mode.FINGERPRINT, new CopyFile.Copy(finger.alias, finger.iv, finger.ct, finger.salt, Flavour.DATA));
+        state.copies.put(Mode.OWN_CODE, new CopyFile.Copy(code.alias, code.iv, code.ct, code.salt, Flavour.DATA));
+        CopyFile.write(dir, state);
+        restart();
+        assertEquals(Opened.Kind.MISSING, open(Mode.PHONE_LOCK).kind);
+        assertEquals(Opened.Kind.MISSING, open(Mode.FINGERPRINT).kind);
+        assertEquals(CodeCheck.Kind.WRONG_CODE, core.verifyCode(CODE).kind);
+    }
+
+    // RF2 for a data copy: neither the payload nor its bridge text is in the file
+    @Test public void theCopiesFileHoldsNoPayload() throws Exception {
+        enrolData(Mode.PHONE_LOCK, DATA);
+        enrolDataCode(DATA, CODE);
+        byte[] file = Files.readAllBytes(new File(dir, CopyFile.NAME).toPath());
+        for (byte[] secret : List.of(Arrays.copyOf(DATA, 24), Arrays.copyOfRange(DATA, 300, 324), Codec.toBase64url(DATA).substring(0, 32).getBytes(StandardCharsets.UTF_8)))
+            assertEquals(-1, indexOf(file, secret));
+    }
+
+    // a waiting data copy that opens back to other bytes is dropped, like a master copy
+    @Test public void aDataCopyThatOpensBackToOtherBytesIsDropped() throws Exception {
+        enrolData(Mode.PHONE_LOCK, DATA);
+        Step step = core.beginEnrol(Mode.PHONE_LOCK, Flavour.DATA, payload(600, 4));
+        core.finishEnrol(step);
+        keys.lieDecrypt.put(step.alias, DATA.clone());
+        assertEquals(Opened.Kind.MISSING, open(Mode.PHONE_LOCK).kind);
+        assertArrayEquals(DATA, open(Mode.PHONE_LOCK).key());
     }
 
     private static int indexOf(byte[] haystack, byte[] needle) {

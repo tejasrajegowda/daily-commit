@@ -72,13 +72,18 @@ export function rowId(table: LockedTable, plain: Plain): string {
   }).join('|');
 }
 
-/** Locks a record's slots, one envelope each. Called before a transaction opens, never inside one. */
+/**
+ * Locks a record's slots, one envelope each. Called before a transaction opens, never inside one. With a
+ * words-off cipher (design §3.3) a words slot holding no value is left out, as a row that never held words;
+ * one holding any value rejects with CipherError('no-words-key'), so the write stores nothing.
+ */
 export async function sealParts(cipher: RowCipher, table: LockedTable, parts: Parts): Promise<LockedSlots> {
   const id = rowId(table, parts.plain);
   const lock = (slot: Slot, fields: Fields | undefined) => fields === undefined
     ? undefined
     : cipher.seal({ table: TABLE_TAGS[table], id, slot }, jsonBytes({ ...fields, pv: PAYLOAD_VERSION }));
-  const [r, w] = await Promise.all([lock('r', parts.r), lock('w', parts.w)]);
+  const empty = parts.w !== undefined && Object.values(parts.w).every(v => v === undefined);
+  const [r, w] = await Promise.all([lock('r', parts.r), lock('w', cipher.wordsOff === true && empty ? undefined : parts.w)]);
   const slots: LockedSlots = {};
   if (r) slots.r = r;
   if (w) slots.w = w;

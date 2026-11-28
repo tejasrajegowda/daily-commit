@@ -1,9 +1,9 @@
-import type { BackupCipher, RowCipher } from '../vault/cipher.ts';
+import { CipherError, type BackupCipher, type RowCipher } from '../vault/cipher.ts';
 import { SYNCED, type RecordDb, type SyncedTable, type TableName } from './db.ts';
 import type { Model } from './model.ts';
 import { openModel, type RawTables } from './read.ts';
 import { writeQueue } from './queue.ts';
-import { locked, quotaFull, saved, type Refusal, type Result } from './results.ts';
+import { invalid, locked, quotaFull, saved, WORDS_OFF, type Refusal, type Result } from './results.ts';
 import { nextStamp } from './time.ts';
 import { uuidv7 } from './ids.ts';
 import { changeRows, openLine, refOf, stampOfLine, wipeLines, wipeRows, withLog, type Wipe } from './changes.ts';
@@ -38,9 +38,15 @@ export interface Session {
   changed: boolean;
   /** this device's order clock: the last reading a stored line carries (design §5.2); each write's lines tick it */
   hlc: Hlc | undefined;
-  /** a device that keeps only the record key (design §3.3): it stores no words, received or its own */
+  /**
+   * a device that keeps only the record key (design §3.3): it stores no words, received or its own, and a write
+   * that needs the words key is refused (`Invalid`, reason WORDS_OFF). Always set when the cipher is words-off.
+   */
   readonly wordsOff?: boolean;
 }
+
+/** Whether a write failed only because this device holds no words key. */
+const needsWords = (e: unknown): boolean => e instanceof CipherError && e.failure === 'no-words-key';
 
 /** How a record is opened. */
 export interface UnlockOptions {
@@ -335,7 +341,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
       const model = withDerived(await openModel(cipher, raw), await readCountLines(db, cipher));
       session = {
         cipher, backup, model, deviceId: String(device?.value ?? ''), lastWriteMs, changed: false, hlc: await storedHlc(db),
-        ...(opts?.wordsOff === true && { wordsOff: true }),
+        ...((opts?.wordsOff === true || cipher.wordsOff === true) && { wordsOff: true }),
       };
     }),
     lock: <T>(beforeDrop?: (session: Session) => Promise<T>) => serial(async (): Promise<T | undefined> => {
@@ -351,13 +357,25 @@ export function openRecord(deps: RecordDeps): RecordCore {
       if (!s) return locked();
       const stamp: Stamp = { updated_at: nextStamp(now(), s.lastWriteMs), updated_by: s.deviceId };
       const clock = lineClock(s.hlc, stamp.updated_at);
-      const plan = await spec.prepare(s, stamp, clock);
+      let plan: Plan<T> | Refusal;
+      try {
+        plan = await spec.prepare(s, stamp, clock);
+      } catch (e) {
+        if (needsWords(e)) return invalid(WORDS_OFF);       // nothing was stored: prepare only reads and seals
+        throw e;
+      }
       if ('kind' in plan) return plan;
       // a quiet write moves no stamp, so a change to the record in one would never reach a backup
       if (spec.quiet && plan.puts.some(p => !quietPut(p))) throw new Error('a quiet write only adds lines to the log');
       if (plan.puts.length === 0) return saved(plan.value);   // nothing to store: nothing changes, not even the last-write stamp
       const seen: StoredLine[] = [];
-      const outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true, seen, clock });
+      let outcome: CommitOutcome;
+      try {
+        outcome = await commit(spec.tables, plan.puts, plan.check, { cipher: s.cipher, stamp, wipes: plan.wipes, quiet: spec.quiet === true, seen, clock });
+      } catch (e) {
+        if (needsWords(e)) return invalid(WORDS_OFF);       // a line or a register that needs W is sealed before the transaction opens
+        throw e;
+      }
       if (outcome === 'quota-full') return quotaFull();
       if (outcome === 'unchanged') {
         plan.apply(s.model);   // memory takes the same values; no stamp, no clock and no line moved

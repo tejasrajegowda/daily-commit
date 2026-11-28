@@ -17,21 +17,27 @@ import java.util.zip.CRC32;
 
 /**
  * The copies file: every current copy and the wrong-code count, rewritten whole and renamed into place.
- * Big-endian: magic "DCV1", the wrong-code count, one record per copy, then the CRC32 of every byte before it
- * stored as a long. A damaged file (bad magic, which is the version, or a bad CRC or a truncated record) is
- * moved aside to copies.bad and counts as no copies. It is never deleted.
+ * Big-endian: magic "DCV2", the wrong-code count, one record per copy (its mode, its flavour as one byte, its
+ * key alias, IV, ciphertext and salt), then the CRC32 of every byte before it stored as a long. A file with
+ * magic "DCV1", written before copies had a flavour, is read the same way without the flavour byte, and every
+ * copy in it holds the master key; the next write turns it into "DCV2". A damaged file (an unknown magic, which
+ * is the version, or a bad CRC or a truncated record) is moved aside to copies.bad and counts as no copies.
+ * It is never deleted.
  */
 final class CopyFile {
     static final String NAME = "copies.bin", TEMP = "copies.tmp", ASIDE = "copies.bad";
-    static final int MAGIC = 0x44435631;             // "DCV1"
+    static final int MAGIC = 0x44435632;             // "DCV2"
+    static final int MAGIC_V1 = 0x44435631;          // "DCV1": no flavour byte; every copy holds the master key
 
     static final class Copy {
         final String alias; final byte[] iv; final byte[] ct; final byte[] salt;   // salt: own-code only, else null
-        Copy(String alias, byte[] iv, byte[] ct, byte[] salt) {
+        final VaultCore.Flavour flavour;
+        Copy(String alias, byte[] iv, byte[] ct, byte[] salt, VaultCore.Flavour flavour) {
             this.alias = alias;
             this.iv = iv;
             this.ct = ct;
             this.salt = salt;
+            this.flavour = flavour;
         }
     }
 
@@ -81,6 +87,7 @@ final class CopyFile {
         for (Map.Entry<VaultCore.Mode, Copy> entry : state.copies.entrySet()) {
             Copy copy = entry.getValue();
             data.writeUTF(entry.getKey().id);
+            data.writeByte(copy.flavour.code);
             data.writeUTF(copy.alias);
             data.writeShort(copy.iv.length);
             data.write(copy.iv);
@@ -112,12 +119,14 @@ final class CopyFile {
         if (stored != crc.getValue()) throw new IllegalArgumentException("crc");
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(all, 0, bodyLen));
         try {
-            if (in.readInt() != MAGIC) throw new IllegalArgumentException("magic");
+            int magic = in.readInt();
+            if (magic != MAGIC && magic != MAGIC_V1) throw new IllegalArgumentException("magic");
             State state = new State();
             state.wrongTries = in.readInt();
             int count = in.readUnsignedByte();
             for (int i = 0; i < count; i++) {
                 VaultCore.Mode mode = VaultCore.Mode.of(in.readUTF());
+                VaultCore.Flavour flavour = magic == MAGIC_V1 ? VaultCore.Flavour.MASTER : VaultCore.Flavour.ofCode(in.readUnsignedByte());
                 String alias = in.readUTF();
                 byte[] iv = readExact(in, in.readUnsignedShort(), bodyLen);
                 int ctLen = in.readInt();
@@ -125,7 +134,7 @@ final class CopyFile {
                 byte[] ct = readExact(in, ctLen, bodyLen);
                 int saltLen = in.readUnsignedShort();
                 byte[] salt = saltLen == 0 ? null : readExact(in, saltLen, bodyLen);
-                state.copies.put(mode, new Copy(alias, iv, ct, salt));
+                state.copies.put(mode, new Copy(alias, iv, ct, salt, flavour));
             }
             if (in.read() != -1) throw new IllegalArgumentException("trailing");
             return state;

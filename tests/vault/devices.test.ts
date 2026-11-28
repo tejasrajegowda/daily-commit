@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Secret } from '../../src/vault/cipher.ts';
-import { enrolMode, forgetDevice, offeredModes, unlockWithDevice } from '../../src/vault/devices.ts';
+import { CipherError, type Secret } from '../../src/vault/cipher.ts';
+import type { DataCopy } from '../../src/vault/dataCopy.ts';
+import { enrolData, enrolMode, forgetDevice, offeredModes, offersPassphrase, unlockWithDevice } from '../../src/vault/devices.ts';
 import type { NewVault } from '../../src/vault/keys.ts';
 import type { VaultPlugin } from '../../src/vault/plugin.ts';
 import { rowCipher } from '../../src/vault/rowCipher.ts';
 import { TABLE_TAGS } from '../../src/vault/tags.ts';
-import type { VaultRowsIn } from '../../src/vault/vault.ts';
-import { GOLDEN_PASSPHRASE, OBSERVATION_ID } from './vectors.ts';
+import { sessionCiphers, type VaultRowsIn } from '../../src/vault/vault.ts';
+import { makeDeviceKeys } from '../../src/sync/keys/deviceKeys.ts';
+import { counterRandom, GOLDEN_PASSPHRASE, OBSERVATION_ID } from './vectors.ts';
 import { fakePlugin, MAX_CODE_TRIES } from './fakePlugin.ts';
 import { freshVault, goldenVault, utf8 } from './helpers.ts';
 
@@ -260,4 +262,149 @@ test('U5: the app ending between the new copy and its check keeps the old copy',
   const after = f.restart();
   assert.deepEqual(await offeredModes(after), ['own-code']);
   assert.equal((await unlockWithDevice(rowsOf(made), after, { mode: 'own-code', code: CODE })).kind, 'Unlocked');
+});
+
+// ── Task 2.3: a words-off device's copy holds its data keys, never the master key (design §3.3) ──
+
+/** The golden vault's record key, as its counter random drew it (after the master key and the words key). */
+const goldenR = () => counterRandom(64)(32);
+
+/** A words-off device's copy for the golden vault: its R, two S versions, a pinned VK and its device keys. */
+async function wordsOffCopy(made: NewVault, over: Partial<DataCopy> = {}): Promise<DataCopy> {
+  const vk = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const device = await makeDeviceKeys();
+  return {
+    vaultId: made.vault.vault_id,
+    r: { id: made.vault.keys.r.id, key: goldenR() },
+    s: [{ id: 'c3luYy1rZXktb25lLWlkLTE', madeAt: 1, key: new Uint8Array(32).fill(5) }, { id: 'c3luYy1rZXktdHdvLWlkLTI', madeAt: 2, key: new Uint8Array(32).fill(6) }],
+    vkPub: new Uint8Array(await crypto.subtle.exportKey('raw', vk.publicKey)),
+    device: device.pkcs8,
+    ...over,
+  };
+}
+
+const zeroed = (c: DataCopy) => [c.r.key, ...c.s.map(s => s.key), c.device.sign, c.device.box].every(b => b.every(x => x === 0));
+
+test('words off: a data copy enrols in every mode, opens back, and unlocks to R, S and the device keys only', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  const copy = await wordsOffCopy(made);
+  assert.deepEqual(await enrolData(f.plugin, 'own-code', copy, CODE), { kind: 'Enrolled' });
+  assert.ok(zeroed(copy), 'every key byte handed in is zero-filled');
+  assert.deepEqual(await enrolData(f.plugin, 'fingerprint', await wordsOffCopy(made)), { kind: 'Enrolled' });
+  assert.deepEqual(await offeredModes(f.plugin), ['own-code', 'fingerprint']);
+  for (const auth of [{ mode: 'own-code', code: CODE }, { mode: 'fingerprint' }] as const) {
+    const opened = await unlockWithDevice(rowsOf(made), f.plugin, auth);
+    assert.equal(opened.kind, 'Unlocked', auth.mode);
+    if (opened.kind !== 'Unlocked' || !('wordsOff' in opened.keys)) throw new Error('not a words-off unlock');
+    assert.equal(opened.keys.r.id, made.vault.keys.r.id);
+    assert.equal(opened.keys.s.size, 2);
+    assert.equal('w' in opened.keys, false);
+    assert.equal('backup' in opened.keys, false);
+    assert.ok(await opensSame(made, { r: opened.keys.r, w: made.keys.w }), 'R opens what the full device sealed');
+  }
+  const g = fakePlugin();
+  assert.deepEqual(await enrolData(g.plugin, 'phone-lock', await wordsOffCopy(made)), { kind: 'Enrolled' });
+  const lock = await unlockWithDevice(rowsOf(made), g.plugin, { mode: 'phone-lock' });
+  assert.ok(lock.kind === 'Unlocked' && 'wordsOff' in lock.keys);
+});
+
+test('words off: the session ciphers have no words key and make no backups', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  await enrolData(f.plugin, 'phone-lock', await wordsOffCopy(made));
+  const opened = await unlockWithDevice(rowsOf(made), f.plugin, { mode: 'phone-lock' });
+  if (opened.kind !== 'Unlocked') throw new Error('not unlocked');
+  const { cipher, backup } = sessionCiphers(opened.keys);
+  assert.equal(backup, undefined);
+  assert.equal(cipher.wordsOff, true);
+  const words = { ...OBS, slot: 'w' } as const;
+  await assert.rejects(cipher.seal(words, utf8('CANARY-TEST')), (e: unknown) => e instanceof CipherError && e.failure === 'no-words-key');
+  const fromFull = await rowCipher(made.keys).seal(words, utf8('CANARY-TEST'));
+  await assert.rejects(cipher.open(words, fromFull), (e: unknown) => e instanceof CipherError && e.failure === 'no-words-key');
+  const full = sessionCiphers(made.keys);
+  assert.notEqual(full.backup, undefined);
+  assert.equal(full.cipher.wordsOff, undefined);
+});
+
+test('words off: a data copy for another vault, or one that comes back damaged, is deleted, and nothing else is offered', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  await enrolData(f.plugin, 'phone-lock', await wordsOffCopy(made, { vaultId: 'b3RoZXItdmF1bHQtaWQtMTI' }));
+  assert.deepEqual(await unlockWithDevice(rowsOf(made), f.plugin, { mode: 'phone-lock' }), { kind: 'CopyGone', offered: [] });
+  assert.equal(f.copies.size, 0);
+  await enrolData(f.plugin, 'phone-lock', await wordsOffCopy(made, { r: { id: 'b3RoZXItcmVjb3JkLWtleS0x', key: goldenR() } }));
+  assert.deepEqual(await unlockWithDevice(rowsOf(made), f.plugin, { mode: 'phone-lock' }), { kind: 'CopyGone', offered: [] });
+  await enrolData(f.plugin, 'phone-lock', await wordsOffCopy(made));
+  f.lieNextData('AAAA');
+  assert.deepEqual(await unlockWithDevice(rowsOf(made), f.plugin, { mode: 'phone-lock' }), { kind: 'CopyGone', offered: [] });
+});
+
+test('words off: a data copy that opens back to other bytes is not kept', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  f.lieNextData('AAAA');
+  assert.deepEqual(await enrolData(f.plugin, 'phone-lock', await wordsOffCopy(made)), { kind: 'NotVerified' });
+  assert.equal(f.copies.size, 0);
+  f.lieNext('A'.repeat(43));                       // a master key where the payload should be
+  assert.deepEqual(await enrolData(f.plugin, 'phone-lock', await wordsOffCopy(made)), { kind: 'NotVerified' });
+  assert.equal(f.copies.size, 0);
+});
+
+test('words off: an own code is six digits or more, and a fingerprint needs a words-off own code first', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  assert.deepEqual(await enrolData(f.plugin, 'own-code', await wordsOffCopy(made), '12345'), { kind: 'CodeTooShort' });
+  assert.deepEqual(await enrolData(f.plugin, 'fingerprint', await wordsOffCopy(made)), { kind: 'NeedsOwnCode' });
+  await enrolMode(rowsOf(made), PASS, f.plugin, 'own-code', CODE);           // a full device's code doesn't count
+  assert.deepEqual(await enrolData(f.plugin, 'fingerprint', await wordsOffCopy(made)), { kind: 'NeedsOwnCode' });
+  assert.equal(f.copies.size, 1);
+});
+
+test('words off: the fifth wrong code deletes a data copy too, and the fingerprint with it', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  await enrolData(f.plugin, 'own-code', await wordsOffCopy(made), CODE);
+  await enrolData(f.plugin, 'fingerprint', await wordsOffCopy(made));
+  for (let left = MAX_CODE_TRIES - 1; left > 0; left--) {
+    assert.deepEqual(await unlockWithDevice(rowsOf(made), f.plugin, { mode: 'own-code', code: '00000000' }), { kind: 'WrongCode', triesLeft: left });
+  }
+  assert.deepEqual(await unlockWithDevice(rowsOf(made), f.plugin, { mode: 'own-code', code: '00000000' }), { kind: 'CopyGone', offered: [] });
+  assert.equal(f.copies.size, 0);
+});
+
+test('a device holds one flavour of copy: a data copy replaces every master copy, and a master copy every data copy', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  await enrolMode(rowsOf(made), PASS, f.plugin, 'own-code', CODE);
+  await enrolMode(rowsOf(made), PASS, f.plugin, 'fingerprint');
+  assert.deepEqual(await enrolData(f.plugin, 'phone-lock', await wordsOffCopy(made)), { kind: 'Enrolled' });
+  assert.deepEqual((await f.plugin.status()).flavours, { 'phone-lock': 'data' });
+  assert.deepEqual(await enrolData(f.plugin, 'own-code', await wordsOffCopy(made), CODE), { kind: 'Enrolled' });
+  assert.deepEqual(await enrolData(f.plugin, 'fingerprint', await wordsOffCopy(made)), { kind: 'Enrolled' });
+  assert.deepEqual((await f.plugin.status()).flavours, { 'own-code': 'data', fingerprint: 'data' });
+  assert.deepEqual(await enrolMode(rowsOf(made), PASS, f.plugin, 'own-code', CODE), { kind: 'Enrolled' });
+  assert.deepEqual((await f.plugin.status()).flavours, { 'own-code': 'master' });
+});
+
+test('words off: the device offers no passphrase box, with its copies or after they are gone; a full device does', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  assert.equal(await offersPassphrase(f.plugin, false), true);
+  await enrolMode(rowsOf(made), PASS, f.plugin, 'phone-lock');
+  assert.equal(await offersPassphrase(f.plugin, false), true);
+  await enrolData(f.plugin, 'own-code', await wordsOffCopy(made), CODE);
+  assert.equal(await offersPassphrase(f.plugin, false), false, 'a data copy says this device is words-off');
+  await forgetDevice(f.plugin);
+  assert.equal(await offersPassphrase(f.plugin, true), false, 'the record says so once every copy is gone');
+});
+
+test('a copy from before copies had a flavour is a master copy', async () => {
+  const made = await goldenVault();
+  const f = fakePlugin();
+  await enrolMode(rowsOf(made), PASS, f.plugin, 'phone-lock');
+  const plain: VaultPlugin = { ...f.plugin, status: async () => ({ modes: (await f.plugin.status()).modes }) };
+  assert.equal(await offersPassphrase(plain, false), true);
+  assert.deepEqual(await enrolMode(rowsOf(made), PASS, plain, 'own-code', CODE), { kind: 'Enrolled' });
+  assert.deepEqual(await enrolMode(rowsOf(made), PASS, plain, 'fingerprint'), { kind: 'Enrolled' });
 });

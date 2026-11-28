@@ -16,7 +16,7 @@ function fakeBridges(o: { readonly allowed?: boolean; readonly exact?: string } 
     return Promise.resolve({ remove: async () => { listeners.delete(event); } });
   };
   const vault: VaultBridge = {
-    status: async () => { calls.push('status'); return { modes: ['own-code'], codeKey: 'tee' }; },
+    status: async () => { calls.push('status'); return { modes: ['own-code'], flavours: { 'own-code': 'data' }, codeKey: 'tee' }; },
     enrol: async o => { calls.push(`enrol ${JSON.stringify(o)}`); },
     unwrap: async o => { calls.push(`unwrap ${o.mode}`); return { kind: 'Cancelled' }; },
     verifyCode: async o => { calls.push(`verifyCode ${o.code}`); return { kind: 'WrongCode', triesLeft: 4 }; },
@@ -64,16 +64,19 @@ function fakeBridges(o: { readonly allowed?: boolean; readonly exact?: string } 
   return { bridges, calls, listeners, files, paint: () => painted?.(), notifyCalls, scheduled };
 }
 
-test('the vault\'s calls cross the bridge as one object each; the master key stays text', async () => {
+test('the vault\'s calls cross the bridge as one object each; the master key and a data payload stay text', async () => {
   const f = fakeBridges();
   const port = androidPortWith(f.bridges);
   await port.plugin.enrol('own-code', 'AAAA', '123456');
   await port.plugin.enrol('phone-lock', 'BBBB');
-  assert.deepEqual(await port.plugin.status(), { modes: ['own-code'] });          // codeKey stays on the native side's report
+  await port.plugin.enrol('own-code', 'CCCC', '123456', 'data');
+  // codeKey stays on the native side's report; what each copy holds comes across
+  assert.deepEqual(await port.plugin.status(), { modes: ['own-code'], flavours: { 'own-code': 'data' } });
   assert.deepEqual(await port.plugin.unwrap('fingerprint'), { kind: 'Cancelled' });
   assert.deepEqual(await port.plugin.verifyCode('000000'), { kind: 'WrongCode', triesLeft: 4 });
   await port.plugin.remove('fingerprint');
-  assert.deepEqual(f.calls, ['enrol {"mode":"own-code","masterKey":"AAAA","code":"123456"}', 'enrol {"mode":"phone-lock","masterKey":"BBBB"}',
+  assert.deepEqual(f.calls, ['enrol {"mode":"own-code","secret":"AAAA","code":"123456"}', 'enrol {"mode":"phone-lock","secret":"BBBB"}',
+    'enrol {"mode":"own-code","secret":"CCCC","code":"123456","flavour":"data"}',
     'status', 'unwrap fingerprint', 'verifyCode 000000', 'remove fingerprint']);
 });
 

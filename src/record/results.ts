@@ -13,5 +13,8 @@ export type Result<T = void> =
 export const saved = <T>(value: T): Result<T> => ({ kind: 'Saved', value });
 export const sealed = (): Refusal => ({ kind: 'Sealed' });
 export const invalid = (reason: string): Refusal => ({ kind: 'Invalid', reason });
+
+/** Why a write was refused on a words-off device (design §3.3): it needs the words key, which this device never holds. */
+export const WORDS_OFF = 'this device keeps no words';
 export const quotaFull = <T>(): Result<T> => ({ kind: 'QuotaFull' });
 export const locked = <T>(): Result<T> => ({ kind: 'Locked' });

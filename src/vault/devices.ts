@@ -1,14 +1,20 @@
 import { CipherError, type Secret } from './cipher.ts';
+import { encodeDataCopy, openDataCopy, zeroDataCopy, type DataCopy, type WordsOffKeys } from './dataCopy.ts';
 import { fromBase64url, toBase64url } from './encoding.ts';
 import { sameBytes, KEY_BYTES } from './gcm.ts';
 import { openKeys, type OpenKeys } from './keys.ts';
-import type { DeviceMode, VaultPlugin } from './plugin.ts';
+import { MAX_DATA_BYTES, type CopyFlavour, type DeviceMode, type PluginStatus, type VaultPlugin } from './plugin.ts';
 import { withRawMasterKey, type Unopened, type VaultRowsIn } from './vault.ts';
 
 // Opening the vault through the phone, and changing how. A new mode is made from the master key
 // (after the passphrase or recovery code is typed again), opened back and compared, and only then
 // is the previous mode's copy deleted. Any device copy that doesn't open this vault's W and R,
 // for example one left from before a restore, is deleted, and the passphrase is asked for.
+//
+// A words-off device (design §3.3) never holds the master key: its copies hold its data payload
+// (vault/dataCopy.ts: R, every S, the pinned VK, its device keys), made from what its join brought,
+// and it offers no passphrase box. A device keeps one flavour of copy: enrolling one flavour deletes
+// every copy of the other.
 
 /** The fewest digits an own code may have. */
 export const MIN_CODE_DIGITS = 6;
@@ -22,6 +28,27 @@ export async function offeredModes(plugin: VaultPlugin): Promise<readonly Device
 function keepsBeside(mode: DeviceMode, other: DeviceMode): boolean {
   if (mode === 'phone-lock') return false;
   return other !== 'phone-lock';
+}
+
+/** What a mode's copy holds; a phone that names no flavour holds master copies (copies made before flavours). */
+const flavourOf = (status: PluginStatus, mode: DeviceMode): CopyFlavour => status.flavours?.[mode] ?? 'master';
+
+/** After a new copy of one flavour opened back: the copies it replaces, and every copy of the other flavour. */
+async function removeReplaced(plugin: VaultPlugin, before: PluginStatus, mode: DeviceMode, flavour: CopyFlavour): Promise<void> {
+  for (const other of before.modes) {
+    if (other !== mode && (!keepsBeside(mode, other) || flavourOf(before, other) !== flavour)) await plugin.remove(other);
+  }
+}
+
+/**
+ * Whether the unlock screen offers the passphrase box. A words-off device never does: the passphrase
+ * opens the master key, which would bring the words key onto it. It is words-off if its record says so
+ * (`wordsOff`, which outlasts its copies) or if any copy it holds is a data copy.
+ */
+export async function offersPassphrase(plugin: VaultPlugin, wordsOff: boolean): Promise<boolean> {
+  if (wordsOff) return false;
+  const status = await plugin.status();
+  return status.modes.every(mode => flavourOf(status, mode) === 'master');
 }
 
 export type EnrolResult =
@@ -46,9 +73,10 @@ const codeOk = (code: string | undefined): code is string => code !== undefined 
  */
 export async function enrolMode(rows: VaultRowsIn, auth: Secret, plugin: VaultPlugin, mode: DeviceMode, code?: string): Promise<EnrolResult> {
   if (mode === 'own-code' && !codeOk(code)) return { kind: 'CodeTooShort' };
-  const before = await offeredModes(plugin);
-  if (mode === 'fingerprint' && !before.includes('own-code')) return { kind: 'NeedsOwnCode' };
-  const again = before.includes(mode);                   // set up again: the phone keeps the old copy until the new one opens back
+  const status = await plugin.status();
+  const before = status.modes;
+  if (mode === 'fingerprint' && !(before.includes('own-code') && flavourOf(status, 'own-code') === 'master')) return { kind: 'NeedsOwnCode' };
+  const again = before.includes(mode) && flavourOf(status, mode) === 'master';   // set up again: the phone keeps the old copy until the new one opens back
   const done = await withRawMasterKey(rows, auth, async (raw): Promise<EnrolResult> => {
     await plugin.enrol(mode, toBase64url(raw), mode === 'own-code' ? code : undefined);
     const back = mode === 'own-code' ? await plugin.verifyCode(code ?? '') : await plugin.unwrap(mode);
@@ -66,14 +94,56 @@ export async function enrolMode(rows: VaultRowsIn, auth: Secret, plugin: VaultPl
       if (mode === 'own-code') await plugin.remove('fingerprint');
       return { kind: 'NotVerified' };
     }
-    for (const other of before) if (other !== mode && !keepsBeside(mode, other)) await plugin.remove(other);
+    await removeReplaced(plugin, status, mode, 'master');
     return { kind: 'Enrolled' };
   });
   return done.kind === 'Done' ? done.value : done;
 }
 
+export type DataEnrolResult = Exclude<EnrolResult, Unopened>;
+
+/**
+ * A words-off device's copy for a mode (design §3.3): the data payload from its join (or from its own copy
+ * opened again), made, opened back and compared byte for byte, then the copies it replaces deleted, every
+ * master copy among them. Every key byte in `copy` is zero-filled whatever happens.
+ */
+export async function enrolData(plugin: VaultPlugin, mode: DeviceMode, copy: DataCopy, code?: string): Promise<DataEnrolResult> {
+  let payload: Uint8Array<ArrayBuffer> | undefined;
+  try {
+    if (mode === 'own-code' && !codeOk(code)) return { kind: 'CodeTooShort' };
+    const status = await plugin.status();
+    if (mode === 'fingerprint' && !(status.modes.includes('own-code') && flavourOf(status, 'own-code') === 'data')) return { kind: 'NeedsOwnCode' };
+    const again = status.modes.includes(mode) && flavourOf(status, mode) === 'data';
+    payload = encodeDataCopy(copy);
+    await plugin.enrol(mode, toBase64url(payload), mode === 'own-code' ? code : undefined, 'data');
+    const back = mode === 'own-code' ? await plugin.verifyCode(code ?? '') : await plugin.unwrap(mode);
+    if (back.kind !== 'Data') {
+      // backed out of, never took, or handed back a master key: a copy that isn't this payload is never kept
+      if (!again || back.kind === 'Key') {
+        await plugin.remove(mode);
+        if (mode === 'own-code' && back.kind === 'Key') await plugin.remove('fingerprint');
+      }
+      return { kind: 'NotVerified' };
+    }
+    const bytes = payloadBytes(back.payload);
+    const same = bytes !== undefined && sameBytes(bytes, payload);
+    bytes?.fill(0);
+    if (!same) {
+      await plugin.remove(mode);
+      if (mode === 'own-code') await plugin.remove('fingerprint');
+      return { kind: 'NotVerified' };
+    }
+    await removeReplaced(plugin, status, mode, 'data');
+    return { kind: 'Enrolled' };
+  } finally {
+    payload?.fill(0);
+    zeroDataCopy(copy);
+  }
+}
+
 export type DeviceUnlock =
-  | { readonly kind: 'Unlocked'; readonly keys: OpenKeys }
+  /** a full device's copy gives the open vault; a words-off device's gives its data keys, with no W and no backup key */
+  | { readonly kind: 'Unlocked'; readonly keys: OpenKeys | WordsOffKeys }
   | { readonly kind: 'Cancelled' }
   | { readonly kind: 'WrongCode'; readonly triesLeft: number }
   /** the copy is gone; these are the choices left (none: use the passphrase) */
@@ -101,6 +171,17 @@ export async function unlockWithDevice(rows: VaultRowsIn, plugin: VaultPlugin, a
   if (back.kind === 'WrongCode' && back.triesLeft > 0) return back;
   // the fifth wrong code: the code goes, and the fingerprint that lives inside it, whatever the phone did
   if (back.kind === 'WrongCode') return gone(plugin, ['own-code', 'fingerprint']);
+  if (back.kind === 'Data') {
+    // a words-off device's copy: one made for another vault, holding another R, or damaged counts as missing
+    const payload = payloadBytes(back.payload);
+    if (!payload) return gone(plugin, [auth.mode]);
+    try {
+      return { kind: 'Unlocked', keys: await openDataCopy(payload, rows.vault) };
+    } catch (e) {
+      if (e instanceof CipherError) return gone(plugin, [auth.mode]);
+      throw e;
+    }
+  }
   if (back.kind !== 'Key') return gone(plugin, [auth.mode]);
   // A copy that can't open this vault's W and R counts as missing. Only that copy goes: another
   // copy may have been made for this vault since, and every copy is checked the same way when used.
@@ -127,6 +208,18 @@ async function gone(plugin: VaultPlugin, modes: readonly DeviceMode[]): Promise<
     }
   }
   return { kind: 'CopyGone', offered: (await offeredModes(plugin)).filter(mode => !modes.includes(mode)) };
+}
+
+/** A data payload handed back as text, or undefined if it isn't 1 to 4096 bytes of base64url. */
+function payloadBytes(text: string): Uint8Array<ArrayBuffer> | undefined {
+  try {
+    const bytes = fromBase64url(text);
+    if (bytes.length >= 1 && bytes.length <= MAX_DATA_BYTES) return bytes;
+    bytes.fill(0);
+  } catch {
+    // not base64url: treated as no payload at all
+  }
+  return undefined;
 }
 
 /** A master key handed back as text, or undefined if it isn't 32 bytes of base64url. */

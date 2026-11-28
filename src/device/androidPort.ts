@@ -2,7 +2,7 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import type { DeviceInfo, DevicePort, Picked } from '../app/context.ts';
 import type { SnapshotFiles } from '../record/files.ts';
 import { fromBase64url, toBase64url } from '../vault/encoding.ts';
-import type { CodeCheck, DeviceMode, NativeOpen, VaultPlugin } from '../vault/plugin.ts';
+import type { CodeCheck, CopyFlavour, DeviceMode, NativeOpen, VaultPlugin } from '../vault/plugin.ts';
 
 // The phone. The app reaches Android only through here: the Vault plugin (the device copies), the
 // Shell plugin (leaving, the cover, the private files, "save as", the picker, the notification
@@ -12,8 +12,8 @@ import type { CodeCheck, DeviceMode, NativeOpen, VaultPlugin } from '../vault/pl
 
 /** The Vault plugin as the bridge carries it: one object per call. */
 export interface VaultBridge {
-  status(): Promise<{ readonly modes: DeviceMode[]; readonly codeKey?: string | null }>;
-  enrol(o: { mode: DeviceMode; masterKey: string; code?: string }): Promise<void>;
+  status(): Promise<{ readonly modes: DeviceMode[]; readonly flavours?: Partial<Record<DeviceMode, CopyFlavour>>; readonly codeKey?: string | null }>;
+  enrol(o: { mode: DeviceMode; secret: string; code?: string; flavour?: CopyFlavour }): Promise<void>;
   unwrap(o: { mode: 'phone-lock' | 'fingerprint' }): Promise<NativeOpen>;
   verifyCode(o: { code: string }): Promise<CodeCheck>;
   remove(o: { mode: DeviceMode }): Promise<void>;
@@ -102,8 +102,11 @@ export function androidPortWith(b: Bridges): DevicePort {
   const stopOn = (handle: Promise<PluginListenerHandle>) => () => { void handle.then(h => h.remove()); };
 
   const plugin: VaultPlugin = {
-    status: async () => ({ modes: (await vault.status()).modes }),
-    enrol: (mode, masterKey, code) => vault.enrol(code === undefined ? { mode, masterKey } : { mode, masterKey, code }),
+    status: async () => {
+      const { modes, flavours } = await vault.status();
+      return flavours === undefined ? { modes } : { modes, flavours };
+    },
+    enrol: (mode, secret, code, flavour) => vault.enrol({ mode, secret, ...(code !== undefined && { code }), ...(flavour !== undefined && { flavour }) }),
     unwrap: mode => vault.unwrap({ mode }),
     verifyCode: code => vault.verifyCode({ code }),
     remove: mode => vault.remove({ mode }),

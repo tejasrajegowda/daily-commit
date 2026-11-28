@@ -2,18 +2,20 @@
 // copy per mode, the own-code counter written before each try, the code and fingerprint copies
 // deleted after the fifth wrong code. A new copy waits beside the current one, in memory only,
 // and replaces it only once it has opened back to the very key it was made from (as
-// android/…/vault/VaultCore.java does); `restart()` drops a waiting copy. It keeps the master key
-// in memory as plain text, so it lives in tests/ and can never ship.
+// android/…/vault/VaultCore.java does); `restart()` drops a waiting copy. A copy holds the master key
+// (flavour master) or a words-off device's data payload (flavour data), and opens to `Key` or `Data`
+// to match. It keeps both in memory as plain text, so it lives in tests/ and can never ship.
 //
 // What the phone must keep across the app being closed is in `saved`: the copies, the code and the
 // wrong-code count. `restart()` builds a new plugin from that alone, as the process starting again
 // would; a count kept only in memory would give back all five guesses every time the app is closed.
-import type { CodeCheck, DeviceMode, NativeOpen, VaultPlugin } from '../../src/vault/plugin.ts';
+import type { CodeCheck, CopyFlavour, DeviceMode, NativeOpen, VaultPlugin } from '../../src/vault/plugin.ts';
 
 export const MAX_CODE_TRIES = 5;
 
 interface Saved {
   readonly copies: Map<DeviceMode, string>;
+  readonly flavours: Map<DeviceMode, CopyFlavour>;
   code: string | undefined;
   wrongTries: number;
   /** keys the phone stopped honouring (a new fingerprint was added) */
@@ -23,14 +25,19 @@ interface Saved {
 interface Waiting {
   readonly copy: string;
   readonly code: string | undefined;
+  readonly flavour: CopyFlavour;
 }
 
+/** What an open hands back for a copy of this flavour. */
+const answer = (flavour: CopyFlavour, text: string): NativeOpen =>
+  flavour === 'data' ? { kind: 'Data', payload: text } : { kind: 'Key', masterKey: text };
+
 export function fakePlugin() {
-  const saved: Saved = { copies: new Map(), code: undefined, wrongTries: 0, invalid: new Set() };
+  const saved: Saved = { copies: new Map(), flavours: new Map(), code: undefined, wrongTries: 0, invalid: new Set() };
   const log: string[] = [];
   let cancelNext = false;
-  /** when set, the next open hands back this text instead of the stored copy */
-  let lieNext: string | undefined;
+  /** when set, the next open hands back this answer instead of the stored copy */
+  let lieNext: NativeOpen | undefined;
   /** new copies not opened back yet; memory only, so restart() drops them */
   let waiting = new Map<DeviceMode, Waiting>();
   let missNext = false;
@@ -39,6 +46,7 @@ export function fakePlugin() {
   /** Deletes a mode's copy (and its key); deleting the code's copy forgets the code too. */
   const drop = (mode: DeviceMode) => {
     saved.copies.delete(mode);
+    saved.flavours.delete(mode);
     if (mode === 'own-code') saved.code = undefined;
   };
 
@@ -48,9 +56,9 @@ export function fakePlugin() {
     if (lieNext !== undefined) {
       const lie = lieNext;
       lieNext = undefined;
-      return { kind: 'Key', masterKey: lie };
+      return lie;
     }
-    return { kind: 'Key', masterKey: copy };
+    return answer(saved.flavours.get(mode) ?? 'master', copy);
   };
 
   /** Opens a waiting copy: only a copy that opened back replaces the current one. */
@@ -63,26 +71,28 @@ export function fakePlugin() {
     if (lieNext !== undefined) {                          // the phone handed back something else: nothing is kept
       const lie = lieNext;
       lieNext = undefined;
-      return { kind: 'Key', masterKey: lie };
+      return lie;
     }
     saved.copies.set(mode, w.copy);
+    saved.flavours.set(mode, w.flavour);
     saved.invalid.delete(mode);
     if (mode === 'own-code') {
       saved.code = w.code;
       saved.wrongTries = 0;
     }
-    return { kind: 'Key', masterKey: w.copy };
+    return answer(w.flavour, w.copy);
   };
 
   const make = (): VaultPlugin => ({
     async status() {
       log.push('status');
-      return { modes: order.filter(m => saved.copies.has(m)) };
+      const modes = order.filter(m => saved.copies.has(m));
+      return { modes, flavours: Object.fromEntries(modes.map(m => [m, saved.flavours.get(m) ?? 'master'])) };
     },
-    async enrol(mode, masterKey, newCode) {
+    async enrol(mode, secret, newCode, flavour = 'master') {
       log.push(`enrol ${mode}`);
       if (mode === 'own-code' && newCode === undefined) throw new Error('own-code mode needs the code');
-      waiting.set(mode, { copy: masterKey, code: mode === 'own-code' ? newCode : undefined });
+      waiting.set(mode, { copy: secret, code: mode === 'own-code' ? newCode : undefined, flavour });
     },
     async unwrap(mode) {
       log.push(`unwrap ${mode}`);
@@ -119,7 +129,7 @@ export function fakePlugin() {
       }
       saved.wrongTries = 0;
       const back = opened('own-code');
-      return back.kind === 'Key' ? back : { kind: 'Missing' };
+      return back.kind === 'Key' || back.kind === 'Data' ? back : { kind: 'Missing' };
     },
     async remove(mode) {
       log.push(`remove ${mode}`);
@@ -143,7 +153,10 @@ export function fakePlugin() {
     /** a new fingerprint was enrolled on the phone: the fingerprint key stops working */
     invalidate: (mode: DeviceMode) => { saved.invalid.add(mode); },
     cancelNext: () => { cancelNext = true; },
-    lieNext: (text: string) => { lieNext = text; },
+    /** the next open hands back this text as a master key */
+    lieNext: (text: string) => { lieNext = { kind: 'Key', masterKey: text }; },
+    /** the next open hands back this text as a data payload */
+    lieNextData: (text: string) => { lieNext = { kind: 'Data', payload: text }; },
     /** the next copy the phone opens comes back Missing, as a new copy that didn't open back does */
     missNext: () => { missNext = true; },
     /** the modes with a new copy waiting to be opened back */
