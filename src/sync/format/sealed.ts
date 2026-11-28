@@ -59,8 +59,14 @@ export const MAX_HEADER = 1024;
 /** The most bytes a file's content may inflate to: a gzip bomb stops here, not in memory. */
 export const MAX_INFLATED = 16 * 1024 * 1024;
 
-/** The kinds whose plain starts with their writer's signature. Segments and relay files are bound by digest instead. */
-export const SIGNED_KINDS: ReadonlySet<SealedKind> = new Set<SealedKind>(['manifest', 'cert', 'removed', 'skey']);
+/**
+ * The kinds whose plain starts with their writer's signature. Segments and relay files are bound by
+ * digest instead. A certificate file isn't signed as a file: its content is the certificate as VK
+ * signed it (cert.ts), and that signature is what a reader trusts. A words-off device holds no VK,
+ * yet uploads its own certificate file, and a file signature by the device's own key would need the
+ * certificate to check it.
+ */
+export const SIGNED_KINDS: ReadonlySet<SealedKind> = new Set<SealedKind>(['manifest', 'removed', 'skey']);
 
 const SIG = { name: 'ECDSA', hash: 'SHA-256' } as const;
 type Need = 'required' | 'optional' | 'absent';
@@ -128,6 +134,24 @@ async function pipe(bytes: Uint8Array, stream: CompressionStream | Decompression
   return concat(...chunks);
 }
 
+/** The content as the layout writes it: sorted JSON, gzip, the OS byte set to 255. */
+async function gzipContent(content: unknown): Promise<Uint8Array<ArrayBuffer>> {
+  const json = typeof content === 'function' || content === undefined ? undefined : sortedJson(content);
+  if (typeof json !== 'string') throw new TypeError('sync file content must be JSON');
+  const gz = await pipe(utf8Bytes(json), new CompressionStream('gzip'), Number.MAX_SAFE_INTEGER);
+  if (gz === 'size') throw new TypeError('unreachable: no limit on writing');
+  gz[9] = 0xff;
+  return gz;
+}
+
+/**
+ * How many gzip bytes this content takes in a file: exactly what sealFile measures against
+ * MAX_CONTENT. A writer splitting a batch measures with it.
+ */
+export async function contentLength(content: unknown): Promise<number> {
+  return (await gzipContent(content)).length;
+}
+
 /**
  * A sealed file of this header and content. The content is written as sorted JSON. A signed kind
  * needs its writer's ECDSA P-256 private key and no other kind takes one. Throws a TypeError for a
@@ -139,11 +163,8 @@ export async function sealFile(h: FileHeader, content: unknown, s: CryptoKey, si
   if (SIGNED_KINDS.has(h.kind) !== (signer !== undefined)) throw new TypeError(`a ${h.kind} file is ${SIGNED_KINDS.has(h.kind) ? '' : 'not '}signed`);
   const headerBytes = utf8Bytes(sortedJson(h));
   if (headerBytes.length > MAX_HEADER) throw new TypeError('a sync file header is too long');
-  const json = typeof content === 'function' || content === undefined ? undefined : sortedJson(content);
-  if (typeof json !== 'string') throw new TypeError('sync file content must be JSON');
-  const gz = await pipe(utf8Bytes(json), new CompressionStream('gzip'), Number.MAX_SAFE_INTEGER);
-  if (gz === 'size' || gz.length > MAX_CONTENT) throw new FileRefused('size');
-  gz[9] = 0xff;
+  const gz = await gzipContent(content);
+  if (gz.length > MAX_CONTENT) throw new FileRefused('size');
   const len = u32(gz.length);
   const sig = signer ? new Uint8Array(await crypto.subtle.sign(SIG, signer, concat(headerBytes, len, gz))) : new Uint8Array(0);
   if (sig.length !== (signer ? SIG_BYTES : 0)) throw new TypeError('the signer is not an ECDSA P-256 key');

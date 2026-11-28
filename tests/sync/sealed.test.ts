@@ -272,6 +272,8 @@ test('the writer refuses a header that isn\'t one, a signer where none belongs, 
     [MANIFEST, undefined],
     [{ ...MANIFEST, seq: undefined } as unknown as FileHeader, signer.privateKey],
     [{ f: 1, kind: 'removed', tag: TAG, name: NAME, s: SID }, signer.privateKey],
+    // a certificate file carries VK's signature inside its content, not a file signature
+    [{ f: 1, kind: 'cert', tag: TAG, name: NAME, s: SID }, signer.privateKey],
   ];
   for (const [h, key] of bad) await assert.rejects(sealFile(h, CONTENT, S, key), TypeError, JSON.stringify(h));
   await assert.rejects(sealFile(SEG, undefined, S), TypeError, 'undefined content');
@@ -283,7 +285,7 @@ test('every kind the layout seals round-trips, each with a fresh IV', async () =
     [SEG, false],
     [{ f: 1, kind: 'relay', tag: TAG, name: NAME, n: 7, s: SID }, false],
     [MANIFEST, true],
-    [{ f: 1, kind: 'cert', tag: TAG, name: NAME, s: SID }, true],
+    [{ f: 1, kind: 'cert', tag: TAG, name: NAME, s: SID }, false],
     [{ f: 1, kind: 'removed', tag: TAG, s: SID }, true],
     [{ f: 1, kind: 'removed', tag: TAG, seq: 2, s: SID }, true],
     [{ f: 1, kind: 'skey', tag: TAG, name: NAME, s: SID }, true],
