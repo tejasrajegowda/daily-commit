@@ -1,5 +1,7 @@
+import type { ApplyOptions } from '../../record/apply.ts';
 import type { ChangeRow } from '../../record/rows.ts';
 import type { Envelope } from '../../vault/cipher.ts';
+import { currentCerts, type Certificate } from '../keys/cert.ts';
 import type { SyncKeys } from '../keys/syncKeys.ts';
 import { isFileNumber, isNameId, isVaultTag } from './names.ts';
 import { contentLength, FileRefused, MAX_CONTENT, openFile, sealFile, type FileHeader, type FileRefusal } from './sealed.ts';
@@ -11,7 +13,7 @@ import type { ManifestEntry } from './manifest.ts';
 // sequence `seq` is this device's own order and never leaves it. A segment isn't signed: it is bound
 // by the SHA-256 of its bytes, listed in its writer's signed manifest, and the digest is checked
 // before the file is even opened. Relay segments (a full device re-publishing other devices' lines,
-// §3.5) have the same body; whose lines each may hold is checked where they are applied (Task 3.3).
+// §3.5) have the same body; whose lines each may hold is segmentAuthority's, below.
 
 export type SegmentKind = 'seg' | 'relay';
 export type SegmentRefusal = 'digest' | FileRefusal;
@@ -170,4 +172,49 @@ export async function splitIntoSegments(rows: readonly ChangeRow[]): Promise<Cha
     i = j;
   }
   return out;
+}
+
+// ---- whose lines a segment may hold (design §3.6, R2-5) ----
+// Every device holds S, so any of them can write a file under its own name holding whatever lines it likes, and the
+// signed manifest only proves who published it. So a device's own segments may hold only lines whose inner device is
+// the writer's own (a reader refuses any other line in them), and other devices' lines travel only in relay segments,
+// which only a device with words on may make (a words-off device's relay is refused whole). A relayed line is judged
+// by its origin device's own current certificate, never the relayer's: a words-off origin still may not touch words,
+// a removed one counts only up to its watermark, and an uncertified one not at all. The lines themselves are judged
+// where they are applied (record/apply.ts); this decides what that judgement is given.
+
+/** What a reader holds to judge a segment by. */
+export interface HeldAuthority {
+  /** every certificate held, already checked against VK; the highest serial per device is the one that counts */
+  readonly certs: readonly Certificate[];
+  /**
+   * By device id, for a removed device: the clock time (`hlc` t, ms) of the last of its lines accepted; any later
+   * line of it is refused (as `ApplyOptions.originOf` reads it).
+   */
+  readonly watermarks: ReadonlyMap<string, number>;
+}
+
+/** What a segment's lines are applied under, or why the whole segment is refused. */
+export type SegmentAuthority =
+  | Pick<ApplyOptions, 'expect' | 'originOf'>
+  | { readonly refused: 'cert' | 'relay-words-off' };
+
+/**
+ * The authority a segment of this kind from this writer (the device id its signed manifest names) carries: an own
+ * segment expects only the writer's lines; a relay segment, any certified origin's, each judged by its own current
+ * certificate and watermark. Refused whole: a writer holding no certificate ('cert'), and a relay segment whose
+ * writer's current certificate is words off ('relay-words-off').
+ */
+export function segmentAuthority(kind: SegmentKind, writer: string, held: HeldAuthority): SegmentAuthority {
+  const current = currentCerts(held.certs);
+  const author = current.get(writer);
+  if (author === undefined) return { refused: 'cert' };
+  if (kind === 'relay' && !author.wordsOn) return { refused: 'relay-words-off' };
+  const originOf: ApplyOptions['originOf'] = device => {
+    const cert = current.get(device);
+    if (cert === undefined) return undefined;
+    const watermark = held.watermarks.get(device);
+    return watermark === undefined ? { wordsOn: cert.wordsOn } : { wordsOn: cert.wordsOn, watermark };
+  };
+  return { expect: kind === 'seg' ? { kind: 'own', device: writer } : { kind: 'relay' }, originOf };
 }

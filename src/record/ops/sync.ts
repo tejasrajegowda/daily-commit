@@ -54,3 +54,71 @@ export async function writeSync(db: RecordDb, name: string, value: string | numb
 export function clearSync(db: RecordDb): Promise<number> {
   return db.device.where('key').startsWith(SYNC_PREFIX).delete();
 }
+
+// ---- counters that never restart (design §4.1, §8, R2-13) ----
+// A device numbers its segment and relay files, and sequences its manifests, from counters kept here, never from what
+// it finds in Drive. After a Drive loss it uploads its own lines again numbered on from where it was, so a reader's
+// cursor ("applied up to n") can never skip lines it hasn't had, and no two different files ever carry one number.
+// A number is taken (the counter moved past it) before the file is written: a file that then fails to upload leaves a
+// gap, which a reader never notices, where giving the number out again could. Only `clearSync` at a restore resets
+// them, and the restored record then writes under a new name id.
+
+/** The files a device numbers: its own segments and its relay segments, each its own run. */
+export type FileCounter = 'seg' | 'relay';
+
+/** The device rows (each `sync_` + this) holding the next value each counter gives. */
+const COUNTERS: Readonly<Record<FileCounter | 'manifest', string>> = { seg: 'seg_next', relay: 'relay_next', manifest: 'manifest_seq' };
+
+/** The highest number a segment or relay file can carry (six digits in its name). */
+export const MAX_FILE_NUMBER = 999_999;
+
+/**
+ * The next value a counter gives, read inside the caller's transaction: 1 when there is none, or it was made under
+ * another vault (that vault's files are none of this one's). A counter that is there but won't read is never guessed
+ * at: taking 1 again could number two different files alike.
+ */
+async function nextOf(db: RecordDb, name: string): Promise<number> {
+  const [vault, row] = await Promise.all([db.vault.get('main'), db.device.get(keyOf(name))]);
+  if (!vault) throw new Error('no vault to number sync files under');
+  if (row === undefined) return 1;
+  let bound: Partial<Bound> | null = null;
+  try {
+    bound = typeof row.value === 'string' ? (JSON.parse(row.value) as Partial<Bound> | null) : null;
+  } catch {
+    // falls through to the refusal below
+  }
+  if (bound === null || typeof bound !== 'object' || typeof bound.vault !== 'string') throw new Error(`the sync counter ${name} won't read`);
+  if (bound.vault !== vault.vault_id) return 1;
+  if (!Number.isSafeInteger(bound.value) || (bound.value as number) < 1) throw new Error(`the sync counter ${name} won't read`);
+  return bound.value as number;
+}
+
+/** Takes `count` values of a counter in one transaction: returns the first, and the counter moves past the last. */
+function take(db: RecordDb, name: string, count: number, max: number): Promise<number> {
+  if (!Number.isSafeInteger(count) || count < 1) return Promise.reject(new RangeError('take one number or more'));
+  return db.transaction('rw', db.vault, db.device, async () => {
+    const first = await nextOf(db, name);
+    if (first + count - 1 > max) throw new RangeError(`the sync counter ${name} has run out`);
+    const vault = await db.vault.get('main');
+    await db.device.put(syncRow(vault!.vault_id, name, first + count));
+    return first;
+  });
+}
+
+/** The number the next file of this kind would take, without taking it. */
+export function nextFileNumber(db: RecordDb, kind: FileCounter): Promise<number> {
+  return db.transaction('r', db.vault, db.device, () => nextOf(db, COUNTERS[kind]));
+}
+
+/**
+ * Takes the numbers for `count` new files of this kind (1 by default): returns the first, the rest follow it. Never
+ * gives a number out twice; rejects with a RangeError past MAX_FILE_NUMBER.
+ */
+export function takeFileNumbers(db: RecordDb, kind: FileCounter, count = 1): Promise<number> {
+  return take(db, COUNTERS[kind], count, MAX_FILE_NUMBER);
+}
+
+/** Takes the sequence for this device's next manifest: 1 first, then always higher (readers refuse a lower one, F20). */
+export function takeManifestSeq(db: RecordDb): Promise<number> {
+  return take(db, COUNTERS.manifest, 1, Number.MAX_SAFE_INTEGER);
+}
