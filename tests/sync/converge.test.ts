@@ -4,8 +4,10 @@
 // included) and opens to the same record, and the words-off device to exactly the record-key part of it; no
 // received line ever moves a device's own clock or day. The random runs go side by side in worker threads
 // (fixtures/convergeRun.ts); the named cases below drive what a random run may not reach on its own: D-40's three
-// marks, RF1's far-ahead clock, a wipe racing an edit, and a reminder's privacy seen from a words-off device.
-// Invented data only.
+// marks, RF1's far-ahead clock, a wipe racing an edit, and a reminder's privacy seen from a words-off device. Two
+// runs hold a device on an older app (0.3.0 ask A7): its rules lack the reminders table, standing in for this app
+// among devices on a newer one; it keeps applying every other line, holds the reminder lines as waiting, honours
+// their wipes, and after its update converges with the others. Invented data only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
@@ -16,11 +18,12 @@ import { judgedNow } from '../../src/record/ops/common.ts';
 import { editHabit } from '../../src/record/ops/habits.ts';
 import { planDay } from '../../src/record/ops/observations.ts';
 import { saveEntry, saveNotYet, trashEntry, trashNotYet, TRASH_MS } from '../../src/record/ops/words.ts';
-import { saveCue } from '../../src/record/ops/cues.ts';
+import { deleteCue, saveCue } from '../../src/record/ops/cues.ts';
 import { addDays } from '../../src/rules/dates.ts';
 import { readRows } from './fixtures/rows.ts';
 import type { ConvergeJob, ConvergeReport } from './fixtures/convergeRun.ts';
-import { assertConverged, deliver, makeSim, restart, settle, type DeviceKind, type Sim, type SimDevice } from './sim.ts';
+import { assertConverged, assertOlderWaits, deliver, makeSim, restart, settle, updateApp, type DeviceKind, type Sim, type SimDevice } from './sim.ts';
+import { waitingCount } from '../../src/record/waiting.ts';
 
 // ── random runs ──
 
@@ -32,6 +35,8 @@ const RUNS: readonly ConvergeJob[] = [
   { kinds: ['full', 'ahead', 'full'], seed: 202, days: 75 },
   { kinds: ['full', 'full', 'ahead', 'words-off'], seed: 301, days: 60 },
   { kinds: ['full', 'ahead', 'words-off', 'full'], seed: 302, days: 60 },
+  { kinds: ['full', 'older'], seed: 401, days: 60 },
+  { kinds: ['full', 'older', 'words-off'], seed: 402, days: 45 },
 ];
 
 /** Runs one job in its own worker thread and gives its report. */
@@ -63,7 +68,8 @@ for (const [i, job] of RUNS.entries()) {
     const report = await runsStarted()[i]!;
     assert.ok(report.stats.repeats > 0, 'lines were sent again');
     assert.ok(report.coverage.longestOffline >= 2, 'a device was offline for days');
-    t.diagnostic(`${report.ms} ms; ${JSON.stringify(report.stats)}; concurrent at the end: ${report.coverage.concurrent.join(', ')}; wiped ${report.coverage.wiped}`);
+    if (job.kinds.includes('older')) assert.ok(report.waited > 0, 'the older device held lines as waiting before its update');
+    t.diagnostic(`${report.ms} ms; ${JSON.stringify(report.stats)}; concurrent at the end: ${report.coverage.concurrent.join(', ')}; wiped ${report.coverage.wiped}; waited ${report.waited} (wiped ${report.waitedWipes})`);
   });
 }
 
@@ -185,6 +191,41 @@ test('a wipe racing an edit: the trash wipes what another device was still editi
       const row = (await readRows(d.core)).get('entries|e-race');
       assert.ok(row?.deleted_at !== undefined && row.w === undefined, `${d.name}: a tombstone`);
     }
+  }
+});
+
+test('A7: a device on an older app holds a private reminder\'s lines as waiting, honours its wipe, and after its update converges with the others', async () => {
+  for (const [seed, kinds] of [[801, ['full', 'older']], [802, ['full', 'older', 'words-off']]] as const) {
+    const sim = await makeSim(kinds, seed, { habits: false });
+    const a = sim.devices[0]!, older = sim.devices[1]!;
+    sim.world.t = Date.parse('2026-01-06T09:00:00Z');
+    const checkin = (id: string, text: string, priv: boolean) =>
+      ({ id, habitId: null, kind: 'checkin' as const, text, times: { at: [600] }, enabled: true, private: priv });
+    await must(saveCue(a.core, checkin('k-kept', 'CANARY-TEST kept', true)), 'kept check-in');
+    await must(saveCue(a.core, checkin('k-gone', 'CANARY-TEST gone', true)), 'private check-in');
+    await settle(sim);
+    const wordsLines = async (d: SimDevice, ref: string) => (await d.db.changes.toArray()).filter(r => r.ref === ref && r.w !== undefined).length;
+    assert.ok(await wordsLines(older, 'cues|k-gone') > 0, 'the older device holds its words line, waiting');
+    // deleted for good on A: the wipe reaches the older device, whose app doesn't know reminders
+    sim.world.t += 60_000;
+    await must(deleteCue(a.core, { id: 'k-gone' }), 'delete for good');
+    await settle(sim);
+    assert.equal(await wordsLines(older, 'cues|k-gone'), 0, 'its words line left the older device\'s log');
+    const held = await assertOlderWaits(sim, older);
+    assert.equal(held.wiped, 1, 'the wipe is all it folded of the reminder');
+    assert.ok(held.waiting > 0);
+    await updateApp(sim, older);
+    assert.equal(await waitingCount(older.db), 0);
+    await settle(sim);
+    await assertConverged(sim);
+    assert.equal(modelOf(older).cues.get('k-kept')?.text, 'CANARY-TEST kept');
+    assert.equal(modelOf(older).cues.has('k-gone'), false);
+    // after the update it writes reminders like any other device
+    sim.world.t += 60_000;
+    await must(saveCue(older.core, checkin('k-kept', 'CANARY-TEST kept, edited', true)), 'edit after the update');
+    await settle(sim);
+    await assertConverged(sim);
+    assert.equal(modelOf(a).cues.get('k-kept')?.text, 'CANARY-TEST kept, edited');
   }
 });
 

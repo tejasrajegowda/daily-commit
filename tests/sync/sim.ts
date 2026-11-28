@@ -2,8 +2,9 @@
 // keys and its own clock, writing through the real operations, and swapping change lines through `apply` as sync
 // will: each device sends the lines it made, and another takes any part of them, in any order, as often as it
 // comes (a retry, a re-upload), while devices go offline for days. One device may be words-off (it keeps no words
-// and writes none), and one may have its clock a year ahead (RF1). All data is invented: names are generic,
-// words are `CANARY-TEST n`.
+// and writes none), one may have its clock a year ahead (RF1), and one may run an older app (0.3.0 ask A7: rules
+// without the reminders table, so it holds reminder lines as waiting and writes no reminder) until it is updated.
+// All data is invented: names are generic, words are `CANARY-TEST n`.
 import assert from 'node:assert/strict';
 import { openRecord, type RecordCore } from '../../src/record/core.ts';
 import { CipherError, type RowCipher } from '../../src/vault/cipher.ts';
@@ -33,6 +34,8 @@ import { longRunDb, quickCipher, seeded } from './fixtures/threeYears.ts';
 import { readRows } from './fixtures/rows.ts';
 import { openRegister } from '../../src/record/registers.ts';
 import { ALIVE, FIRST, HABIT_DAY, REST_STATE, ruleOf, type MergeTable, type RuleKind } from '../../src/sync/merge/rules.ts';
+import { waitingCount } from '../../src/record/waiting.ts';
+import { NEWER_TABLE, OLDER_RULES } from './fixtures/olderRules.ts';
 
 export type Rnd = ReturnType<typeof seeded>;
 
@@ -41,16 +44,21 @@ export interface World {
   t: number;
 }
 
-/** What kind of device: a full one, a words-off one (§3.3), or a full one whose clock runs a year ahead (RF1). */
-export type DeviceKind = 'full' | 'words-off' | 'ahead';
+/**
+ * What kind of device: a full one, a words-off one (§3.3), a full one whose clock runs a year ahead (RF1), or a full
+ * one running an older app (`OLDER_RULES`) until `updateApp` makes it a full one.
+ */
+export type DeviceKind = 'full' | 'words-off' | 'ahead' | 'older';
 
 export const YEAR_MS = 365 * 86_400_000;
 
 export interface SimDevice {
   readonly name: string;
-  readonly kind: DeviceKind;
+  /** an older device becomes a full one when its app is updated */
+  kind: DeviceKind;
   readonly db: RecordDb;
-  readonly core: RecordCore;
+  /** an update opens the same storage with a new core */
+  core: RecordCore;
   /** the device id its lines carry */
   readonly id: string;
   /** how far its clock is from the world's */
@@ -114,9 +122,9 @@ export async function makeSim(kinds: readonly DeviceKind[], seed: number, opts: 
     const name = String.fromCharCode(65 + i);
     const db = await longRunDb(`sim-${name}`);
     const offsetMs = kind === 'ahead' ? YEAR_MS : 0;
-    const core = openRecord({ db, now: clockOf(world, offsetMs) });
+    const core = openRecord({ db, now: clockOf(world, offsetMs), ...(kind === 'older' && { rules: OLDER_RULES }) });
     if (i === 0) {
-      if (kind === 'words-off') throw new Error('the first device makes the vault, so it holds the words');
+      if (kind === 'words-off' || kind === 'older') throw new Error('the first device makes the vault, so it holds the words and today\'s rules');
       const made = await firstRun(core, { cipher: quickCipher(), backup: guardedBackup(stubBackup()), vault: VAULT, wrappers: WRAPPERS, settings: SETTINGS });
       if (made.kind !== 'Saved') throw new Error(`first run: ${made.kind}`);
     } else {
@@ -244,6 +252,18 @@ export async function restart(d: SimDevice): Promise<void> {
   await unlockAs(d);
 }
 
+/**
+ * An older device's app updated (0.3.0 ask A7): its storage opened by a new core running today's rules, unlocked as
+ * the app does, so the lines it held as waiting are folded. From here it is a full device.
+ */
+export async function updateApp(sim: Sim, d: SimDevice): Promise<void> {
+  if (d.kind !== 'older') throw new Error(`${d.name} runs today's app already`);
+  await d.core.lock();
+  d.core = openRecord({ db: d.db, now: clockOf(sim.world, d.offsetMs) });
+  d.kind = 'full';
+  await unlockAs(d);
+}
+
 /** A device locked and opened again with nothing run at the unlock: what it opens to is what it stored. */
 export async function reopenOnly(d: SimDevice): Promise<Model> {
   await d.core.lock();
@@ -306,6 +326,8 @@ export async function act(sim: Sim, d: SimDevice, part: 'morning' | 'day' | 'eve
   const habits = () => [...s().model.habits.values()];
   const live = (h: HabitRecord) => !isRetired(h);
   const full = d.kind !== 'words-off';
+  // an older app knows no reminders: it makes none and changes none
+  const older = d.kind === 'older';
   const go = (what: string, p: Promise<{ readonly kind: string }>) => run(sim, what, p);
   const date = today();
 
@@ -325,7 +347,7 @@ export async function act(sim: Sim, d: SimDevice, part: 'morning' | 'day' | 'eve
       await go('habit', createHabit(core, {
         id: `h-${n}`, name: `Habit ${n}`, kind, tier: 'log', days: ALL_DAYS, asked: 'evening',
         target: kind === 'min' ? { bar: 10 } : kind === 'count' ? { bar: 2 } : {},
-        ...(rnd.chance(0.5) && { cues: [{ id: `c-${n}`, text: canary(), times: { at: [rnd.int(400, 1100)] }, private: full && rnd.chance(0.4) }] }),
+        ...(rnd.chance(0.5) && !older && { cues: [{ id: `c-${n}`, text: canary(), times: { at: [rnd.int(400, 1100)] }, private: full && rnd.chance(0.4) }] }),
       }));
     }
     if (rnd.chance(0.08)) {
@@ -352,7 +374,7 @@ export async function act(sim: Sim, d: SimDevice, part: 'morning' | 'day' | 'eve
       if (into && out && into.id !== out.id) await go('swap', swapFocus(core, { into: into.id, out: out.id }));
     }
     // reminders: a words-off device edits only public ones, and never moves one between public and private
-    const cues = [...s().model.cues.values()].filter(c => full || !c.private);
+    const cues = [...s().model.cues.values()].filter(c => (full || !c.private) && !older);
     if (rnd.chance(0.1)) {
       const c = rnd.pick(cues);
       if (c) {
@@ -365,7 +387,7 @@ export async function act(sim: Sim, d: SimDevice, part: 'morning' | 'day' | 'eve
       }
     }
     if (rnd.chance(0.015)) { const c = rnd.pick(cues); if (c) await go('cue delete', deleteCue(core, { id: c.id })); }
-    if (rnd.chance(0.015)) {
+    if (rnd.chance(0.015) && !older) {
       await go('checkin', saveCue(core, {
         id: `k-${d.name}-${rnd.int(1, 1e9)}`, habitId: null, kind: 'checkin', text: canary(), times: { at: [rnd.int(600, 1100)] }, enabled: true,
         private: full && rnd.chance(0.5),
@@ -441,6 +463,8 @@ export async function act(sim: Sim, d: SimDevice, part: 'morning' | 'day' | 'eve
 
 export interface RunOptions {
   readonly days: number;
+  /** the day of the run to start from (0: the first); a run carried on after an update starts where the last ended */
+  readonly from?: number;
   /** the chance, per online pair and part of a day, that one sends the other some of its lines */
   readonly exchange?: number;
 }
@@ -455,7 +479,8 @@ const PARTS = [['morning', '08:30'], ['day', '13:00'], ['evening', '21:00']] as 
 export async function runDays(sim: Sim, opts: RunOptions): Promise<void> {
   const { rnd, devices } = sim;
   const exchange = opts.exchange ?? 0.15;
-  for (let day = 0; day < opts.days; day++) {
+  const from = opts.from ?? 0;
+  for (let day = from; day < from + opts.days; day++) {
     const date: LocalDate = addDays(START, day + 1);
     sim.world.t = Date.parse(`${date}T06:00:00Z`);
     for (const d of devices) {
@@ -554,6 +579,31 @@ export async function assertConverged(sim: Sim): Promise<Model> {
     assert.deepEqual({ lastWriteMs: d.core.session!.lastWriteMs, today: ownTime(d).today }, { lastWriteMs, today }, `${d.name}'s own clock and day, opened again`);
   }
   return model;
+}
+
+/**
+ * After a full exchange, before its update (0.3.0 ask A7): an older device holds every line a full device holds,
+ * the reminder lines as waiting (one mark each) and no words line of a reminder a full device wiped; every row but a
+ * reminder as the full device holds it; and opens to the full device's record without reminders. Returns how many
+ * lines it holds as waiting, and how many reminders it holds as wiped (the only registers its rules make for them).
+ */
+export async function assertOlderWaits(sim: Sim, d: SimDevice): Promise<{ readonly waiting: number; readonly wiped: number }> {
+  const first = sim.devices.find(x => x.kind === 'full' || x.kind === 'ahead')!;
+  assert.deepEqual(await lineIds(d), await lineIds(first), `${d.name} holds the lines ${first.name} holds, waiting ones included`);
+  const newer = (await d.db.changes.toArray()).filter(l => l.ref?.startsWith(`${NEWER_TABLE}|`)).length;
+  assert.ok(newer > 0, `${d.name} met lines of the table its app doesn't know`);
+  assert.equal(await waitingCount(d.db), newer, `${d.name} marks each of them as waiting, and nothing else`);
+  const mine = await readRows(d.core);
+  const theirs = new Map([...await readRows(first.core)].filter(([ref]) => !ref.startsWith(`${NEWER_TABLE}|`)));
+  assert.deepEqual(mine, theirs, `${d.name} holds every other row as ${first.name} does, and no reminder`);
+  assert.deepEqual(comparable(d.core.session!.model), { ...comparable(first.core.session!.model), cues: new Map() }, `${d.name} opens to the record without reminders`);
+  let wiped = 0;
+  for (const row of (await d.db.registers.toArray()).filter(r => r.ref.startsWith(`${NEWER_TABLE}|`))) {
+    const halves = await openRegister(d.core.session!.cipher, row);
+    assert.ok(halves.r?.wiped === true && halves.w === undefined, `${d.name} folds nothing of ${row.ref} but its wipe`);
+    wiped++;
+  }
+  return { waiting: newer, wiped };
 }
 
 /** What a run came to, beyond converging: how much concurrency and how many wipes the merge met. */

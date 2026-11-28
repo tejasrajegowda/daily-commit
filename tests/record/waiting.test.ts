@@ -15,7 +15,8 @@ import type { ChangeRow } from '../../src/record/rows.ts';
 import { openSession } from '../../src/record/ops/session.ts';
 import { createHabit, editHabit, type NewHabit } from '../../src/record/ops/habits.ts';
 import { deleteCue, saveCue } from '../../src/record/ops/cues.ts';
-import { RULES, type MergeRules } from '../../src/sync/merge/rules.ts';
+import type { MergeRules } from '../../src/sync/merge/rules.ts';
+import { OLDER_RULES } from '../sync/fixtures/olderRules.ts';
 import { openedRecord } from './helpers.ts';
 import { stubCipher } from './stubCipher.ts';
 import { stubBackup } from './stubBackup.ts';
@@ -33,15 +34,8 @@ import { STUB_SECRETS } from './stubBackup.ts';
 
 const WORDS_OFF = 'dev-words-off';
 
-/** Rules without one table: an older app, among devices whose app knows that table. */
-function without(rules: MergeRules, table: string): MergeRules {
-  const drop = <V>(o: Readonly<Record<string, V>>) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== table));
-  return {
-    fields: drop(rules.fields), words: drop(rules.words), crossing: drop(rules.crossing), authority: drop(rules.authority),
-    composites: Object.fromEntries(Object.entries(rules.composites).filter(([, c]) => c.table !== table)),
-  };
-}
-const OLDER = without(RULES, 'cues');
+/** An older app: it doesn't know reminders, among devices whose app does. */
+const OLDER = OLDER_RULES;
 
 type Device = { readonly db: RecordDb; readonly clock: { now(): number; advance(ms: number): void }; core: RecordCore };
 
