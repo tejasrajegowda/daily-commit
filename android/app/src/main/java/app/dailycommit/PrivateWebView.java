@@ -4,16 +4,34 @@ import android.content.Context;
 import android.util.AttributeSet;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.webkit.WebViewClient;
+import app.dailycommit.shell.PageWalls;
+import app.dailycommit.shell.WalledClient;
 import com.getcapacitor.CapacitorWebView;
 
 /**
  * The app's web view. Every field it opens asks the keyboard not to learn what is typed into it.
  * A keyboard may ignore the request; Task 9 checks the phone's own.
+ *
+ * It is also where the page walls hold whatever the bridge does: every client it is given is put
+ * behind WalledClient (no request or navigation outside https://localhost), and it takes no page
+ * object but the bridge's own, so Capacitor's HTTP and cookie tools never reach the page at all.
  */
 public class PrivateWebView extends CapacitorWebView {
 
     public PrivateWebView(Context context, AttributeSet attrs) {
         super(context, attrs);
+    }
+
+    @Override
+    public void setWebViewClient(WebViewClient client) {
+        super.setWebViewClient(client instanceof WalledClient ? client : new WalledClient(client));
+    }
+
+    @Override
+    public void addJavascriptInterface(Object object, String name) {
+        if (!PageWalls.allowsInterface(name)) return;
+        super.addJavascriptInterface(object, name);
     }
 
     @Override

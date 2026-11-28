@@ -129,3 +129,100 @@ test('every system screen the Shell opens is marked as a hand-off first', () => 
     }
   }
 });
+
+// The page walls (Task 4.1). Capacitor ships its own HTTP and cookie tools; ours replace them under
+// the same names, and the checks below read Capacitor's installed sources, so an update that moves
+// what the walls rely on fails here instead of quietly opening a door.
+const CAPACITOR = join(import.meta.dirname, '..', '..', 'node_modules', '@capacitor', 'android', 'capacitor', 'src', 'main', 'java', 'com', 'getcapacitor');
+const capacitor = (f: string) => readFileSync(join(CAPACITOR, f), 'utf8');
+const methodBody = (src: string, signature: string) => {
+  const at = src.indexOf(signature);
+  assert.ok(at >= 0, signature);
+  const open = src.indexOf('{', at);
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) return liveLines(src.slice(open + 1, i));
+  }
+  throw new Error(`no end for ${signature}`);
+};
+
+test('both refusing stubs are registered before the bridge is built, and the walls go up right after it', () => {
+  const src = read('MainActivity.java');
+  const bridge = src.indexOf('super.onCreate(');
+  for (const name of ['registerPlugin(RefusingHttp.class)', 'registerPlugin(RefusingCookies.class)']) {
+    const register = src.indexOf(name);
+    assert.ok(register > 0 && register < bridge, name);
+  }
+  const body = methodBody(src, 'protected void onCreate(');
+  const lines = body.split('\n').map(l => l.trim());
+  const at = lines.findIndex(l => l.startsWith('super.onCreate('));
+  assert.equal(lines[at + 1], 'PageWalls.apply(bridge);');
+});
+
+test('the bridge registers its own HTTP and cookie tools first, so ours, under the same names, replace them', () => {
+  const bridge = capacitor('Bridge.java');
+  const all = methodBody(bridge, 'private void registerAllPlugins(');
+  const builtIn = (cls: string) => all.indexOf(`this.registerPlugin(com.getcapacitor.plugin.${cls}.class);`);
+  const ours = all.indexOf('for (Class<? extends Plugin> pluginClass : this.initialPlugins)');
+  for (const cls of ['CapacitorHttp', 'CapacitorCookies']) assert.ok(builtIn(cls) >= 0 && builtIn(cls) < ours, cls);
+  // one entry per name: a later registration replaces the earlier one
+  assert.match(methodBody(bridge, 'public void registerPlugin(Class<? extends Plugin> pluginClass)'), /this\.plugins\.put\(pluginId, new PluginHandle\(this, pluginClass\)\);/);
+  // the built-ins take their class names as their plugin names, which our stubs claim
+  assert.match(capacitor('plugin/CapacitorHttp.java'), /@CapacitorPlugin\(\s*permissions/);
+  assert.match(capacitor('plugin/CapacitorHttp.java'), /public class CapacitorHttp extends Plugin/);
+  assert.match(capacitor('plugin/CapacitorCookies.java'), /@CapacitorPlugin\s+public class CapacitorCookies extends Plugin/);
+  assert.match(read('shell/RefusingHttp.java'), /@CapacitorPlugin\(name = "CapacitorHttp"\)/);
+  assert.match(read('shell/RefusingCookies.java'), /@CapacitorPlugin\(name = "CapacitorCookies"\)/);
+});
+
+test('the page objects the walls remove are exactly the ones Capacitor\'s tools put on the page', () => {
+  const added = (f: string) => [...capacitor(f).matchAll(/addJavascriptInterface\(this, "(\w+)"\)/g)].map(m => m[1]);
+  assert.deepEqual(added('plugin/CapacitorHttp.java'), ['CapacitorHttpAndroidInterface']);
+  assert.deepEqual(added('plugin/CapacitorCookies.java'), ['CapacitorCookiesAndroidInterface']);
+  assert.deepEqual(added('MessageHandler.java'), ['androidBridge', 'androidBridge']);
+  const walls = read('shell/PageWalls.java');
+  for (const name of ['CapacitorHttpAndroidInterface', 'CapacitorCookiesAndroidInterface']) assert.match(walls, new RegExp(`"${name}"`));
+  assert.match(walls, /ALLOWED_INTERFACE = "androidBridge"/);
+  // and Capacitor's proxy for page requests sits under the path prefix the wall refuses
+  assert.match(capacitor('Bridge.java'), /CAPACITOR_HTTP_INTERCEPTOR_START = "\/_capacitor_http_interceptor_"/);
+  assert.match(capacitor('Bridge.java'), /CAPACITOR_HTTPS_INTERCEPTOR_START = "\/_capacitor_https_interceptor_"/);
+  assert.match(walls, /PROXY_PATHS = "\/_capacitor_http"/);
+});
+
+test('our web view puts every client behind the wall and takes only the bridge\'s own page object', () => {
+  const view = read('PrivateWebView.java');
+  assert.match(methodBody(view, 'public void setWebViewClient(WebViewClient client)'),
+    /^\s*super\.setWebViewClient\(client instanceof WalledClient \? client : new WalledClient\(client\)\);\s*$/);
+  const add = methodBody(view, 'public void addJavascriptInterface(Object object, String name)');
+  assert.match(add, /if \(!PageWalls\.allowsInterface\(name\)\) return;/);
+  assert.ok(add.indexOf('return;') < add.indexOf('super.addJavascriptInterface(object, name);'));
+});
+
+test('the walled client checks before it hands anything on, and hands on everything Capacitor\'s client does', () => {
+  const walled = read('shell/WalledClient.java');
+  for (const [signature, check] of [
+    ['public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request)', /^\s*if \(!PageWalls\.allowsRequest\(request\.getUrl\(\)\.toString\(\)\)\) return refused\(\);/],
+    ['public WebResourceResponse shouldInterceptRequest(WebView view, String url)', /^\s*if \(!PageWalls\.allowsRequest\(url\)\) return refused\(\);/],
+    ['public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request)', /^\s*if \(!PageWalls\.allowsNavigation\(request\.getUrl\(\)\.toString\(\)\)\) return true;/],
+    ['public boolean shouldOverrideUrlLoading(WebView view, String url)', /^\s*if \(!PageWalls\.allowsNavigation\(url\)\) return true;/],
+  ] as const) {
+    const body = methodBody(walled, signature);
+    assert.match(body.split('\n')[0] ?? '', check, signature);
+  }
+  // every callback Capacitor's client takes is passed on to it, so the wall changes nothing else
+  const overridden = [...capacitor('BridgeWebViewClient.java').matchAll(/@Override\s+public \w+ (\w+)\(/g)].map(m => m[1]);
+  assert.ok(overridden.length >= 8, 'BridgeWebViewClient read');
+  for (const name of overridden) assert.ok(walled.includes(`inner.${name}(`), String(name));
+  assert.doesNotMatch(walled, /startActivity|Intent/);
+});
+
+test('the refusing stubs answer every call with a refusal and put nothing on the page', () => {
+  for (const f of ['shell/RefusingHttp.java', 'shell/RefusingCookies.java']) {
+    const src = read(f);
+    const methods = [...src.matchAll(/@PluginMethod\s+public void (\w+)\(PluginCall call\)\s*\{([^}]*)\}/g)];
+    assert.ok(methods.length > 0, f);
+    for (const m of methods) assert.equal(liveLines(m[2] ?? '').trim(), 'call.reject(PageWalls.REFUSED);', `${f} ${m[1]}`);
+    assert.doesNotMatch(src, /addJavascriptInterface|CookieHandler|java\.net|HttpURLConnection/, f);
+  }
+});
