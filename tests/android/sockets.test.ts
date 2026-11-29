@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CONTROL_UID, counterAdd, counterRead, counterStart, counterStop, judgeCounters, parseCounters,
   SAMPLER_SCRIPT, hexAddress, judgeSockets, parseProcNet, parseSamples, resolvedFrom, uidOf, type Sample,
 } from '../../scripts/android/checks/sockets.ts';
 
@@ -75,12 +76,14 @@ test('what www.googleapis.com resolved to: every address ping named, nothing fro
 const parsed = (samples: string[]): Sample[] => parseSamples(run(samples)).samples;
 
 test('zero: no socket of the app\'s uid passes; one in any table, any state, fails', () => {
-  const quiet = parsed(every(100, 20).map(empty));
-  assert.deepEqual(judgeSockets(quiet, 10150, { kind: 'none' }).problems, []);
+  const quiet = parsed(every(100, 20).map(at => sample(at)));
+  assert.deepEqual(judgeSockets(quiet, 10151, { kind: 'none' }).problems, []);
   // other uids' sockets are not the app's
   assert.deepEqual(judgeSockets(parsed(every(100, 20).map(at => sample(at))), 10151, { kind: 'none' }).problems, []);
   const leak = judgeSockets(parsed(every(100, 20).map(at => sample(at))), [10149, 10150], { kind: 'none' });
   assert.match(judgeSockets(quiet, [], { kind: 'none' }).problems.join(' | '), /uid of the app is not known/);
+  // R4: tables with no socket of anyone were not read (the emulator always holds a dozen or more)
+  assert.match(judgeSockets(parsed(every(100, 20).map(empty)), 10150, { kind: 'none' }).problems.join(' | '), /no socket of any app/);
   assert.equal(leak.problems.length, 1);
   assert.match(leak.problems[0] ?? '', /2 socket\(s\) of the app/);
   assert.match(leak.problems[0] ?? '', /142\.250\.183\.10:443/);
@@ -106,6 +109,12 @@ test('Google: every socket of the app is TCP to port 443 at an address the name 
   assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, TCP, TCP6, udp))), 10150, google).problems.join('\n'), /udp/);
   const quic = UDP.replace('00000000:0000 07', '0AB7FA8E:01BB 01').replace('  1020 ', ' 10150 ');
   assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, TCP, TCP6, quic))), 10150, google).problems.join('\n'), /udp 0\.0\.0\.0:5353 -> 142\.250\.183\.10:443 \(established\): udp$/m);
+  // R4: a DNS lookup the resolver handed to the app's uid is the lookup of the Drive host: reported, not failed
+  const dns = UDP.replace('00000000:0000 07', '0300C0FE:0035 01').replace('  1020 ', ' 10150 ');
+  const withDns = judgeSockets(parsed(every(100, 20).map(at => sample(at, TCP, TCP6, dns))), 10150, google);
+  assert.deepEqual(withDns.problems, []);
+  assert.ok(withDns.lines.some(l => /:53 /.test(l)), withDns.lines.join(' | '));
+  assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, TCP, TCP6, dns))), 10150, { kind: 'none' }).problems.join(' | '), /:53/);
   // nothing resolved, or nothing seen: the check proves nothing, so it fails
   assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at))), 10150, { kind: 'google', resolved: new Set() }).problems.join('\n'), /resolved to nothing/);
   assert.match(judgeSockets(parsed(every(100, 20).map(empty)), 10150, google).problems.join('\n'), /no socket of the app was seen/);
@@ -128,6 +137,75 @@ test('the device script loops on the flag file, samples every 500 ms, resolves o
   assert.match(SAMPLER_SCRIPT, /\/proc\/uptime/);
   assert.match(SAMPLER_SCRIPT, /if \[ "\$1" = resolve \]/);
   assert.match(SAMPLER_SCRIPT, /ping -c 1 -W 1 www\.googleapis\.com/);
+  // R4: and its IPv6 addresses, written as numbers
+  assert.match(SAMPLER_SCRIPT, /ping6 -n -c 1 -W 1 www\.googleapis\.com/);
   assert.match(SAMPLER_SCRIPT, /echo done/);
   assert.doesNotMatch(SAMPLER_SCRIPT, /\r/);
+});
+
+// R4: byte counters for the app's uid, which see every packet however short-lived (the sampler's 500 ms snapshots
+// miss a short connection, a one-shot UDP send and a DNS lookup); the sampler stays for who and where.
+test('the counters: a chain of their own first in OUTPUT, both families, a control rule, and per uid 443, DNS and everything', () => {
+  const start = counterStart();
+  for (const t of ['iptables', 'ip6tables']) {
+    assert.ok(start.includes(`${t} -w -N dc_count`), t);
+    assert.ok(start.includes(`${t} -w -F dc_count`), t);
+    assert.ok(start.includes(`${t} -w -C OUTPUT -j dc_count 2>/dev/null || ${t} -w -I OUTPUT 1 -j dc_count`), t);
+    assert.ok(start.includes(`${t} -w -A dc_count -m owner --uid-owner ${CONTROL_UID}`), t);
+    const add = counterAdd(10150);
+    for (const rule of ['-p tcp -m owner --uid-owner 10150 --dport 443', '-p udp -m owner --uid-owner 10150 --dport 53', '-p tcp -m owner --uid-owner 10150 --dport 53', '-m owner --uid-owner 10150;']) {
+      assert.ok(`${add};`.includes(`${t} -w -A dc_count ${rule}`), `${t} ${rule}`);
+    }
+    assert.ok(counterStop().includes(`${t} -w -D OUTPUT -j dc_count`), t);
+    assert.ok(counterStop().includes(`${t} -w -X dc_count`), t);
+    assert.ok(counterRead().includes(`${t} -w -S dc_count -v`), t);
+  }
+  for (const bad of [-1, 1.5, Number.NaN, 0]) assert.throws(() => counterAdd(bad), String(bad));
+});
+
+const counters = (v4: string, v6 = v4) => `== v4\n-N dc_count\n${v4}== v6\n-N dc_count\n${v6}== end\n`;
+const appRules = (uid: number, c443: number, cudp53: number, ctcp53: number, all: number) =>
+  `-A dc_count -p tcp -m owner --uid-owner ${uid} -m tcp --dport 443 -c ${c443} ${c443 * 60}\n`
+  + `-A dc_count -p udp -m owner --uid-owner ${uid} -m udp --dport 53 -c ${cudp53} ${cudp53 * 70}\n`
+  + `-A dc_count -p tcp -m owner --uid-owner ${uid} -m tcp --dport 53 -c ${ctcp53} ${ctcp53 * 70}\n`
+  + `-A dc_count -m owner --uid-owner ${uid} -c ${all} ${all * 60}\n`;
+const control = (n: number) => `-A dc_count -m owner --uid-owner 0 -c ${n} ${n * 84}\n`;
+
+test('the counters read: each rule\'s family, uid, protocol, port, packets and bytes, in any option order', () => {
+  const rows = parseCounters(counters(control(2) + appRules(10150, 0, 1, 0, 1), control(1) + '-A dc_count -m owner --uid-owner 10150 -c 0 0\n'));
+  assert.deepEqual(rows.filter(r => r.family === 4 && r.uid === 10150), [
+    { family: 4, uid: 10150, proto: 'tcp', dport: 443, packets: 0, bytes: 0 },
+    { family: 4, uid: 10150, proto: 'udp', dport: 53, packets: 1, bytes: 70 },
+    { family: 4, uid: 10150, proto: 'tcp', dport: 53, packets: 0, bytes: 0 },
+    { family: 4, uid: 10150, proto: undefined, dport: undefined, packets: 1, bytes: 60 },
+  ]);
+  assert.deepEqual(rows.filter(r => r.family === 6), [
+    { family: 6, uid: 0, proto: undefined, dport: undefined, packets: 1, bytes: 84 },
+    { family: 6, uid: 10150, proto: undefined, dport: undefined, packets: 0, bytes: 0 },
+  ]);
+  assert.deepEqual(parseCounters('-A dc_count -m owner --uid-owner 1 -c 0 0\n'), []);          // outside a family section
+  assert.throws(() => parseCounters('== v4\n-A dc_count -m owner --uid-owner 10150\n== end\n'));  // a rule with no counters
+});
+
+test('counted none: zero packets of the app in both families, the control counted, every uid counted from the start', () => {
+  const quiet = parseCounters(counters(control(2) + appRules(10150, 0, 0, 0, 0)));
+  assert.deepEqual(judgeCounters(quiet, [10150], 'none').problems, []);
+  // one DNS lookup the sampler never saw, or one short connection
+  assert.match(judgeCounters(parseCounters(counters(control(2) + appRules(10150, 0, 1, 0, 1), control(2) + appRules(10150, 0, 0, 0, 0))), [10150], 'none').problems.join('\n'), /sent 1 packet/);
+  assert.match(judgeCounters(parseCounters(counters(control(2) + appRules(10150, 0, 0, 0, 0), control(2) + appRules(10150, 3, 0, 0, 3))), [10150], 'none').problems.join('\n'), /IPv6/);
+  // the control was not counted: the counters prove nothing
+  assert.match(judgeCounters(parseCounters(counters(control(0) + appRules(10150, 0, 0, 0, 0))), [10150], 'none').problems.join('\n'), /control/);
+  // a uid of the app with no rule (it changed after the counters started), or no uid at all
+  assert.match(judgeCounters(quiet, [10150, 10151], 'none').problems.join('\n'), /10151/);
+  assert.match(judgeCounters(quiet, [], 'none').problems.join('\n'), /uid/);
+  assert.match(judgeCounters([], [10150], 'none').problems.join('\n'), /control|10150/);
+});
+
+test('counted Google: the app sent something, and every packet was TCP 443 or a DNS lookup', () => {
+  const ok = parseCounters(counters(control(2) + appRules(10150, 40, 2, 0, 42), control(2) + appRules(10150, 0, 0, 0, 0)));
+  const v = judgeCounters(ok, [10150], 'google');
+  assert.deepEqual(v.problems, []);
+  assert.ok(v.lines.some(l => /DNS 2/.test(l)), v.lines.join('\n'));
+  assert.match(judgeCounters(parseCounters(counters(control(2) + appRules(10150, 0, 0, 0, 0))), [10150], 'google').problems.join('\n'), /nothing/);
+  assert.match(judgeCounters(parseCounters(counters(control(2) + appRules(10150, 40, 2, 0, 45), control(2) + appRules(10150, 0, 0, 0, 0))), [10150], 'google').problems.join('\n'), /3 packet\(s\) .*not TCP 443/);
 });

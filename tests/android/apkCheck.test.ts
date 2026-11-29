@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { apkProblems, type ApkView } from '../../scripts/android/apk-check.ts';
 import { TESTS_ID } from '../../scripts/android/appId.ts';
-import { constStrings, ourDexClasses, registeredPlugins, staticValue } from '../../scripts/android/dex.ts';
+import { constStrings, dexPackages, ourDexClasses, registeredPlugins, staticValue } from '../../scripts/android/dex.ts';
+import { THIRD_PARTY_PACKAGES } from '../../scripts/android/dexPackages.ts';
 
-const CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'">`;
+const CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; worker-src 'none'; frame-src 'none'">`;
 // The merged manifest as `apkanalyzer manifest print` shows it: the allowed permissions, AndroidX's own
 // permission, and the notification plugin's receivers and providers closed to other apps.
 const MANIFEST = `<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.dailycommit">`
@@ -15,6 +16,8 @@ const MANIFEST = `<manifest xmlns:android="http://schemas.android.com/apk/res/an
   + `<permission android:name="app.dailycommit.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" android:protectionLevel="0x2"/>`
   + `<uses-permission android:name="app.dailycommit.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"/>`
   + `<application android:label="@string/app_name" android:allowBackup="true" android:dataExtractionRules="@xml/data_extraction_rules" android:usesCleartextTraffic="false">`
+  + `<meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="false"/>`
+  + `<meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true"/>`
   + `<activity android:name="app.dailycommit.MainActivity" android:exported="true"><intent-filter><action android:name="android.intent.action.MAIN"/></intent-filter></activity>`
   + `<receiver android:name="com.capacitorjs.plugins.localnotifications.TimedNotificationPublisher"/>`
   + `<receiver android:name="com.capacitorjs.plugins.localnotifications.LocalNotificationRestoreReceiver" android:exported="false"/>`
@@ -31,12 +34,20 @@ const RULES_OK = `<data-extraction-rules>
 const LAYOUT_OK = `<androidx.coordinatorlayout.widget.CoordinatorLayout xmlns:android="http://schemas.android.com/apk/res/android">`
   + `<app.dailycommit.PrivateWebView android:id="@+id/webview" android:importantForAutofill="noExcludeDescendants" android:importantForContentCapture="noExcludeDescendants"/>`
   + `</androidx.coordinatorlayout.widget.CoordinatorLayout>`;
+// The network config's pins lapse on their expiration date; a release carries at least half a year of them.
+const DAY_MS = 86_400_000;
+const inDays = (n: number) => new Date(Date.now() + n * DAY_MS).toISOString().slice(0, 10);
+const pinConfig = (expiration: string | undefined) => `<network-security-config><base-config cleartextTrafficPermitted="false"><trust-anchors><certificates src="system"/></trust-anchors></base-config>`
+  + `<domain-config cleartextTrafficPermitted="false"><domain includeSubdomains="false">www.googleapis.com</domain>`
+  + (expiration === undefined ? '' : `<pin-set expiration="${expiration}"><pin digest="SHA-256">AAAA</pin></pin-set>`)
+  + `</domain-config></network-security-config>`;
+const NETWORK_PATH = 'res/xml/network_security_config.xml';
 export const cleanApk = (): ApkView => ({
   manifest: MANIFEST,
   config: CONFIG,
   publicFiles: new Map([['index.html', `<html><head>${CSP}<script type="module" src="./assets/a.js"></script></head></html>`], ['assets/a.js', 'x']]),
   apkPublicList: ['assets/a.js', 'index.html'],
-  resources: new Map([['res/xml/data_extraction_rules.xml', RULES_OK], ['res/layout/capacitor_bridge_layout_main.xml', LAYOUT_OK]]),
+  resources: new Map([['res/xml/data_extraction_rules.xml', RULES_OK], ['res/layout/capacitor_bridge_layout_main.xml', LAYOUT_OK], [NETWORK_PATH, pinConfig(inDays(365))]]),
 });
 const withResource = (path: string, xml: string): ApkView => ({ ...cleanApk(), resources: new Map([...(cleanApk().resources ?? []), [path, xml]]) });
 const withManifest = (f: (m: string) => string): ApkView => ({ ...cleanApk(), manifest: f(cleanApk().manifest) });
@@ -153,7 +164,8 @@ const PLUGINS_JSON = JSON.stringify([{ pkg: '@capacitor/app', classpath: 'com.ca
   { pkg: '@capacitor/local-notifications', classpath: 'com.capacitorjs.plugins.localnotifications.LocalNotificationsPlugin' }]);
 const INTERNET = '<uses-permission android:name="android.permission.INTERNET"/>';
 const syncApk = (over: Partial<ApkView> = {}): ApkView => ({
-  ...cleanApk(), manifest: cleanApk().manifest.replace('<application', `${INTERNET}<application`), dex: ourDexClasses(DEX_TEXT), plugins: PLUGINS_JSON, ...over,
+  ...cleanApk(), manifest: cleanApk().manifest.replace('<application', `${INTERNET}<application`), dex: ourDexClasses(DEX_TEXT), plugins: PLUGINS_JSON,
+  packages: [...THIRD_PARTY_PACKAGES, 'app/dailycommit', 'app/dailycommit/sync'], ...over,
 });
 const dexWith = (edit: (dex: Map<string, string>) => void) => {
   const dex = new Map(ourDexClasses(DEX_TEXT));
@@ -241,4 +253,64 @@ test('the dry switch\'s stand-in Drive: refused in the release APK (as a class o
     + dexClass('Lapp/dailycommit/sync/DryGate;', '|0000: new-instance v0, Lapp/dailycommit/sync/DryDrive; // type@0a10')) }, TESTS_ID), []);
   // the stand-in reaching the network is refused in the tests APK too: it is not DriveHttp
   has(apkProblems(dry(tests, '|0000: new-instance v0, Ljava/net/URL; // type@0a01'), TESTS_ID), /reaches the network/);
+});
+
+// R4 (the network review): the web view's own Google traffic is switched off, the pins can't lapse soon after a
+// release, the network doors in our classes are more than java.net, and no library joins the APK unreviewed.
+test('Safe Browsing and the web view\'s metrics must be switched off in the manifest', () => {
+  const sb = '<meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="false"/>';
+  const mo = '<meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true"/>';
+  has(apkProblems(withManifest(m => m.replace(sb, ''))), /Safe Browsing/);
+  has(apkProblems(withManifest(m => m.replace(sb, sb.replace('"false"', '"true"')))), /Safe Browsing/);
+  has(apkProblems(withManifest(m => m.replace(mo, ''))), /metrics/);
+  has(apkProblems(withManifest(m => m.replace(mo, mo.replace('"true"', '"false"')))), /metrics/);
+  // apkanalyzer may print a boolean as a number
+  assert.deepEqual(apkProblems(withManifest(m => m.replace(sb, sb.replace('"false"', '"0x0"')).replace(mo, mo.replace('"true"', '"0xffffffff"')))), []);
+});
+
+test('the pins in the APK last at least half a year from the build, and must be there', () => {
+  assert.deepEqual(apkProblems(withResource(NETWORK_PATH, pinConfig(inDays(200)))), []);
+  for (const bad of [pinConfig(inDays(150)), pinConfig(inDays(-1)), pinConfig(undefined), pinConfig('next year')]) {
+    has(apkProblems(withResource(NETWORK_PATH, bad)), /pin/);
+  }
+  has(apkProblems({ ...cleanApk(), resources: new Map([...(cleanApk().resources ?? [])].filter(([p]) => p !== NETWORK_PATH)) }), /network_security_config/);
+});
+
+test('a class of ours using another network door than java.net is refused: downloads, Capacitor\'s HTTP, a second web view, reflection', () => {
+  for (const [cls, body] of [
+    ['Lapp/dailycommit/shell/ShellPlugin;', '|0000: new-instance v0, Landroid/app/DownloadManager$Request; // type@0101'],
+    ['Lapp/dailycommit/Other;', '|0000: invoke-static {v0}, Lcom/getcapacitor/plugin/util/HttpRequestHandler;.request:(Lcom/getcapacitor/PluginCall;)V // method@1'],
+    ['Lapp/dailycommit/Other;', '|0000: new-instance v0, Lcom/getcapacitor/plugin/CapacitorHttp; // type@1'],
+    ['Lapp/dailycommit/Other;', '|0000: new-instance v0, Landroid/webkit/WebView; // type@1\n|0002: invoke-direct {v0, v1}, Landroid/webkit/WebView;.<init>:(Landroid/content/Context;)V // method@2'],
+    ['Lapp/dailycommit/Other;', '|0000: invoke-static {v0}, Landroid/net/http/HttpEngine;.create:()V // method@1'],
+    ['Lapp/dailycommit/Other;', '|0000: invoke-static {v0}, Landroid/net/SSLCertificateSocketFactory;.getDefault:()V // method@1'],
+    ['Lapp/dailycommit/Other;', '|0000: invoke-static {v0}, Ljava/lang/Class;.forName:(Ljava/lang/String;)Ljava/lang/Class; // method@1'],
+    ['Lapp/dailycommit/Other;', '|0000: invoke-virtual {v0, v1, v2}, Ljava/lang/reflect/Method;.invoke:(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object; // method@1'],
+    ['Lapp/dailycommit/Other;', '|0000: new-instance v0, Lorg/apache/http/impl/client/DefaultHttpClient; // type@1'],
+  ] as const) has(apkProblems(withClass(cls, body)), /reaches the network/);
+});
+
+test('a web address or a view intent in a class of ours is refused, except the app\'s origin and the one Drive host', () => {
+  for (const s of ['https://evil.example/collect', 'http://localhost', 'www.example.com', 'android.intent.action.VIEW', 'android.intent.action.SENDTO', 'mailto:']) {
+    has(apkProblems(withClass('Lapp/dailycommit/shell/ShellPlugin;', `|0000: const-string v0, "${s}" // string@0101`)), /address|intent/);
+  }
+  assert.deepEqual(apkProblems(withClass('Lapp/dailycommit/shell/PageWalls$X;', '|0000: const-string v0, "https://localhost" // string@0101')), []);
+  assert.deepEqual(apkProblems(withClass('Lapp/dailycommit/sync/DriveCore$Request;', '|0000: const-string v0, "https://www.googleapis.com" // string@0101')), []);
+  assert.deepEqual(apkProblems(withClass('Lapp/dailycommit/sync/DriveCore$Scope;', '|0000: const-string v0, "https://www.googleapis.com/auth/drive.appdata" // string@0101')), []);
+  assert.deepEqual(apkProblems(withClass('Lapp/dailycommit/sync/DriveHttp$X;', '|0000: const-string v0, "www.googleapis.com" // string@0101')), []);
+  assert.deepEqual(apkProblems(withClass('Lapp/dailycommit/shell/ShellPlugin;', '|0000: const-string v0, "package" // string@0101')), []);
+});
+
+test('every library package in the APK is a reviewed one: one added or gone fails the check until the list is updated', () => {
+  assert.deepEqual(apkProblems(syncApk()), []);
+  has(apkProblems(syncApk({ packages: [...(syncApk().packages ?? []), 'com/example/analytics'] })), /com\.example\.analytics/);
+  has(apkProblems(syncApk({ packages: (syncApk().packages ?? []).filter(p => p !== 'androidx/webkit') })), /androidx\.webkit/);
+  // our own packages are judged by the rules above, not by the list
+  assert.deepEqual(apkProblems(syncApk({ packages: [...(syncApk().packages ?? []), 'app/dailycommit/extra'] })), []);
+  assert.ok(THIRD_PARTY_PACKAGES.length > 100 && THIRD_PARTY_PACKAGES.every(p => !p.startsWith('app/dailycommit')));
+  assert.deepEqual([...THIRD_PARTY_PACKAGES].sort(), [...THIRD_PARTY_PACKAGES]);
+});
+
+test('the dex reader lists the package of every class in the APK, ours and the libraries\'', () => {
+  assert.deepEqual(dexPackages(DEX_TEXT), ['app/dailycommit', 'app/dailycommit/shell', 'app/dailycommit/sync', 'com/getcapacitor/plugin/util']);
 });

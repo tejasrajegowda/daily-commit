@@ -20,6 +20,16 @@ export function ourDexClasses(dump: string, prefix: string = OUR_PREFIX): Map<st
   return out;
 }
 
+/** The package of every class in a `dexdump` printout (`com/example/x`), sorted and each once. */
+export function dexPackages(dump: string): string[] {
+  const out = new Set<string>();
+  for (const m of dump.matchAll(/^\s*Class descriptor\s*:\s*'L([^']+);'/gm)) {
+    const at = (m[1] ?? '').lastIndexOf('/');
+    out.add(at < 0 ? '' : (m[1] ?? '').slice(0, at));
+  }
+  return [...out].sort();
+}
+
 const dotted = (descriptor: string) => descriptor.replace(/^L/, '').replace(/;$/, '').replaceAll('/', '.');
 
 /** The plugin classes a class registers through registerPlugin(X.class), in order (the class loaded just before each call). */
@@ -81,6 +91,11 @@ export function apkDexFiles(apk: Uint8Array): Map<string, Uint8Array> {
  * run), printed by dexdump, and cut out. dexdump on Windows can't read inside the APK itself.
  */
 export function dumpOurClasses(apk: string, dexdump: string, dir: string): Map<string, string> {
+  return dumpDex(apk, dexdump, dir).ours;
+}
+
+/** Our classes (as dumpOurClasses) and the package of every class in the APK (dexPackages). */
+export function dumpDex(apk: string, dexdump: string, dir: string): { readonly ours: Map<string, string>; readonly packages: string[] } {
   mkdirSync(dir, { recursive: true });
   const names: string[] = [];
   for (const [name, bytes] of apkDexFiles(readFileSync(apk))) {
@@ -90,5 +105,6 @@ export function dumpOurClasses(apk: string, dexdump: string, dir: string): Map<s
   if (names.length === 0) throw new Error('no dex in the APK');
   const r = runSync(dexdump, ['-d', '-n', ...names], { encoding: 'utf8', windowsHide: true, maxBuffer: 1024 * 1024 * 1024 });
   if (r.status !== 0) throw new Error(`dexdump failed (exit ${r.status ?? 'none'})`);
-  return ourDexClasses(String(r.stdout ?? ''));
+  const dump = String(r.stdout ?? '');
+  return { ours: ourDexClasses(dump), packages: dexPackages(dump) };
 }

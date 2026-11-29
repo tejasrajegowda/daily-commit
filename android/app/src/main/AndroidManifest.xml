@@ -26,6 +26,12 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/AppTheme">
 
+        <!-- The web view's own traffic to Google, through Play services: Safe Browsing (the page loads only the
+             app's bundled files, so it protects nothing here) and usage metrics. Both off, so with sync off the
+             app sends nothing anywhere, not even through a system service. -->
+        <meta-data android:name="android.webkit.WebView.EnableSafeBrowsing" android:value="false" />
+        <meta-data android:name="android.webkit.WebView.MetricsOptOut" android:value="true" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"

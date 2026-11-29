@@ -15,12 +15,15 @@ import com.getcapacitor.CapacitorWebView;
  *
  * It is also where the page walls hold whatever the bridge does: every client it is given is put
  * behind WalledClient (no request or navigation outside https://localhost), and it takes no page
- * object but the bridge's own, so Capacitor's HTTP and cookie tools never reach the page at all.
+ * object but the bridge's own, so Capacitor's HTTP and cookie tools never reach the page at all. From
+ * the moment it is made, every frame of the app's origin loses the peer-connection constructors before
+ * its own script runs (PageWalls.wallFrames).
  */
 public class PrivateWebView extends CapacitorWebView {
 
     public PrivateWebView(Context context, AttributeSet attrs) {
         super(context, attrs);
+        PageWalls.wallFrames(this);
     }
 
     @Override

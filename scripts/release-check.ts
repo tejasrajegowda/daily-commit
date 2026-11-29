@@ -48,6 +48,13 @@ export function policyProblems(policy: string): string[] {
     if (!sources) problems.push(`${name} is not limited`);
     else if (sources.some((s) => s !== "'self'" && s !== "'none'")) problems.push(`${name} reaches beyond the app`);
   }
+  // Review R4: a worker or service worker runs under its own policy with network paths of its own, and a frame
+  // has globals the page's walls never touched. The app uses neither, so neither may start. Each falls back as
+  // the browser does: workers to child-src, then script-src, then default-src; frames to child-src, then default-src.
+  const effective = (...names: string[]) => names.map((n) => directives.get(n)).find((v) => v !== undefined);
+  const none = (sources: string[] | undefined) => sources !== undefined && sources.length === 1 && sources[0] === "'none'";
+  if (!none(effective('worker-src', 'child-src', 'script-src', 'default-src'))) problems.push("worker-src is not 'none' (a worker or service worker could start)");
+  if (!none(effective('frame-src', 'child-src', 'default-src'))) problems.push("frame-src is not 'none' (a frame could load)");
   return problems;
 }
 

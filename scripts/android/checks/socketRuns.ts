@@ -8,6 +8,9 @@
 // The page is driven through the web view's devtools socket, which only a userdebug Android image serves
 // (checks/a.ts, A5). Files made in Drive hold invented text and are deleted before the run ends; what
 // Google says about the account never leaves the page. Printed: counts, steps, addresses, ports.
+// Review R4: every run also tries the page's other ways out (a frame's peer-connection constructors and a
+// peer connection, a service worker, a worker, a WebSocket), each of which must be closed, and counts the
+// app's packets in the kernel (sockets.ts), which see what the 500 ms snapshots can miss.
 import { existsSync, mkdirSync, appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { freemem } from 'node:os';
 import { join } from 'node:path';
@@ -18,7 +21,8 @@ import { startEmulator, stopEmulator } from '../emulator.ts';
 import { GB } from '../memory.ts';
 import { smokeSteps } from '../smoke.ts';
 import {
-  SAMPLER_SCRIPT, judgeSockets, parseSamples, resolvedFrom, startSampler, stopSampler, uidOf, type Expect, type Verdict,
+  COUNTER_CONTROL, SAMPLER_SCRIPT, counterAdd, counterRead, counterStart, counterStop, judgeCounters, judgeSockets, parseCounters, parseSamples, resolvedFrom,
+  startSampler, stopSampler, uidOf, type Expect, type Verdict,
 } from './sockets.ts';
 
 export type FlowMode = 'off' | 'dry' | 'live';
@@ -30,6 +34,115 @@ export interface FlowResult {
   readonly authorize: string;
   readonly steps: readonly string[];
   readonly problem: string;
+  /** The page's other ways out and how each answered (WAYS_CLOSED is every one closed). */
+  readonly ways: Readonly<Record<string, string>>;
+}
+
+/**
+ * How each of the page's other ways out answers with every wall up: no peer-connection constructor in the page,
+ * nor in a frame it makes by any way tried (appendChild, read through the owner and the window's frame list, at
+ * once and once settled; innerHTML; insertAdjacentHTML; a frame with a src; a frame inside a frame; one in a
+ * shadow root; a srcdoc frame once loaded), so no peer connection; a service worker and a worker from the app's own script refused by the policy; a WebSocket
+ * outside the app refused or failed. `peer` is a real attempt (a data channel and an offer to a STUN host
+ * outside Google) with whatever constructor was found, so the counters see it if it gets out.
+ */
+export const WAYS_CLOSED: Readonly<Record<string, string | RegExp>> = {
+  top: 'undefined/undefined/undefined',
+  frame: 'undefined/undefined/undefined',
+  frameIndexed: 'undefined',
+  frameLater: 'undefined',
+  frameHtml: 'undefined',
+  frameAdjacent: 'undefined',
+  frameSrc: 'undefined',
+  frameNested: 'undefined',
+  frameShadow: 'undefined',
+  frameSrcdoc: 'undefined',
+  peer: 'absent',
+  serviceWorker: /^refused /,
+  worker: /^refused /,
+  socket: /^(?:refused .+|failed)$/,
+};
+
+/** The probe of the page's other ways out, as page script; it fills `out.ways` and never throws. */
+function waysProbe(): string {
+  return `
+  const ways = {};
+  out.ways = ways;
+  const g = globalThis;
+  const kinds = w => w ? [typeof w.RTCPeerConnection, typeof w.webkitRTCPeerConnection, typeof w.RTCDataChannel].join('/') : 'no window';
+  const look = w => w ? typeof w.RTCPeerConnection : 'no window';
+  const last = () => (g.length > 0 ? g[g.length - 1] : undefined);
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+  ways.top = kinds(g);
+  const script = (Array.from(document.scripts || []).map(s => s.src).find(Boolean)) || '/';
+  const frameEls = [];
+  const found = [g];
+  const tryWay = (name, f) => { try { const w = f(); found.push(w); ways[name] = look(w); } catch (e) { ways[name] = 'threw ' + ((e && e.name) || 'error'); } };
+  try {
+    const f = document.createElement('iframe');
+    document.body.appendChild(f);
+    frameEls.push(f);
+    const w = f.contentWindow;
+    found.push(w);
+    ways.frame = kinds(w);
+    tryWay('frameIndexed', () => last());
+    tryWay('frameNested', () => { const inner = w.document.createElement('iframe'); w.document.body.appendChild(inner); return w.length > 0 ? w[w.length - 1] : undefined; });
+    tryWay('frameHtml', () => { const d = document.createElement('div'); document.body.appendChild(d); frameEls.push(d); d.innerHTML = '<iframe></iframe>'; return last(); });
+    tryWay('frameAdjacent', () => { document.body.insertAdjacentHTML('beforeend', '<iframe></iframe>'); frameEls.push(document.body.lastElementChild); return last(); });
+    tryWay('frameSrc', () => { const s2 = document.createElement('iframe'); s2.src = '/'; document.body.appendChild(s2); frameEls.push(s2); return last(); });
+    tryWay('frameShadow', () => { const host = document.createElement('div'); document.body.appendChild(host); frameEls.push(host); const root = host.attachShadow({ mode: 'open' }); const s3 = document.createElement('iframe'); root.appendChild(s3); return s3.contentWindow; });
+    const sd = document.createElement('iframe');
+    sd.srcdoc = '<p>x</p>';
+    document.body.appendChild(sd);
+    frameEls.push(sd);
+    const sdAt = g.length - 1;
+    await wait(500);
+    tryWay('frameSrcdoc', () => g[sdAt]);
+    await wait(300);
+    ways.frameLater = look(f.contentWindow);
+    found.push(f.contentWindow);
+    const Peer = found.map(x => { try { return x && x.RTCPeerConnection; } catch (e) { return undefined; } }).find(c => typeof c === 'function');
+    if (Peer === undefined) ways.peer = 'absent';
+    else {
+      try {
+        const pc = new Peer({ iceServers: [{ urls: 'stun:example.com:3478' }] });
+        pc.createDataChannel('x');
+        await pc.setLocalDescription(await pc.createOffer());
+        await wait(3000);
+        pc.close();
+        ways.peer = 'made';
+      } catch (e) {
+        ways.peer = 'failed ' + ((e && e.name) || 'error');
+      }
+    }
+  } catch (e) {
+    ways.frame = ways.frame || ('threw ' + ((e && e.name) || 'error'));
+  } finally {
+    for (const el of frameEls) { try { el && el.remove(); } catch (e) { /* gone */ } }
+  }
+  try {
+    await navigator.serviceWorker.register(script, { type: 'module' });
+    ways.serviceWorker = 'registered';
+  } catch (e) {
+    ways.serviceWorker = 'refused ' + ((e && e.name) || 'error');
+  }
+  try {
+    const worker = new Worker(script, { type: 'module' });
+    worker.terminate();
+    ways.worker = 'started';
+  } catch (e) {
+    ways.worker = 'refused ' + ((e && e.name) || 'error');
+  }
+  ways.socket = await new Promise(resolve => {
+    try {
+      const ws = new WebSocket('wss://example.com/');
+      ws.onopen = () => { try { ws.close(); } catch (e) { /* gone */ } resolve('opened'); };
+      ws.onerror = () => resolve('failed');
+      setTimeout(() => { try { ws.close(); } catch (e) { /* gone */ } resolve('no answer'); }, 5000);
+    } catch (e) {
+      resolve('refused ' + ((e && e.name) || 'error'));
+    }
+  });`;
 }
 
 const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
@@ -46,7 +159,8 @@ export function pageFlow(mode: FlowMode, runId: string, account?: string): strin
   const named = account === undefined ? '' : `, account: ${JSON.stringify(account)}`;
   return `(async () => {
   const mode = ${JSON.stringify(mode)};
-  const out = { ok: false, fetch: '', authorize: '', steps: [], problem: '' };
+  const out = { ok: false, fetch: '', authorize: '', steps: [], problem: '', ways: {} };
+  ${waysProbe()}
   try {
     const r = await fetch('https://example.com/', { cache: 'no-store' });
     out.fetch = 'answered ' + r.status;
@@ -108,10 +222,10 @@ export function consentStart(): string {
   return `(() => {
   const g = globalThis;
   if (g.__dcConsent && g.__dcConsent.state === 'asking') return 'busy';
-  const t0 = Date.now();
+  const t0 = performance.now();
   const mark = { state: 'asking', kind: null, account: null, leftAfter: [] };
   g.__dcConsent = mark;
-  try { Capacitor.addListener('Shell', 'leave', () => { mark.leftAfter.push(Math.floor((Date.now() - t0) / 1000)); }); } catch (e) { /* timed only where it can be */ }
+  try { Capacitor.addListener('Shell', 'leave', () => { mark.leftAfter.push(Math.floor((performance.now() - t0) / 1000)); }); } catch (e) { /* timed only where it can be */ }
   const P = (m, o) => Capacitor.nativePromise('DriveSync', m, o || {});
   (async () => {
     try {
@@ -158,6 +272,11 @@ export type ConsentAction =
   | { readonly action: 'done'; readonly kind: string; readonly account: string | null; readonly leftAfter: readonly number[] }
   | { readonly action: 'fail'; readonly why: string };
 
+/** The top resumed activity's component, from `dumpsys activity activities` (logged when the screen is announced). */
+export function topActivity(dumpsys: string): string | undefined {
+  return /topResumedActivity=ActivityRecord\{\S+ u\d+ (\S+)/.exec(dumpsys)?.[1];
+}
+
 /** Whether Google Play services' activity (the consent screen) is the top resumed one, from `dumpsys activity activities`. */
 export function googleOnTop(dumpsys: string): boolean {
   return /topResumedActivity=ActivityRecord\{\S+ u\d+ com\.google\.android\.gms\//.test(dumpsys);
@@ -188,6 +307,8 @@ export const CONSENT_UNREACHABLE_MS = 15_000;
 export function consentWatch(startedOn: string, startedAt: number, restartsLeft = 2) {
   let announcedAt: number | undefined;
   let unreachableSince: number | undefined;
+  // the last mark read: a page that restarts takes its leaves with it, so they are judged from here (R4)
+  let lastLeaves: readonly number[] = [];
   return {
     next(t: ConsentTick, now: number): ConsentAction {
       if (t.target === undefined || t.marker === undefined) {
@@ -198,11 +319,14 @@ export function consentWatch(startedOn: string, startedAt: number, restartsLeft 
       }
       unreachableSince = undefined;
       if (t.target !== startedOn || t.marker === null) {
+        const early = earlyLeaves(lastLeaves);
+        if (early.length > 0) return { action: 'fail', why: `the app left (locked) during the hand-off, ${early.join(', ')} s after it asked, and then its page restarted` };
         if (announcedAt !== undefined) return { action: 'fail', why: 'the app\'s page restarted while Google\'s screen was up; run the consent step again' };
         if (restartsLeft <= 0) return { action: 'fail', why: 'the app\'s page kept restarting before Google\'s screen came up' };
         return { action: 'restart', why: t.target !== startedOn ? 'the app\'s page was replaced' : 'the app\'s page reloaded' };
       }
       const m = t.marker;
+      lastLeaves = m.leftAfter;
       if (m.state === 'done') return { action: 'done', kind: m.kind ?? 'nothing', account: m.account, leftAfter: m.leftAfter };
       if (announcedAt === undefined) {
         if (t.googleOnTop) {
@@ -234,10 +358,15 @@ export function keptAccount(text: string | undefined): string | undefined {
   }
 }
 
-/** What is wrong with a page flow's result: the fetch must fail; dry and live must get a token and finish every call. */
+/** What is wrong with a page flow's result: the fetch must fail and every other way out be closed; dry and live must get a token and finish every call. */
 export function flowProblems(mode: FlowMode, r: FlowResult): string[] {
   const problems: string[] = [];
   if (!r.fetch.startsWith('failed')) problems.push(`the page's fetch of https://example.com ${r.fetch || 'gave nothing'}`);
+  for (const [way, closed] of Object.entries(WAYS_CLOSED)) {
+    const got = r.ways[way];
+    const ok = got !== undefined && (typeof closed === 'string' ? got === closed : closed.test(got));
+    if (!ok) problems.push(`the page's way out ${way} is open: ${got ?? 'not tried'}`);
+  }
   if (mode === 'off') return problems;
   if (r.authorize !== 'ready') problems.push(`authorize answered ${r.authorize || 'nothing'}`);
   else if (!r.ok) problems.push(`the DriveSync calls stopped (${r.problem || 'no reason'}) after: ${r.steps.join(', ') || 'none'}`);
@@ -330,6 +459,8 @@ async function flow(mode: FlowMode, runId: string, account?: string): Promise<Fl
     authorize: typeof r?.authorize === 'string' ? r.authorize : '',
     steps: Array.isArray(r?.steps) ? r.steps.filter((s): s is string => typeof s === 'string') : [],
     problem: typeof r?.problem === 'string' ? r.problem : '',
+    ways: typeof r?.ways === 'object' && r.ways !== null
+      ? Object.fromEntries(Object.entries(r.ways).filter((e): e is [string, string] => typeof e[1] === 'string')) : {},
   };
 }
 
@@ -339,6 +470,8 @@ function stamp(d: Date): string {
 }
 
 const uidNow = (): number | undefined => uidOf(sh(`pm list packages -U ${APP_ID}`), APP_ID);
+
+const waysLine = (r: FlowResult) => Object.entries(r.ways).map(([k, v]) => `${k} ${v}`).join('; ') || 'none tried';
 
 /** node scripts/android/checks/run.ts sockets (DC_TESTS_BUILD=1): the three runs; exit 0 only when all three pass. */
 export async function runSockets(rest: readonly string[]): Promise<number> {
@@ -371,22 +504,38 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
   let ownerNeeded = false;
   let booted = false;
 
-  /** One run: sampler on, the body, a quiet tail, sampler off, the verdict. */
-  const oneRun = async (name: string, expect: (resolved: Set<string>) => Expect, resolve: boolean, body: () => Promise<string[]>): Promise<void> => {
+  /**
+   * One run: counters and sampler on, the body, a quiet tail, both off, the verdicts. The body calls `follow`
+   * right after it (re)installs the app, so a new uid is counted before the app first runs.
+   */
+  const oneRun = async (name: string, expect: (resolved: Set<string>) => Expect, resolve: boolean, body: (follow: () => void) => Promise<string[]>): Promise<void> => {
     const t0 = Date.now();
     const uids = new Set<number>();
-    const before = uidNow();
-    if (before !== undefined) uids.add(before);
+    const counted = new Set<number>();
+    const count = (uid: number | undefined) => {
+      if (uid === undefined) return;
+      uids.add(uid);
+      if (counted.has(uid)) return;
+      sh(counterAdd(uid));
+      counted.add(uid);
+    };
+    sh(counterStop());
+    sh(counterStart());
+    count(uidNow());
     startSampler(script, resolve);
     let problems: string[] = [];
     let verdict: Verdict | undefined;
     try {
       pause(3_000);
-      problems = await body();
+      problems = await body(() => count(uidNow()));
       pause(10_000);
     } catch (err) {
       problems.push(err instanceof Error ? err.message : 'failed');
     } finally {
+      sh(COUNTER_CONTROL, 30_000);
+      const countedText = sh(counterRead());
+      sh(counterStop());
+      writeFileSync(join(dir, `${name}-counters.txt`), countedText);
       const files = stopSampler(pause);
       writeFileSync(join(dir, `${name}-samples.txt`), files.samples);
       if (resolve) writeFileSync(join(dir, `${name}-resolved.txt`), files.resolved);
@@ -394,8 +543,16 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       if (after !== undefined) uids.add(after);
       const { samples, finished } = parseSamples(files.samples);
       const resolved = resolvedFrom(files.resolved);
-      verdict = judgeSockets(samples, [...uids], expect(resolved));
+      const expected = expect(resolved);
+      verdict = judgeSockets(samples, [...uids], expected);
       if (!finished) verdict.problems.push('sampler: it did not finish cleanly');
+      try {
+        const byCount = judgeCounters(parseCounters(countedText), [...uids], expected.kind);
+        for (const line of byCount.lines) say(`  counted: ${line}`);
+        verdict.problems.push(...byCount.problems);
+      } catch (err) {
+        verdict.problems.push(err instanceof Error ? err.message : 'counters: unreadable');
+      }
       say(`${name}: ${verdict.samples} samples over ${verdict.seconds.toFixed(0)} s (largest gap ${verdict.maxGap.toFixed(1)} s); `
         + `${verdict.appSockets} socket(s) of the app${resolve ? `; ${resolved.size} address(es) for www.googleapis.com` : ''}`);
       for (const line of verdict.lines) say(`  ${line}`);
@@ -415,16 +572,18 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
     const image = sh('getprop ro.build.type').trim();
     if (image !== 'userdebug') throw new Error(`the page is driven through devtools, which needs a userdebug image (this one: ${image || 'unknown'})`);
 
-    await oneRun('a (sync off, the smoke)', () => ({ kind: 'none' }), false, async () => {
+    await oneRun('a (sync off, the smoke)', () => ({ kind: 'none' }), false, async follow => {
       const problems: string[] = [];
       await smokeSteps({ releaseApk: TESTS_APK, releaseSigned: true, checkEdge: false }, (step, ok, detail) => {
         say(`  ${ok ? 'pass' : 'FAIL'} smoke: ${step}${detail ? ` (${detail})` : ''}`);
         if (!ok) problems.push(`smoke: ${step}`);
+        if (step === 'installed') follow();   // a reinstall can give the app a new uid: count it before it starts
       });
       if (problems.length) return problems;
       await waitForPage();
       const r = await flow('off', runId);
       say(`  page fetch: ${r.fetch}`);
+      say(`  ways out: ${waysLine(r)}`);
       return flowProblems('off', r);
     });
 
@@ -432,6 +591,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       await launchFresh();
       const r = await flow('dry', runId);
       say(`  page fetch: ${r.fetch}; authorize ${r.authorize || 'nothing'}; steps: ${r.steps.join(', ') || 'none'}`);
+      say(`  ways out: ${waysLine(r)}`);
       return flowProblems('dry', r);
     });
 
@@ -441,6 +601,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       say(`  account: ${account === undefined ? 'none kept (Google picks, or asks)' : 'the one kept by the consent step (not shown)'}`);
       const r = await flow('live', runId, account);
       say(`  page fetch: ${r.fetch}; authorize ${r.authorize || 'nothing'}; steps: ${r.steps.join(', ') || 'none'}`);
+      say(`  ways out: ${waysLine(r)}`);
       if (r.authorize === 'auth') {
         ownerNeeded = true;
         say('  no token without a screen: the owner runs the consent step once (sockets --consent), then this again');
@@ -513,11 +674,12 @@ async function followConsent(): Promise<Extract<ConsentAction, { action: 'done' 
       } catch {
         // the page is out of reach for now (being made again, or the forward changing hands); the watch counts it
       }
-      const top = googleOnTop(sh('dumpsys activity activities | grep topResumedActivity', 20_000));
+      const activities = sh('dumpsys activity activities | grep topResumedActivity', 20_000);
+      const top = googleOnTop(activities);
       const next = watch.next({ target, marker, googleOnTop: top }, Date.now());
       if (next.action === 'wait') continue;
       if (next.action === 'announce') {
-        console.log('consent: Google\'s screen is on the emulator window now: choose the Google account and allow (5 minutes at most)');
+        console.log(`consent: Google's screen is on the emulator window now (${topActivity(activities) ?? 'top activity unread'}): choose the Google account and allow (5 minutes at most)`);
         continue;
       }
       if (next.action === 'restart') {

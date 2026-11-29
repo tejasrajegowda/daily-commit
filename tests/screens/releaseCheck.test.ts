@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { TESTS_PANEL_MARK, policyProblems, releaseProblems } from '../../scripts/release-check.ts';
 import { webBuildEnv } from '../../scripts/android/build.ts';
 
-const CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'">`;
+const CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'none'; frame-src 'none'">`;
 const clean = () => new Map([
   ['index.html', `<!doctype html><html><head>${CSP}<script type="module" crossorigin src="./assets/index-a1.js"></script><link rel="stylesheet" href="./assets/index-b2.css"></head><body><div id="root"></div></body></html>`],
   ['assets/index-a1.js', 'console.log(1)'],
@@ -52,6 +52,28 @@ test('a policy that allows inline or eval code, or lets script or the network re
     files.set('index.html', `<html><head><meta http-equiv="Content-Security-Policy" content="${content}"></head></html>`);
     assert.notDeepEqual(releaseProblems(files), [], content);
   }
+});
+
+// R4-3 / R4-1: a worker or a service worker has a network path of its own (its own policy, its own
+// sockets), and a frame has its own globals, where the page's walls never ran. The app uses neither.
+test('a policy that lets the page start a worker or a service worker, or load a frame, is refused', () => {
+  for (const content of [
+    "default-src 'self'; script-src 'self'; frame-src 'none'",                                    // workers fall back to script-src
+    "default-src 'self'; script-src 'self'; worker-src 'self'; frame-src 'none'",
+    "default-src 'self'; script-src 'self'; worker-src 'none'",                                   // frames fall back to default-src
+    "default-src 'self'; script-src 'self'; worker-src 'none'; frame-src 'self'",
+    "default-src 'self'; script-src 'self'; child-src 'none'; worker-src 'self'",
+    "default-src 'self'; script-src 'self'; child-src 'self'; worker-src 'none'",                  // frames fall back to child-src
+  ]) {
+    const files = clean();
+    files.set('index.html', `<html><head><meta http-equiv="Content-Security-Policy" content="${content}"></head></html>`);
+    assert.ok(releaseProblems(files).some(p => /worker|frame/.test(p)), content);
+  }
+  // child-src 'none' covers both when neither has its own directive
+  assert.deepEqual(policyProblems("default-src 'self'; script-src 'self'; child-src 'none'"), []);
+  // frames fall back to default-src 'none'; workers to script-src, so they need their own
+  assert.deepEqual(policyProblems("default-src 'none'; script-src 'self'; connect-src 'self'; worker-src 'none'"), []);
+  assert.ok(policyProblems("default-src 'none'; script-src 'self'; connect-src 'self'").some(p => /worker/.test(p)));
 });
 
 // Ruling P10: the tests-only sync panel is compiled in only when Vite's __DC_TESTS__ is true, and a

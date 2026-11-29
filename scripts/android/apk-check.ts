@@ -5,6 +5,9 @@
 // From 0.2.0 (D-42) also the internet: INTERNET only beside DriveSync, no other class of ours reaching
 // the network, every plugin of ours registered (the refusing stubs among them), the npm plugins exactly
 // the expected ones, DriveCore carrying exactly the reviewed routes, and no tests-only panel in a release.
+// From the network review (R4): no other network door in our classes (downloads, Capacitor's HTTP code, a
+// second web view, reflection, a web address or a view intent), every library package a reviewed one, the
+// web view's Safe Browsing and metrics off, and pins that last at least half a year after the build.
 // Run by `npm run android:build`, or on its own with `npm run android:check`.
 // node scripts/android/apk-check.ts → one line per problem, exit 1 if there is any.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -14,7 +17,8 @@ import { runSyncCommand } from './proc.ts';
 import { childEnv, toolchain, toolPaths } from './env.ts';
 import { RELEASE_CERT_SHA256, signersOf } from './signing.ts';
 import { ACTIVITY, APP_ID, RELEASE_ID, TESTS_ID } from './appId.ts';
-import { constStrings, dumpOurClasses, OUR_PREFIX, registeredPlugins, staticValue } from './dex.ts';
+import { constStrings, dumpDex, OUR_PREFIX, registeredPlugins, staticValue } from './dex.ts';
+import { THIRD_PARTY_PACKAGES } from './dexPackages.ts';
 import { EXPECTED_OURS, EXPECTED_SYNCED, syncedClasses } from './pluginInventory.ts';
 import { DRIVE_HOST, DRIVE_ROUTES } from './routes.ts';
 
@@ -51,6 +55,7 @@ export interface ApkView {
   readonly resources?: ReadonlyMap<string, string>;   // Task 2a: res/xml/…, res/layout/… as decoded XML
   readonly dex?: ReadonlyMap<string, string>;         // Task 4.3: our classes (Lapp/dailycommit/…;) as dexdump prints them
   readonly plugins?: string;                          // Task 4.3: assets/capacitor.plugins.json
+  readonly packages?: readonly string[];              // R4: the package of every class in the dex (dexPackages)
 }
 
 /** D-42: the internet for one purpose only, sync through Google Drive. INTERNET is allowed only when the APK holds DriveSync. */
@@ -63,10 +68,27 @@ const NETWORK_CLASS = /^Lapp\/dailycommit\/sync\/DriveHttp(\$[\w$]+)?;$/;
 /** PageWalls clears the process cookie handler, and that is all it may name of java.net. */
 const PAGE_WALLS = 'Lapp/dailycommit/shell/PageWalls;';
 const COOKIE_HANDLER = 'Ljava/net/CookieHandler;';
-/** What reaching the network looks like in a class's dex text. */
-const NETWORK_REFS = /Ljava\/net\/[\w$/]+;|Ljavax\/net\/[\w$/]+;|okhttp|HttpURLConnection|Lorg\/chromium\/net\/[\w$/]+;/gi;
+/**
+ * What reaching the network looks like in a class's dex text: java.net and the HTTP libraries, and (R4) the
+ * other doors: a download (it runs in the download provider's uid, where no socket check of the app's sees it),
+ * android.net.http, Capacitor's own HTTP code (still in the APK; only its plugin is replaced), a second web
+ * view (none of the walls are on it), the old Apache client, and reflection, which can reach any of them.
+ */
+const NETWORK_REFS = new RegExp([
+  /Ljava\/net\/[\w$/]+;/, /Ljavax\/net\/[\w$/]+;/, /okhttp/, /HttpURLConnection/, /Lorg\/chromium\/net\/[\w$/]+;/,
+  /Landroid\/app\/DownloadManager[\w$]*;/, /Landroid\/net\/http\/[\w$/]+;/, /Landroid\/net\/SSLCertificateSocketFactory;/,
+  /Landroid\/webkit\/WebView;\.<init>/, /Lcom\/getcapacitor\/plugin\/util\/[\w$/]+;/, /Lcom\/getcapacitor\/plugin\/CapacitorHttp[\w$]*;/,
+  /Lorg\/apache\/http\/[\w$/]+;/, /Ljava\/lang\/Class;\.forName:/, /Ljava\/lang\/reflect\/Method;\.invoke:/,
+].map(r => r.source).join('|'), 'gi');
+/** A string of ours that names a place on the web, or hands data to another app to open or send (R4). */
+const ADDRESS_LIKE = /:\/\/|\bwww\.|^mailto:|^android\.intent\.action\.(?:VIEW|SEND|SENDTO|SEND_MULTIPLE)$/;
+/** The only such strings our classes hold: the app's origin, the Drive host and its URLs' start, the one scope. */
+const ADDRESSES = new Set(['https://localhost', 'https://', 'www.googleapis.com', 'https://www.googleapis.com', 'https://www.googleapis.com/auth/drive.appdata']);
 export const RULES_PATH = 'res/xml/data_extraction_rules.xml';
 export const LAYOUT_PATH = 'res/layout/capacitor_bridge_layout_main.xml';
+export const NETWORK_PATH = 'res/xml/network_security_config.xml';
+/** A release carries pins for at least this long (R4): a build made just before they lapse would ship without them soon after install. */
+const PIN_DAYS_LEFT = 183;
 const ALLOWED_PERMISSIONS = new Set([
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.USE_EXACT_ALARM',
@@ -87,10 +109,21 @@ const NO_EXCLUDE_DESCENDANTS = new Set(['noExcludeDescendants', '8', '0x8']);   
  * Every problem with an APK built for the app `id` (the release app unless named). The web origin's appId in
  * capacitor.config.json is the release id in both builds: it is not what Android calls the app.
  */
-export function apkProblems(apk: ApkView, id: string = RELEASE_ID): string[] {
-  return [...manifestProblems(apk.manifest, id), ...configProblems(apk.config), ...assetProblems(apk, id), ...(apk.resources ? leakProblems(apk, id) : []),
+export function apkProblems(apk: ApkView, id: string = RELEASE_ID, now: Date = new Date()): string[] {
+  return [...manifestProblems(apk.manifest, id), ...configProblems(apk.config), ...assetProblems(apk, id), ...(apk.resources ? leakProblems(apk, id, now) : []),
     ...internetProblems(apk), ...(apk.dex ? dexProblems(apk.dex) : []), ...(apk.dex && id !== TESTS_ID ? dryProblems(apk.dex) : []),
-    ...(apk.plugins !== undefined ? pluginsProblems(apk.plugins) : [])];
+    ...(apk.plugins !== undefined ? pluginsProblems(apk.plugins) : []), ...(apk.packages !== undefined ? packageProblems(apk.packages) : [])];
+}
+
+/** Every library package in the APK is one of the reviewed list, and every one of the list is there (R4). */
+function packageProblems(packages: readonly string[]): string[] {
+  const ours = (p: string) => p === 'app/dailycommit' || p.startsWith('app/dailycommit/');
+  const found = new Set(packages.filter(p => !ours(p)));
+  const reviewed = new Set(THIRD_PARTY_PACKAGES);
+  return [
+    ...[...found].filter(p => !reviewed.has(p)).map(p => `dex: library package ${p.replaceAll('/', '.')} is not in the reviewed list (scripts/android/dexPackages.ts)`),
+    ...[...reviewed].filter(p => !found.has(p)).map(p => `dex: the reviewed library package ${p.replaceAll('/', '.')} is gone from the APK (update scripts/android/dexPackages.ts)`),
+  ];
 }
 
 /** DriveSync's dry switch (Task 4.4) answers from a Drive held in memory; the stand-in is compiled into the tests app only. */
@@ -125,6 +158,11 @@ function dexProblems(dex: ReadonlyMap<string, string>): string[] {
     const refs = [...new Set([...text.matchAll(NETWORK_REFS)].map(m => m[0]))];
     const reaching = cls === PAGE_WALLS ? refs.filter(r => r !== COOKIE_HANDLER) : refs;
     if (reaching.length) problems.push(`dex: ${dotted(cls)} reaches the network (${reaching.join(', ')}); only sync/DriveHttp may`);
+  }
+  for (const [cls, text] of dex) {
+    if (!cls.startsWith(OUR_PREFIX)) continue;
+    const odd = [...new Set(constStrings(text).filter(s => ADDRESS_LIKE.test(s) && !ADDRESSES.has(s)))];
+    if (odd.length) problems.push(`dex: ${dotted(cls)} holds a web address or an intent to open or send (${odd.map(s => `"${s}"`).join(', ')})`);
   }
   const main = dex.get(MAIN_ACTIVITY);
   if (main === undefined) problems.push(`dex: ${ACTIVITY} is missing`);
@@ -181,8 +219,32 @@ function attr(attrs: string, name: string): string | undefined {
 }
 
 /** Backup, permissions, what other apps can reach, and the web view: the ways the record could leave the app. */
-export function leakProblems(apk: ApkView, id: string = RELEASE_ID): string[] {
-  return [...leakManifestProblems(apk.manifest, id), ...rulesProblems(apk.resources?.get(RULES_PATH)), ...layoutProblems(apk.resources?.get(LAYOUT_PATH))];
+export function leakProblems(apk: ApkView, id: string = RELEASE_ID, now: Date = new Date()): string[] {
+  return [...leakManifestProblems(apk.manifest, id), ...webViewMetaProblems(apk.manifest), ...rulesProblems(apk.resources?.get(RULES_PATH)),
+    ...layoutProblems(apk.resources?.get(LAYOUT_PATH)), ...pinProblems(apk.resources?.get(NETWORK_PATH), now)];
+}
+
+/** The web view's Safe Browsing and metrics, both through Play services to Google: off (R4). apkanalyzer may print a boolean as a number. */
+function webViewMetaProblems(manifest: string): string[] {
+  const meta = (name: string) => tags(manifest).filter(t => t.name === 'meta-data' && attr(t.attrs, 'android:name') === name).map(t => attr(t.attrs, 'android:value'));
+  const problems: string[] = [];
+  const sb = meta('android.webkit.WebView.EnableSafeBrowsing');
+  if (sb.length !== 1 || !['false', '0', '0x0'].includes(sb[0] ?? '')) problems.push('manifest: the web view\'s Safe Browsing is not switched off (EnableSafeBrowsing false)');
+  const mo = meta('android.webkit.WebView.MetricsOptOut');
+  if (mo.length !== 1 || !['true', '1', '-1', '0xffffffff'].includes(mo[0] ?? '')) problems.push('manifest: the web view\'s metrics are not switched off (MetricsOptOut true)');
+  return problems;
+}
+
+/** The Drive host's pins are there and last at least PIN_DAYS_LEFT days past the build (R4); they lapse, by design, on their date. */
+function pinProblems(xml: string | undefined, now: Date): string[] {
+  if (xml === undefined) return [`network config: ${NETWORK_PATH} is missing`];
+  const sets = elements(xml, 'pin-set');
+  if (sets.length !== 1) return [`network config: ${sets.length} pin-set(s), not 1`];
+  const expiration = attr(sets[0]?.attrs ?? '', 'expiration');
+  const at = expiration !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(expiration) ? Date.parse(`${expiration}T00:00:00Z`) : NaN;
+  if (Number.isNaN(at)) return [`network config: the pin-set's expiration is not a date (${expiration ?? 'none'})`];
+  const daysLeft = Math.floor((at - now.getTime()) / 86_400_000);
+  return daysLeft < PIN_DAYS_LEFT ? [`network config: the pins expire on ${expiration}, ${daysLeft} day(s) after this build (at least ${PIN_DAYS_LEFT} needed): take the roots again`] : [];
 }
 
 function leakManifestProblems(manifest: string, id: string): string[] {
@@ -341,6 +403,7 @@ if (import.meta.main) {
     const tc = toolchain(process.env);
     const env = childEnv(tc, process.env);
     const tool = toolPaths(tc).apkanalyzer;
+    const dex = dumpDex(apk, toolPaths(tc).dexdump, DEX_DIR);
     const prefix = '/assets/public/';
     const apkPublicList = apkanalyzer('files list', env, tool, apk).split(/\r?\n/).map(l => l.trim())
       .filter(l => l.startsWith(prefix) && !l.endsWith('/')).map(l => l.slice(prefix.length));
@@ -349,9 +412,10 @@ if (import.meta.main) {
       config: apkanalyzer('files cat --file /assets/capacitor.config.json', env, tool, apk),
       publicFiles: readPublic(PUBLIC_DIR),
       apkPublicList,
-      resources: new Map([RULES_PATH, LAYOUT_PATH].flatMap(p => { const xml = readResource(p, env, tool, apk); return xml === undefined ? [] : [[p, xml] as const]; })),
-      dex: dumpOurClasses(apk, toolPaths(tc).dexdump, DEX_DIR),
+      resources: new Map([RULES_PATH, LAYOUT_PATH, NETWORK_PATH].flatMap(p => { const xml = readResource(p, env, tool, apk); return xml === undefined ? [] : [[p, xml] as const]; })),
+      dex: dex.ours,
       plugins: apkanalyzer('files cat --file /assets/capacitor.plugins.json', env, tool, apk),
+      packages: dex.packages,
     }, id);
     // When a certificate is pinned, the signed APK must carry that one signer. An empty pin is Step 0, still to come.
     if ((apk === SIGNED_APK || apk === TESTS_APK) && RELEASE_CERT_SHA256 !== '') {

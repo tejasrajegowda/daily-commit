@@ -24,7 +24,8 @@ public final class WalledClient extends WebViewClient {
         this.inner = inner == null ? new WebViewClient() : inner;
     }
 
-    private static WebResourceResponse refused() {
+    /** The empty refusal every walled request gets (service workers' too: RefusingServiceWorkers). */
+    static WebResourceResponse refused() {
         return new WebResourceResponse("text/plain", "utf-8", 403, "Refused", Collections.emptyMap(), new ByteArrayInputStream(new byte[0]));
     }
 

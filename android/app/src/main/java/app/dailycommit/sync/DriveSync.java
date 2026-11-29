@@ -68,6 +68,16 @@ public class DriveSync extends Plugin {
         consent = getBridge().registerForActivityResult(new ActivityResultContracts.StartIntentSenderForResult(), this::consented);
     }
 
+    /**
+     * The activity is going (an overlay change or the system ending it). Calls of the old page still queued
+     * are dropped and the one running is interrupted, so nothing runs on for a page that is gone; the thread
+     * ends, and the token held by this instance goes with it. The new activity's DriveSync starts empty.
+     */
+    @Override
+    protected void handleOnDestroy() {
+        worker.shutdownNow();
+    }
+
     /** { interactive, scopes, account? } → { kind: "ready", account } or { kind: "auth" | "offline" | "refused" }. */
     @PluginMethod
     public void authorize(PluginCall call) {

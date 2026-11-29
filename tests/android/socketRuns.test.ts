@@ -3,8 +3,57 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import {
-  consentMarkOf, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, type FlowResult,
+  consentMarkOf, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, topActivity, type FlowResult,
 } from '../../scripts/android/checks/socketRuns.ts';
+
+/**
+ * The page's other ways out (review R4), as a page with every wall up answers them, or (open) as one without:
+ * a frame's peer-connection constructors, a service worker and a worker from the app's own script, a WebSocket.
+ */
+function pageWays(open = false) {
+  class Peer {
+    createDataChannel() { return {}; }
+    async createOffer() { return {}; }
+    async setLocalDescription() {}
+    close() {}
+  }
+  const peers = open ? { RTCPeerConnection: Peer, webkitRTCPeerConnection: Peer, RTCDataChannel: Peer } : {};
+  // a window with a document whose elements make frames the way a browser's do: each frame a window of its own
+  const windowWith = (): Record<string, unknown> => {
+    const win: Record<string, unknown> = { length: 0, ...peers };
+    const addFrame = (el: Record<string, unknown>) => {
+      const child = windowWith();
+      el.contentWindow = child;
+      win[String(win.length)] = child;
+      win.length = (win.length as number) + 1;
+    };
+    const element = (tag: string): Record<string, unknown> => {
+      const el: Record<string, unknown> = { tag, contentWindow: null, remove() {} };
+      if (tag === 'div') {
+        Object.defineProperty(el, 'innerHTML', { set(html: string) { if (/<iframe/.test(html)) addFrame({}); } });
+        el.attachShadow = () => ({ appendChild: (f: Record<string, unknown>) => { f.contentWindow = windowWith(); return f; } });
+      }
+      return el;
+    };
+    const body = {
+      lastElementChild: null as unknown,
+      appendChild: (el: Record<string, unknown>) => { if (el.tag === 'iframe') addFrame(el); body.lastElementChild = el; return el; },
+      insertAdjacentHTML: (_at: string, html: string) => { if (/<iframe/.test(html)) addFrame({}); body.lastElementChild = { remove() {} }; },
+    };
+    win.document = { scripts: [{ src: '' }, { src: 'https://localhost/assets/index-a1.js' }], createElement: element, body };
+    return win;
+  };
+  const g = windowWith();
+  const refusal = (name: string) => Object.assign(new Error('refused'), { name });
+  const navigator = { serviceWorker: { register: async () => { if (open) return {}; throw refusal('SecurityError'); } } };
+  function Worker(this: unknown) { if (!open) throw refusal('SecurityError'); return { terminate() {} }; }
+  function WebSocket(this: Record<string, unknown>) {
+    const ws = this;
+    setTimeout(() => { if (open) (ws.onopen as () => void)?.(); else (ws.onerror as () => void)?.(); }, 1);
+    ws.close = () => {};
+  }
+  return Object.assign(g, { navigator, Worker, WebSocket, setTimeout });
+}
 
 /** A DriveSync behind Capacitor's bridge, held in memory, recording every call; the page's own fetch is refused. */
 function fakePage(over: { authorize?: string; fetchAnswers?: boolean; failOn?: string } = {}) {
@@ -36,7 +85,7 @@ function fakePage(over: { authorize?: string; fetchAnswers?: boolean; failOn?: s
     if (over.fetchAnswers) return { status: 200 };
     throw new TypeError('Failed to fetch');
   };
-  return { files, calls, context: { Capacitor: { nativePromise }, fetch, btoa, atob } };
+  return { files, calls, context: Object.assign(pageWays(), { Capacitor: { nativePromise }, fetch, btoa, atob }) };
 }
 
 const runFlow = async (mode: 'off' | 'dry' | 'live', page = fakePage()) =>
@@ -126,7 +175,7 @@ function handOffPage() {
   };
   const addListener = (plugin: string, event: string, cb: (d: unknown) => void) => { listeners.push({ plugin, event, cb }); return {}; };
   const clock = { now: 1_000_000 };
-  const context: Record<string, unknown> = { Capacitor: { nativePromise, addListener }, Date: { now: () => clock.now } };
+  const context: Record<string, unknown> = { Capacitor: { nativePromise, addListener }, performance: { now: () => clock.now } };
   const emit = (plugin: string, event: string) => { for (const l of listeners) if (l.plugin === plugin && l.event === event) l.cb({}); };
   return { calls, context, clock, emit, answer: (v: unknown) => answer(v), fail: (e: unknown) => fail(e) };
 }
@@ -236,4 +285,48 @@ test('consentWatch: time limits: 60 s for the screen to come, 5 minutes for the 
   back.next({ target: undefined, marker: undefined, googleOnTop: false }, 1_000);
   back.next({ target: 'T1', marker: ASKING, googleOnTop: false }, 10_000);
   assert.equal(back.next({ target: undefined, marker: undefined, googleOnTop: false }, 20_000).action, 'wait');
+});
+
+// R4: run a and b also try the page's other ways out; every one must be closed, and the counters see any packet.
+test('the page\'s other ways out are tried in every run; with the walls up each is closed and passes', async () => {
+  const r = await runFlow('off');
+  assert.deepEqual(plainOf(r.ways), { top: 'undefined/undefined/undefined', frame: 'undefined/undefined/undefined', frameIndexed: 'undefined',
+    frameNested: 'undefined', frameHtml: 'undefined', frameAdjacent: 'undefined', frameSrc: 'undefined', frameShadow: 'undefined', frameSrcdoc: 'undefined',
+    frameLater: 'undefined', peer: 'absent', serviceWorker: 'refused SecurityError', worker: 'refused SecurityError', socket: 'failed' });
+  assert.deepEqual(flowProblems('off', r), []);
+});
+
+test('a frame with the constructors, a peer connection made, a service worker or worker started, a WebSocket opened: each is a problem', async () => {
+  const page = fakePage();
+  const r = (await runInNewContext(pageFlow('off', '20261128T120000'), Object.assign(page.context, pageWays(true)))) as FlowResult;
+  assert.equal(r.ways.frame, 'function/function/function');
+  assert.equal(r.ways.peer, 'made');
+  const problems = flowProblems('off', r).join('\n');
+  for (const way of ['top', 'frame', 'frameIndexed', 'frameLater', 'frameHtml', 'frameAdjacent', 'frameSrc', 'frameNested', 'frameShadow', 'frameSrcdoc',
+    'peer', 'serviceWorker', 'worker', 'socket']) assert.match(problems, new RegExp(`\\b${way}\\b`), way);
+  // and a result without the ways at all is not a pass
+  assert.match(flowProblems('off', { ...r, ways: {} }).join('\n'), /top/);
+});
+
+test('consentWatch: a page that restarts after the app left during the hand-off fails; the leave is not lost with the page', () => {
+  const w = consentWatch('t1', 0);
+  assert.deepEqual(w.next({ target: 't1', marker: { ...ASKING, leftAfter: [12] }, googleOnTop: false }, 1_000), { action: 'wait' });
+  const next = w.next({ target: 't2', marker: null, googleOnTop: false }, 2_000);
+  assert.equal(next.action, 'fail');
+  assert.match((next as { why: string }).why, /left .*12 s/);
+  // a leave at the hand-off limit is the design, and a restart then is still a restart
+  const later = consentWatch('t1', 0);
+  later.next({ target: 't1', marker: { ...ASKING, leftAfter: [HAND_OFF_LIMIT_S] }, googleOnTop: false }, 1_000);
+  assert.equal(later.next({ target: 't2', marker: null, googleOnTop: false }, 2_000).action, 'restart');
+});
+
+test('consentStart times leaves on the page\'s monotonic clock, not the wall clock', () => {
+  assert.match(consentStart(), /performance\.now\(\)/);
+  assert.doesNotMatch(consentStart(), /Date\.now\(\)/);
+});
+
+test('topActivity: the top resumed component, for the log when Google\'s screen is announced', () => {
+  assert.equal(topActivity('  topResumedActivity=ActivityRecord{1a2b u0 com.google.android.gms/.auth.api.identity.ui.AuthorizationActivity t12}'),
+    'com.google.android.gms/.auth.api.identity.ui.AuthorizationActivity');
+  assert.equal(topActivity('nothing'), undefined);
 });

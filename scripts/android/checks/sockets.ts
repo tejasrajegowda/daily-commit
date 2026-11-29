@@ -3,6 +3,11 @@
 // here the file is read into rows, kept to the app's uid, and judged: no socket at all, or only TCP to
 // port 443 at an address www.googleapis.com resolved to on the emulator during the run. Everything goes
 // through the adb gate (emulator-5556 only). What is printed: counts, addresses, ports and states.
+//
+// Snapshots miss what lives between two of them: a short connection, a one-shot UDP send, a DNS lookup
+// (review R4). So each run also counts the app's packets in the kernel (iptables / ip6tables owner rules on
+// the userdebug image, a chain of their own first in OUTPUT): every packet is counted however short-lived it
+// is. The counters decide whether the app sent anything; the sampler says to whom.
 import { adbOnTestPhone } from '../drive.ts';
 
 export type Proto = 'tcp' | 'tcp6' | 'udp' | 'udp6';
@@ -196,6 +201,9 @@ export function judgeSockets(samples: readonly Sample[], uid: number | readonly 
       distinct.set(key, got);
     }
   }
+  // the tables were read: the emulator always holds a dozen or more sockets of its own (R4: a blank table is no proof)
+  const blank = samples.filter(s => s.complete && s.rows.length === 0).length;
+  if (blank > 0) problems.push(`sampler: ${blank} sample(s) with no socket of any app at all: the tables were not readable`);
   const describe = (r: SocketRow, states: Set<string>) => `${r.proto} ${r.local}:${r.localPort} -> ${r.remote}:${r.remotePort} (${[...states].join(', ')})`;
   const lines = [...distinct.values()].map(d => describe(d.row, d.states));
 
@@ -205,6 +213,8 @@ export function judgeSockets(samples: readonly Sample[], uid: number | readonly 
     if (expect.resolved.size === 0) problems.push(`${DRIVE_NAME} resolved to nothing during the run, so no socket can be checked against it`);
     if (distinct.size === 0) problems.push('no socket of the app was seen while it was online: the run or the sampler did not work');
     for (const { row: r, states } of distinct.values()) {
+      // the resolver hands its socket to the app's uid for the app's own lookups (the Drive host's): reported above, allowed
+      if ((r.proto === 'udp' || r.proto === 'udp6') && r.remotePort === 53 && r.state !== '0A') continue;
       const why: string[] = [];
       if (r.proto === 'udp' || r.proto === 'udp6') why.push('udp');
       if (r.state === '0A') why.push('listening');
@@ -234,7 +244,7 @@ export const SAMPLER_SCRIPT = [
   ': > "$OUT"',
   ': > "$RES"',
   'if [ "$1" = resolve ]; then',
-  '  ( while [ -e "$FLAG" ]; do echo "R $(ping -c 1 -W 1 www.googleapis.com 2>&1 | head -n 1)" >> "$RES"; sleep 2; done ) &',
+  '  ( while [ -e "$FLAG" ]; do echo "R $(ping -c 1 -W 1 www.googleapis.com 2>&1 | head -n 1)" >> "$RES"; echo "R $(ping6 -n -c 1 -W 1 www.googleapis.com 2>&1 | head -n 1)" >> "$RES"; sleep 2; done ) &',
   'fi',
   'while [ -e "$FLAG" ]; do',
   '  read up idle < /proc/uptime',
@@ -269,4 +279,106 @@ export function stopSampler(wait: (ms: number) => void): { readonly samples: str
   const resolved = sh(`cat ${RESOLVE_OUT}`).out;
   sh(`rm -f ${OUT} ${RESOLVE_OUT} ${SCRIPT_PATH}`);
   return { samples, resolved };
+}
+
+// ---- byte counters (R4) ----
+
+export const COUNT_CHAIN = 'dc_count';
+/** The control: root's own packets (the check pings the loopback as root), so a counter that never counts fails the run. */
+export const CONTROL_UID = 0;
+const FAMILIES = [{ tool: 'iptables', family: 4 }, { tool: 'ip6tables', family: 6 }] as const;
+
+/** The chain, first in OUTPUT for both families, emptied, with the control rule. Idempotent. */
+export function counterStart(): string {
+  return FAMILIES.map(({ tool: t }) => `${t} -w -N ${COUNT_CHAIN} 2>/dev/null; ${t} -w -F ${COUNT_CHAIN}; `
+    + `${t} -w -C OUTPUT -j ${COUNT_CHAIN} 2>/dev/null || ${t} -w -I OUTPUT 1 -j ${COUNT_CHAIN}; `
+    + `${t} -w -A ${COUNT_CHAIN} -m owner --uid-owner ${CONTROL_UID}`).join('; ');
+}
+
+/** The rules for one uid of the app: TCP 443, DNS over UDP and TCP, and everything. They count and pass every packet. */
+export function counterAdd(uid: number): string {
+  if (!Number.isInteger(uid) || uid < 1) throw new Error('not a uid');
+  return FAMILIES.map(({ tool: t }) => [
+    `${t} -w -A ${COUNT_CHAIN} -p tcp -m owner --uid-owner ${uid} --dport 443`,
+    `${t} -w -A ${COUNT_CHAIN} -p udp -m owner --uid-owner ${uid} --dport 53`,
+    `${t} -w -A ${COUNT_CHAIN} -p tcp -m owner --uid-owner ${uid} --dport 53`,
+    `${t} -w -A ${COUNT_CHAIN} -m owner --uid-owner ${uid}`,
+  ].join('; ')).join('; ');
+}
+
+/** The control's packets: a ping of the loopback in each family, sent as root. */
+export const COUNTER_CONTROL = 'ping -c 2 -W 1 127.0.0.1 > /dev/null 2>&1; ping6 -c 2 -W 1 ::1 > /dev/null 2>&1; true';
+
+/** Every rule of the chain with its counters, each family under its own mark. */
+export function counterRead(): string {
+  return `${FAMILIES.map(({ tool: t, family }) => `echo '== v${family}'; ${t} -w -S ${COUNT_CHAIN} -v`).join('; ')}; echo '== end'`;
+}
+
+/** The chain out of OUTPUT and gone, both families. Safe to run when it is not there. */
+export function counterStop(): string {
+  return FAMILIES.map(({ tool: t }) => `${t} -w -D OUTPUT -j ${COUNT_CHAIN} 2>/dev/null; ${t} -w -F ${COUNT_CHAIN} 2>/dev/null; ${t} -w -X ${COUNT_CHAIN} 2>/dev/null`).join('; ') + '; true';
+}
+
+export interface CounterRow {
+  readonly family: 4 | 6;
+  readonly uid: number;
+  readonly proto: string | undefined;
+  readonly dport: number | undefined;
+  readonly packets: number;
+  readonly bytes: number;
+}
+
+/** The chain's rules as `-S -v` prints them (`-A dc_count … --uid-owner N … -c packets bytes`), by family. */
+export function parseCounters(text: string): CounterRow[] {
+  const rows: CounterRow[] = [];
+  let family: 4 | 6 | undefined;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const mark = /^== (v4|v6|end)$/.exec(line);
+    if (mark !== null) { family = mark[1] === 'v4' ? 4 : mark[1] === 'v6' ? 6 : undefined; continue; }
+    if (family === undefined || !line.startsWith(`-A ${COUNT_CHAIN} `)) continue;
+    const uid = /--uid-owner (\d+)\b/.exec(line);
+    const counted = /-c (\d+) (\d+)\b/.exec(line);
+    if (uid === null || counted === null) throw new Error(`counters: a rule that does not read (v${family})`);
+    const proto = /-p (\w+)\b/.exec(line)?.[1];
+    const dport = /--dport (\d+)\b/.exec(line)?.[1];
+    rows.push({ family, uid: Number(uid[1]), proto, dport: dport === undefined ? undefined : Number(dport), packets: Number(counted[1]), bytes: Number(counted[2]) });
+  }
+  return rows;
+}
+
+/**
+ * The counters' verdict for the app's uids. The control must have counted in both families (or the rules count
+ * nothing and prove nothing), and every uid of the app must have had its rules from the start. 'none': not one
+ * packet of the app. 'google': some, and every one TCP 443 or a DNS lookup (the sampler checks the addresses).
+ */
+export function judgeCounters(rows: readonly CounterRow[], uids: readonly number[], expect: 'none' | 'google'): { readonly problems: string[]; readonly lines: string[] } {
+  const problems: string[] = [];
+  const lines: string[] = [];
+  if (uids.length === 0) problems.push('counters: the uid of the app is not known');
+  for (const family of [4, 6] as const) {
+    const control = rows.filter(r => r.family === family && r.uid === CONTROL_UID && r.proto === undefined);
+    if (control.length !== 1 || (control[0]?.packets ?? 0) === 0) problems.push(`counters: the IPv${family} control (a ping as root) was not counted, so the counters prove nothing`);
+  }
+  let sent = 0;
+  let other = 0;
+  for (const uid of uids) {
+    for (const family of [4, 6] as const) {
+      const of = (proto?: string, dport?: number) => rows.find(r => r.family === family && r.uid === uid && r.proto === proto && r.dport === dport);
+      const all = of();
+      if (all === undefined) { problems.push(`counters: no IPv${family} counter for uid ${uid} (it changed after the counters started)`); continue; }
+      const tls = of('tcp', 443)?.packets ?? 0;
+      const dns = (of('udp', 53)?.packets ?? 0) + (of('tcp', 53)?.packets ?? 0);
+      const rest = Math.max(0, all.packets - tls - dns);
+      lines.push(`IPv${family} uid ${uid}: ${all.packets} packet(s), ${all.bytes} bytes (TCP 443 ${tls}, DNS ${dns}, other ${rest})`);
+      sent += all.packets;
+      other += rest;
+      if (expect === 'none' && all.packets > 0) problems.push(`counters: the app sent ${all.packets} packet(s) over IPv${family} (TCP 443 ${tls}, DNS ${dns}, other ${rest}) where none may be`);
+    }
+  }
+  if (expect === 'google') {
+    if (uids.length > 0 && sent === 0) problems.push('counters: the app sent nothing while it was online: the run did not reach Drive');
+    if (other > 0) problems.push(`counters: the app sent ${other} packet(s) that were not TCP 443 or a DNS lookup`);
+  }
+  return { problems, lines };
 }

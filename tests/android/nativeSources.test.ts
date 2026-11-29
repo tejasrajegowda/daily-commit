@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { PAGE_PATHS } from '../../src/device/walls.ts';
 import { DRIVE_HOST, DRIVE_ROUTES, readRoutes } from '../../scripts/android/routes.ts';
 import { join } from 'node:path';
 
@@ -43,13 +44,28 @@ test('the Shell plugin keeps nothing of a pending call in Android\'s saved state
   assert.match(read('shell/ShellPlugin.java'), /protected Bundle saveInstanceState\(\)\s*\{\s*return null;\s*\}/);
 });
 
-/** Code lines only: a comment that names the check does not count. */
-const liveLines = (src: string) => src
-  .replace(/\/\*[\s\S]*?\*\//g, '')
-  .split('\n')
-  .map(line => line.replace(/\/\/.*$/, ''))
-  .filter(line => line.trim() !== '')
-  .join('\n');
+/**
+ * Code lines only: a comment that names the check does not count. Comments are found outside string and
+ * character literals, so a "https://" in code stays code (R4: the address check reads the strings).
+ */
+const liveLines = (src: string) => {
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === '\'') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== c && src[j] !== '\n') j += src[j] === '\\' ? 2 : 1;
+      out += src.slice(i, j + 1);
+      i = j;
+    } else if (c === '/' && src[i + 1] === '/') {
+      while (i + 1 < src.length && src[i + 1] !== '\n') i++;
+    } else if (c === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end < 0 ? src.length : end + 1;
+    } else out += c;
+  }
+  return out.split('\n').filter(line => line.trim() !== '').join('\n');
+};
 
 test('a result that arrives after Android ended the app is dropped', () => {
   const src = read('shell/ShellPlugin.java');
@@ -322,12 +338,24 @@ const ALL_JAVA = (dir: string = JAVA, at = ''): string[] => readdirSync(join(dir
   return statSync(p).isDirectory() ? ALL_JAVA(p, `${at}${name}/`) : [`${at}${name}`];
 });
 
+/** The web addresses our code may hold: the app's origin, the prefix of every Drive URL, and the one Drive scope. */
+const ADDRESSES = ['https://localhost', 'https://', 'www.googleapis.com', 'https://www.googleapis.com/auth/drive.appdata'];
+
 /** What a source file reaches of the network: imports of network packages, and network types named in code. */
 export function networkUses(src: string): string[] {
   const live = liveLines(src);
   const uses = [...live.matchAll(/^import\s+(?:static\s+)?((?:java\.net|javax\.net|okhttp3?|com\.squareup\.okhttp|org\.chromium\.net)\.[\w.*]+);/gm)].map(m => m[1] ?? '');
   const code = live.replace(/^import\s.*$/gm, '');
   for (const m of code.matchAll(/\b(?:java\.net\.\w+|javax\.net\.[\w.]+|okhttp3?\b|HttpURLConnection|HttpsURLConnection|URLConnection|SSLSocket\w*|Socket\b|DatagramSocket|SocketChannel|Cronet\w*)/g)) uses.push(m[0]);
+  // R4: the other doors (a download runs in another app's uid; Capacitor's own HTTP code is still in the APK;
+  // a second web view has none of the walls; reflection hides any of them; a view intent hands data to a browser)
+  uses.push(...[...live.matchAll(/^import\s+((?:android\.app\.DownloadManager|android\.net\.http|android\.net\.SSLCertificateSocketFactory|com\.getcapacitor\.plugin\.util|com\.getcapacitor\.plugin\.CapacitorHttp|org\.apache\.http|java\.lang\.reflect)\b[\w.*]*);/gm)].map(m => m[1] ?? ''));
+  for (const m of code.matchAll(/\b(?:DownloadManager|SSLCertificateSocketFactory|HttpRequestHandler|HttpEngine)\b|new WebView\(|Class\.forName\(|\bACTION_(?:VIEW|SEND|SENDTO)\b/g)) uses.push(m[0]);
+  // a web address written in code: only the app's origin and the Drive host's
+  for (const m of code.matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+    const text = m[1] ?? '';
+    if (/:\/\/|\bwww\.|^mailto:/.test(text) && !ADDRESSES.includes(text)) uses.push(`"${text}"`);
+  }
   return uses;
 }
 
@@ -351,6 +379,18 @@ test('the network check sees an import, a type named in full, and the usual netw
   assert.deepEqual(networkUses('class A { HttpURLConnection c; }'), ['HttpURLConnection']);
   assert.deepEqual(networkUses('class A { javax.net.ssl.SSLSocketFactory f; }'), ['javax.net.ssl.SSLSocketFactory']);
   assert.deepEqual(networkUses('// java.net.URL in a comment\nclass A {}'), []);
+  // R4: the doors that are not java.net
+  assert.deepEqual(networkUses('import android.app.DownloadManager;\nclass A {}'), ['android.app.DownloadManager']);
+  assert.deepEqual(networkUses('class A { Object d = new DownloadManager.Request(u); }'), ['DownloadManager']);
+  assert.deepEqual(networkUses('import com.getcapacitor.plugin.util.HttpRequestHandler;'), ['com.getcapacitor.plugin.util.HttpRequestHandler']);
+  assert.deepEqual(networkUses('import com.getcapacitor.plugin.CapacitorHttp;'), ['com.getcapacitor.plugin.CapacitorHttp']);
+  assert.deepEqual(networkUses('import java.lang.reflect.Method;'), ['java.lang.reflect.Method']);
+  assert.deepEqual(networkUses('class A { void a() { new WebView(c); } }'), ['new WebView(']);
+  assert.deepEqual(networkUses('class A { void a() { Class.forName("x"); } }'), ['Class.forName(']);
+  assert.deepEqual(networkUses('class A { Intent i = new Intent(Intent.ACTION_VIEW); }'), ['ACTION_VIEW']);
+  assert.deepEqual(networkUses('class A { String u = "https://example.com/c"; }'), ['"https://example.com/c"']);
+  assert.deepEqual(networkUses('class A { String u = "www.example.com"; }'), ['"www.example.com"']);
+  assert.deepEqual(networkUses('@CapacitorPlugin(name = "CapacitorHttp")\nclass A { String o = "https://localhost"; String s = "https://"; }'), []);
 });
 
 test('our native code is Java only: no Kotlin file of ours', () => {
@@ -379,4 +419,57 @@ test('the route reader takes rows as written and refuses one it can\'t read', ()
   assert.deepEqual(readRoutes(src), [{ method: 'GET', path: '/a', query: [['k', 'V'], ['j', '"x"']] }, { method: 'DELETE', path: '/b/{id}', query: [] }]);
   assert.throws(() => readRoutes('List<Route> ROUTES = list(new Route(METHOD, "/a"));'));
   assert.throws(() => readRoutes('List<Route> ROUTES = list(new Route("GET", "/a", "k"));'));
+});
+
+// R4 (the network review): the paths Chromium has beside the page's requests, closed natively.
+const constant = (src: string, name: string) => {
+  const m = new RegExp(`\\b${name} =\\s*"((?:[^"\\\\]|\\\\.)*)";`).exec(src);
+  assert.ok(m, name);
+  return JSON.parse(`"${m[1]}"`) as string;
+};
+
+test('service workers get no network: their loads blocked, every request refused, our client set after the one the bridge sets', () => {
+  const walls = liveLines(read('shell/PageWalls.java'));
+  assert.match(walls, /ServiceWorkerController workers = ServiceWorkerController\.getInstance\(\);/);
+  for (const line of ['settings.setBlockNetworkLoads(true);', 'settings.setAllowContentAccess(false);', 'settings.setAllowFileAccess(false);',
+    'workers.setServiceWorkerClient(new RefusingServiceWorkers());']) assert.ok(walls.includes(line), line);
+  assert.match(walls, /ServiceWorkerWebSettings settings = workers\.getServiceWorkerWebSettings\(\);/);
+  assert.equal(methodBody(read('shell/RefusingServiceWorkers.java'), 'public WebResourceResponse shouldInterceptRequest(WebResourceRequest request)').trim(),
+    'return WalledClient.refused();');
+  // Capacitor sets its own client while the bridge is built (inside super.onCreate); PageWalls.apply runs after it
+  assert.match(methodBody(capacitor('Bridge.java'), 'private void loadWebView()'), /swController\.setServiceWorkerClient\(/);
+  assert.match(methodBody(capacitor('Bridge.java'), 'private Bridge('), /this\.loadWebView\(\);/);
+});
+
+test('every frame of the app\'s origin loses the peer-connection constructors before its own script runs, or the app does not start', () => {
+  const view = read('PrivateWebView.java');
+  assert.match(methodBody(view, 'public PrivateWebView(Context context, AttributeSet attrs)'), /^\s*super\(context, attrs\);\s*PageWalls\.wallFrames\(this\);\s*$/);
+  const walls = read('shell/PageWalls.java');
+  assert.match(liveLines(walls), /if \(!WebViewFeature\.isFeatureSupported\(WebViewFeature\.DOCUMENT_START_SCRIPT\)\) return false;/);
+  assert.match(liveLines(walls), /WebViewCompat\.addDocumentStartJavaScript\(view, script, Collections\.singleton\(origin\)\);/);
+  // the script removes exactly the page's own list, from the frame it runs in
+  const script = constant(walls, 'FRAME_SCRIPT');
+  const frame: Record<string, unknown> = { fetch: () => {} };
+  for (const name of PAGE_PATHS) Object.defineProperty(frame, name, { value: function Peer() {}, writable: true, configurable: true });
+  new Function('window', script)(frame);
+  for (const name of PAGE_PATHS) assert.equal(name in frame, false, name);
+  assert.equal(typeof frame.fetch, 'function');
+  for (const name of PAGE_PATHS) assert.ok(script.includes(`"${name}"`), name);
+  assert.equal([...script.matchAll(/"(\w+)"/g)].length, PAGE_PATHS.length);
+  // a frame that can't lose them is no reason not to start
+  const stuck: Record<string, unknown> = {};
+  Object.defineProperty(stuck, 'RTCPeerConnection', { value: 1, configurable: false });
+  assert.doesNotThrow(() => new Function('window', script)(stuck));
+});
+
+test('the page can\'t read the app\'s files or content providers through Capacitor\'s local server', () => {
+  const walls = read('shell/PageWalls.java');
+  assert.match(capacitor('Bridge.java'), /CAPACITOR_FILE_START = "\/_capacitor_file_"/);
+  assert.match(capacitor('Bridge.java'), /CAPACITOR_CONTENT_START = "\/_capacitor_content_"/);
+  assert.equal(constant(walls, 'FILE_PATHS'), '/_capacitor_file_');
+  assert.equal(constant(walls, 'CONTENT_PATHS'), '/_capacitor_content_');
+});
+
+test('a DriveSync left behind by a recreated activity stops its thread: no call of the old page runs on, no token stays with it', () => {
+  assert.match(methodBody(read('sync/DriveSync.java'), 'protected void handleOnDestroy()'), /^\s*worker\.shutdownNow\(\);\s*$/);
 });
