@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { consentFlow, flowProblems, keptAccount, pageFlow, type FlowResult } from '../../scripts/android/checks/socketRuns.ts';
+import { readFileSync } from 'node:fs';
+import {
+  consentMarkOf, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, type FlowResult,
+} from '../../scripts/android/checks/socketRuns.ts';
 
 /** A DriveSync behind Capacitor's bridge, held in memory, recording every call; the page's own fetch is refused. */
 function fakePage(over: { authorize?: string; fetchAnswers?: boolean; failOn?: string } = {}) {
@@ -76,18 +79,6 @@ test('a kept account is named in authorize, as the app\'s adapter does; without 
   assert.deepEqual(named, ['someone@example.com', undefined]);
 });
 
-test('the consent step asks with the screen allowed and hands the account back to the script only', async () => {
-  const asked: unknown[] = [];
-  const page = fakePage();
-  const inner = page.context.Capacitor.nativePromise;
-  page.context.Capacitor.nativePromise = async (p: string, m: string, o: Record<string, unknown>) => { asked.push([m, o.interactive]); return inner(p, m, o); };
-  const plain = (v: unknown) => JSON.parse(JSON.stringify(v)) as unknown;   // out of the sandbox's realm
-  const r = plain(await runInNewContext(consentFlow(), page.context));
-  assert.deepEqual(asked, [['dry', undefined], ['authorize', true]]);
-  assert.deepEqual(r, { kind: 'ready', account: 'someone@example.com' });
-  assert.deepEqual(plain(await runInNewContext(consentFlow(), fakePage({ authorize: 'auth' }).context)), { kind: 'auth', account: null });
-});
-
 test('a kept account is read only from exactly { account: string } with nothing odd in it', () => {
   assert.equal(keptAccount('{"account":"someone@example.com"}\n'), 'someone@example.com');
   for (const bad of [undefined, '', 'not json', '{}', '{"account":""}', '{"account":1}', '{"account":"a b"}', '{"account":"a\\"b"}',
@@ -118,4 +109,131 @@ test('a refused authorize, a failed call or an answering fetch is a problem; the
   assert.equal(page.files.size, 0);
   assert.match(flowProblems('dry', failed).join(), /offline/);
   assert.match(flowProblems('dry', await runFlow('dry', fakePage({ fetchAnswers: true }))).join(), /fetch/);
+});
+
+// ---- the consent step across the hand-off: started once, then read over fresh devtools connections ----
+
+/** A page whose authorize waits until the test answers it, as it does while Google's screen is up. */
+function handOffPage() {
+  const calls: unknown[] = [];
+  const listeners: { plugin: string; event: string; cb: (d: unknown) => void }[] = [];
+  let answer: (v: unknown) => void = () => {};
+  let fail: (e: unknown) => void = () => {};
+  const nativePromise = (plugin: string, method: string, o: Record<string, unknown>) => {
+    calls.push([plugin, method, o.interactive ?? o.on]);
+    if (method === 'dry') return Promise.resolve({});
+    return new Promise((resolve, reject) => { answer = resolve; fail = reject; });
+  };
+  const addListener = (plugin: string, event: string, cb: (d: unknown) => void) => { listeners.push({ plugin, event, cb }); return {}; };
+  const clock = { now: 1_000_000 };
+  const context: Record<string, unknown> = { Capacitor: { nativePromise, addListener }, Date: { now: () => clock.now } };
+  const emit = (plugin: string, event: string) => { for (const l of listeners) if (l.plugin === plugin && l.event === event) l.cb({}); };
+  return { calls, context, clock, emit, answer: (v: unknown) => answer(v), fail: (e: unknown) => fail(e) };
+}
+const plainOf = (v: unknown) => JSON.parse(JSON.stringify(v ?? null)) as unknown;
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+test('consentStart answers at once while authorize waits on the screen; consentPoll reads where it stands', async () => {
+  const page = handOffPage();
+  assert.equal(await runInNewContext(consentStart(), page.context), 'started');
+  await tick();
+  assert.deepEqual(page.calls, [['DriveSync', 'dry', false], ['DriveSync', 'authorize', true]]);
+  assert.deepEqual(plainOf(await runInNewContext(consentPoll(), page.context)), { state: 'asking', kind: null, account: null, leftAfter: [] });
+  // a second start while one is asking asks nothing more
+  assert.equal(await runInNewContext(consentStart(), page.context), 'busy');
+  await tick();
+  assert.equal(page.calls.length, 2);
+  page.answer({ kind: 'ready', account: 'someone@example.com' });
+  await tick();
+  assert.deepEqual(plainOf(await runInNewContext(consentPoll(), page.context)), { state: 'done', kind: 'ready', account: 'someone@example.com', leftAfter: [] });
+});
+
+test('consentPoll: a page without the mark (reloaded or recreated) answers null; a refusal and a leave are recorded', async () => {
+  assert.equal(plainOf(await runInNewContext(consentPoll(), handOffPage().context)), null);
+  const page = handOffPage();
+  await runInNewContext(consentStart(), page.context);
+  await tick();
+  page.clock.now += 12_500;
+  page.emit('Shell', 'leave');
+  page.fail(Object.assign(new Error('x'), { code: 'offline' }));
+  await tick();
+  assert.deepEqual(plainOf(await runInNewContext(consentPoll(), page.context)), { state: 'done', kind: 'rejected offline', account: null, leftAfter: [12] });
+  // an account is handed on only with ready
+  const other = handOffPage();
+  await runInNewContext(consentStart(), other.context);
+  await tick();
+  other.answer({ kind: 'auth', account: 'someone@example.com' });
+  await tick();
+  assert.deepEqual(plainOf(await runInNewContext(consentPoll(), other.context)), { state: 'done', kind: 'auth', account: null, leftAfter: [] });
+});
+
+test('earlyLeaves: a leave before the app\'s own 5-minute hand-off limit is a lock caused by the hand-off; one at the limit is the design', () => {
+  assert.deepEqual(earlyLeaves([]), []);
+  assert.deepEqual(earlyLeaves([0, 12, 299]), [0, 12, 299]);
+  assert.deepEqual(earlyLeaves([300, 301]), []);
+  assert.equal(HAND_OFF_LIMIT_S, 300);
+  // the same limit as the app's own LockWatch
+  const java = readFileSync('android/app/src/main/java/app/dailycommit/shell/LockWatch.java', 'utf8');
+  const limit = /HAND_OFF_LIMIT_MS = (\d+) \* (\d+) \* (\d+)L;/.exec(java);
+  assert.ok(limit, 'LockWatch.HAND_OFF_LIMIT_MS is written as a * b * cL');
+  assert.equal(Number(limit[1]) * Number(limit[2]) * Number(limit[3]), HAND_OFF_LIMIT_S * 1000);
+});
+
+test('googleOnTop: only when Google Play services\' activity is the top resumed one', () => {
+  const ours = '  topResumedActivity=ActivityRecord{e6b5ecc u0 app.dailycommit.tests/app.dailycommit.MainActivity} t8}';
+  const google = '  topResumedActivity=ActivityRecord{1a2b3c u0 com.google.android.gms/.auth.api.identity.ui.AuthorizationActivity t8}';
+  assert.equal(googleOnTop(ours), false);
+  assert.equal(googleOnTop(google), true);
+  assert.equal(googleOnTop(''), false);
+  assert.equal(googleOnTop('  mResumedActivity: ActivityRecord{1 u0 com.google.android.gms/.Other t8}\n'), false);
+  assert.equal(googleOnTop('  topResumedActivity=ActivityRecord{1 u0 com.google.android.gmsx/.A t8}'), false);
+});
+
+const ASKING = { state: 'asking', kind: null, account: null, leftAfter: [] } as const;
+
+test('consentMarkOf: only the mark\'s exact shape is taken; anything else counts as no mark', () => {
+  assert.deepEqual(consentMarkOf(ASKING), ASKING);
+  assert.deepEqual(consentMarkOf({ state: 'done', kind: 'ready', account: 'a@example.com', leftAfter: [3, 301] }), { state: 'done', kind: 'ready', account: 'a@example.com', leftAfter: [3, 301] });
+  for (const bad of [null, undefined, 'started', {}, { ...ASKING, state: 'other' }, { ...ASKING, kind: 1 }, { ...ASKING, account: {} },
+    { ...ASKING, leftAfter: [-1] }, { ...ASKING, leftAfter: [0.5] }, { ...ASKING, leftAfter: ['0'] }, { ...ASKING, leftAfter: 0 }]) assert.equal(consentMarkOf(bad), null, JSON.stringify(bad));
+});
+
+test('consentWatch: announces only once the call waits with Google\'s screen on top, then hands back the answer', () => {
+  const w = consentWatch('T1', 0);
+  assert.deepEqual(w.next({ target: 'T1', marker: ASKING, googleOnTop: false }, 1_000), { action: 'wait' });
+  assert.deepEqual(w.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 2_000), { action: 'announce' });
+  assert.deepEqual(w.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 3_000), { action: 'wait' });   // once
+  assert.deepEqual(w.next({ target: 'T1', marker: { state: 'done', kind: 'ready', account: 'a@example.com', leftAfter: [] }, googleOnTop: false }, 4_000),
+    { action: 'done', kind: 'ready', account: 'a@example.com', leftAfter: [] });
+});
+
+test('consentWatch: a page that restarts before Google\'s screen is up is started again; after it, or past the restarts allowed, it fails', () => {
+  assert.equal(consentWatch('T1', 0).next({ target: 'T2', marker: null, googleOnTop: false }, 1_000).action, 'restart');
+  assert.equal(consentWatch('T1', 0).next({ target: 'T1', marker: null, googleOnTop: false }, 1_000).action, 'restart');   // reloaded in place
+  assert.equal(consentWatch('T1', 0, 0).next({ target: 'T2', marker: null, googleOnTop: false }, 1_000).action, 'fail');
+  const after = consentWatch('T1', 0);
+  after.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 1_000);
+  const lost = after.next({ target: 'T2', marker: null, googleOnTop: true }, 2_000);
+  assert.equal(lost.action, 'fail');
+  assert.match((lost as { why: string }).why, /restarted while Google's screen was up/);
+});
+
+test('consentWatch: time limits: 60 s for the screen to come, 5 minutes for the owner, 15 s of an unreachable page', () => {
+  const slow = consentWatch('T1', 0);
+  assert.equal(slow.next({ target: 'T1', marker: ASKING, googleOnTop: false }, 59_000).action, 'wait');
+  assert.match((slow.next({ target: 'T1', marker: ASKING, googleOnTop: false }, 61_000) as { why: string }).why, /did not come up/);
+  const owner = consentWatch('T1', 0);
+  owner.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 10_000);
+  assert.equal(owner.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 309_000).action, 'wait');
+  assert.match((owner.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 311_000) as { why: string }).why, /5 minutes/);
+  // the page briefly out of reach while Google's screen takes over is waited out, but not for ever
+  const gone = consentWatch('T1', 0);
+  assert.equal(gone.next({ target: undefined, marker: undefined, googleOnTop: true }, 1_000).action, 'wait');
+  assert.equal(gone.next({ target: undefined, marker: undefined, googleOnTop: true }, 15_000).action, 'wait');
+  assert.match((gone.next({ target: undefined, marker: undefined, googleOnTop: true }, 16_500) as { why: string }).why, /could not be reached/);
+  // reaching it again starts the count afresh
+  const back = consentWatch('T1', 0);
+  back.next({ target: undefined, marker: undefined, googleOnTop: false }, 1_000);
+  back.next({ target: 'T1', marker: ASKING, googleOnTop: false }, 10_000);
+  assert.equal(back.next({ target: undefined, marker: undefined, googleOnTop: false }, 20_000).action, 'wait');
 });

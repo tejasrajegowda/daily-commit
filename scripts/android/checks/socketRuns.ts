@@ -98,21 +98,124 @@ export function pageFlow(mode: FlowMode, runId: string, account?: string): strin
 }
 
 /**
- * The owner's one consent step: dry off, then authorize with Google's screen allowed. It answers the kind and
- * the account Google gave, which the script keeps in an ignored local file and never prints.
+ * The owner's one consent step, started in the page and not awaited: dry off, then authorize with Google's
+ * screen allowed. The call can wait minutes on that screen, across the app going to the background, so no
+ * devtools connection is held over it; the page keeps where it stands in a mark the script reads with
+ * consentPoll over fresh connections. Answers 'started', or 'busy' when one is already asking. The mark also
+ * counts the shell's leave events: the hand-off must not lock the app.
  */
-export function consentFlow(): string {
-  return `(async () => {
+export function consentStart(): string {
+  return `(() => {
+  const g = globalThis;
+  if (g.__dcConsent && g.__dcConsent.state === 'asking') return 'busy';
+  const t0 = Date.now();
+  const mark = { state: 'asking', kind: null, account: null, leftAfter: [] };
+  g.__dcConsent = mark;
+  try { Capacitor.addListener('Shell', 'leave', () => { mark.leftAfter.push(Math.floor((Date.now() - t0) / 1000)); }); } catch (e) { /* timed only where it can be */ }
   const P = (m, o) => Capacitor.nativePromise('DriveSync', m, o || {});
-  try {
-    await P('dry', { on: false });
-    const a = await P('authorize', { interactive: true, scopes: [${JSON.stringify(SCOPE)}] });
-    const kind = String((a && a.kind) || 'nothing');
-    return { kind, account: kind === 'ready' && typeof a.account === 'string' ? a.account : null };
-  } catch (e) {
-    return { kind: e && e.code ? 'rejected ' + e.code : 'threw', account: null };
-  }
+  (async () => {
+    try {
+      await P('dry', { on: false });
+      const a = await P('authorize', { interactive: true, scopes: [${JSON.stringify(SCOPE)}] });
+      mark.kind = String((a && a.kind) || 'nothing');
+      mark.account = mark.kind === 'ready' && typeof a.account === 'string' ? a.account : null;
+    } catch (e) {
+      mark.kind = e && e.code ? 'rejected ' + e.code : 'threw';
+    }
+    mark.state = 'done';
+  })();
+  return 'started';
 })()`;
+}
+
+/** Reads the consent mark: a plain copy, or null in a page that has none (reloaded, or a new one). */
+export function consentPoll(): string {
+  return `(() => {
+  const m = globalThis.__dcConsent;
+  return m ? { state: m.state, kind: m.kind, account: m.account, leftAfter: m.leftAfter.slice() } : null;
+})()`;
+}
+
+export interface ConsentMark {
+  readonly state: 'asking' | 'done';
+  readonly kind: string | null;
+  readonly account: string | null;
+  /** Whole seconds after the call started at which the shell sent a leave (the app locked). */
+  readonly leftAfter: readonly number[];
+}
+
+/** One look at the emulator: the page's devtools target and mark (both undefined when it can't be reached). */
+export interface ConsentTick {
+  readonly target: string | undefined;
+  readonly marker: ConsentMark | null | undefined;
+  readonly googleOnTop: boolean;
+}
+
+export type ConsentAction =
+  | { readonly action: 'wait' }
+  | { readonly action: 'announce' }
+  | { readonly action: 'restart'; readonly why: string }
+  | { readonly action: 'done'; readonly kind: string; readonly account: string | null; readonly leftAfter: readonly number[] }
+  | { readonly action: 'fail'; readonly why: string };
+
+/** Whether Google Play services' activity (the consent screen) is the top resumed one, from `dumpsys activity activities`. */
+export function googleOnTop(dumpsys: string): boolean {
+  return /topResumedActivity=ActivityRecord\{\S+ u\d+ com\.google\.android\.gms\//.test(dumpsys);
+}
+
+/** The app's own limit on a hand-off (LockWatch.HAND_OFF_LIMIT_MS): past it the app locks by design. */
+export const HAND_OFF_LIMIT_S = 300;
+
+/**
+ * The leaves that came before the hand-off limit. The hand-off begins after the call starts, so a leave from
+ * the limit's timer always comes at HAND_OFF_LIMIT_S or later; anything earlier is the hand-off locking the app.
+ */
+export function earlyLeaves(leftAfter: readonly number[]): number[] {
+  return leftAfter.filter(s => s < HAND_OFF_LIMIT_S);
+}
+
+export const CONSENT_SCREEN_MS = 60_000;
+export const CONSENT_OWNER_MS = 300_000;
+export const CONSENT_UNREACHABLE_MS = 15_000;
+
+/**
+ * What the consent step does next, one look at a time. The step started on the page `startedOn` at `startedAt`.
+ * A page that is replaced (a new target) or reloaded (no mark) before Google's screen came up is started again,
+ * `restartsLeft` times at most: right after boot Android can still be applying its overlays, and that
+ * configuration change recreates the activity and its web view. Once the owner has been told the screen is up,
+ * a restart would lose their answer, so it fails with the reason instead.
+ */
+export function consentWatch(startedOn: string, startedAt: number, restartsLeft = 2) {
+  let announcedAt: number | undefined;
+  let unreachableSince: number | undefined;
+  return {
+    next(t: ConsentTick, now: number): ConsentAction {
+      if (t.target === undefined || t.marker === undefined) {
+        unreachableSince ??= now;
+        return now - unreachableSince > CONSENT_UNREACHABLE_MS
+          ? { action: 'fail', why: `the app's page could not be reached for ${CONSENT_UNREACHABLE_MS / 1000} s` }
+          : { action: 'wait' };
+      }
+      unreachableSince = undefined;
+      if (t.target !== startedOn || t.marker === null) {
+        if (announcedAt !== undefined) return { action: 'fail', why: 'the app\'s page restarted while Google\'s screen was up; run the consent step again' };
+        if (restartsLeft <= 0) return { action: 'fail', why: 'the app\'s page kept restarting before Google\'s screen came up' };
+        return { action: 'restart', why: t.target !== startedOn ? 'the app\'s page was replaced' : 'the app\'s page reloaded' };
+      }
+      const m = t.marker;
+      if (m.state === 'done') return { action: 'done', kind: m.kind ?? 'nothing', account: m.account, leftAfter: m.leftAfter };
+      if (announcedAt === undefined) {
+        if (t.googleOnTop) {
+          announcedAt = now;
+          return { action: 'announce' };
+        }
+        return now - startedAt > CONSENT_SCREEN_MS
+          ? { action: 'fail', why: `Google's screen did not come up within ${CONSENT_SCREEN_MS / 1000} s` }
+          : { action: 'wait' };
+      }
+      return now - announcedAt > CONSENT_OWNER_MS ? { action: 'fail', why: 'no answer on Google\'s screen within 5 minutes' } : { action: 'wait' };
+    },
+  };
 }
 
 /** Where the consent step keeps the account Google gave (ignored; read only by run c, never printed). */
@@ -155,18 +258,27 @@ function appPid(): string {
 
 /** One Runtime.evaluate in the app's page over its devtools socket; the value it returns (by value). */
 export async function evaluate(expression: string, timeoutMs: number): Promise<unknown> {
+  return (await pageCall(expression, timeoutMs)).value;
+}
+
+/**
+ * The same, over a connection of its own, also answering which devtools target (page) answered: a new target
+ * means the web view was made again (the activity recreated), which no reply on an old connection can tell.
+ */
+export async function pageCall(expression: string, timeoutMs: number): Promise<{ readonly target: string; readonly value: unknown }> {
   const pid = appPid();
   if (pid === '') throw new Error('the app is not running');
   const fwd = adbOnTestPhone(['forward', `tcp:${DEVTOOLS_PORT}`, `localabstract:webview_devtools_remote_${pid}`], 20_000);
   if (fwd.code !== 0) throw new Error('the devtools socket could not be forwarded');
   try {
     const listed = await fetch(`http://127.0.0.1:${DEVTOOLS_PORT}/json/list`, { signal: AbortSignal.timeout(5_000) });
-    const pages = (await listed.json()) as { type?: string; url?: string; webSocketDebuggerUrl?: string }[];
+    const pages = (await listed.json()) as { id?: string; type?: string; url?: string; webSocketDebuggerUrl?: string }[];
     const page = pages.find(p => p.type === 'page' && (p.url ?? '').startsWith('https://localhost'));
     if (page?.webSocketDebuggerUrl === undefined) throw new Error('the app\'s page is not offered by devtools (a userdebug image is needed)');
+    const target = page.id ?? page.webSocketDebuggerUrl;
     const ws = new WebSocket(page.webSocketDebuggerUrl);
     try {
-      return await new Promise<unknown>((resolve, reject) => {
+      const value = await new Promise<unknown>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('the page did not answer in time')), timeoutMs);
         ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('the devtools connection failed')); });
         ws.addEventListener('open', () => {
@@ -180,6 +292,7 @@ export async function evaluate(expression: string, timeoutMs: number): Promise<u
           else resolve(msg.result?.result?.value);
         });
       });
+      return { target, value };
     } finally {
       ws.close();
     }
@@ -350,6 +463,74 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
   return failed ? (ownerNeeded ? 3 : 1) : 0;
 }
 
+/** The consent mark as consentPoll returned it, or null for no mark or anything not of its shape. */
+export function consentMarkOf(v: unknown): ConsentMark | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const m = v as Record<string, unknown>;
+  if (m.state !== 'asking' && m.state !== 'done') return null;
+  if (!(m.kind === null || typeof m.kind === 'string') || !(m.account === null || typeof m.account === 'string')) return null;
+  if (!Array.isArray(m.leftAfter) || !m.leftAfter.every(n => typeof n === 'number' && Number.isInteger(n) && n >= 0)) return null;
+  return { state: m.state, kind: m.kind, account: m.account, leftAfter: m.leftAfter as number[] };
+}
+
+/** Prints when the app left during the step; false when it left before the hand-off limit. */
+function leaveReport(leftAfter: readonly number[]): boolean {
+  const early = earlyLeaves(leftAfter);
+  const late = leftAfter.length - early.length;
+  if (early.length > 0) {
+    console.log(`consent: FAIL the app left (locked) during the hand-off, ${early.join(', ')} s after it asked`);
+    return false;
+  }
+  console.log(late > 0
+    ? `consent: the app stayed open through the hand-off; it locked only at the ${HAND_OFF_LIMIT_S / 60}-minute hand-off limit, as designed`
+    : 'consent: the app stayed open through the hand-off (no leave)');
+  return true;
+}
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/**
+ * Starts the consent call in a freshly launched app and follows it, one fresh devtools connection per look
+ * (every second), until Google's screen is answered, a limit passes, or the page restarts. The owner is told
+ * the screen is up only once the call is waiting on it with Google's activity on top.
+ */
+async function followConsent(): Promise<Extract<ConsentAction, { action: 'done' | 'fail' }>> {
+  let restartsLeft = 2;
+  for (;;) {
+    await launchFresh();
+    const started = await pageCall(consentStart(), 10_000);
+    if (started.value !== 'started') return { action: 'fail', why: `the consent call could not be started (${String(started.value)})` };
+    console.log('consent: the app asked Google; waiting for Google\'s screen on the emulator window');
+    const watch = consentWatch(started.target, Date.now(), restartsLeft);
+    for (;;) {
+      await sleep(1_000);
+      let target: string | undefined;
+      let marker: ConsentMark | null | undefined;
+      try {
+        const r = await pageCall(consentPoll(), 10_000);
+        target = r.target;
+        marker = consentMarkOf(r.value);
+      } catch {
+        // the page is out of reach for now (being made again, or the forward changing hands); the watch counts it
+      }
+      const top = googleOnTop(sh('dumpsys activity activities | grep topResumedActivity', 20_000));
+      const next = watch.next({ target, marker, googleOnTop: top }, Date.now());
+      if (next.action === 'wait') continue;
+      if (next.action === 'announce') {
+        console.log('consent: Google\'s screen is on the emulator window now: choose the Google account and allow (5 minutes at most)');
+        continue;
+      }
+      if (next.action === 'restart') {
+        restartsLeft -= 1;
+        console.log(`consent: ${next.why} before Google's screen came up; starting again`);
+        break;
+      }
+      if (next.action === 'fail' && marker) leaveReport(marker.leftAfter);
+      return next;
+    }
+  }
+}
+
 /**
  * sockets --consent: the owner's one step. The emulator starts with its window shown, the tests app opens and
  * asks Google with the screen allowed; the owner chooses the Google account and allows (5 minutes at most).
@@ -364,19 +545,22 @@ async function consentStep(): Promise<number> {
     adbOnTestPhone(['root'], 60_000);
     adbOnTestPhone(['wait-for-device'], 120_000);
     if (uidNow() === undefined) throw new Error('the tests app is not installed on the emulator; run the socket checks once first');
-    await launchFresh();
-    console.log('consent: Google\'s screen is on the emulator window now: choose the Google account and allow (5 minutes at most)');
-    const v = (await evaluate(consentFlow(), 300_000)) as { kind?: unknown; account?: unknown } | undefined;
-    const kind = typeof v?.kind === 'string' ? v.kind : 'nothing';
-    const account = typeof v?.account === 'string' ? keptAccount(JSON.stringify({ account: v.account })) : undefined;
-    if (kind === 'ready' && account !== undefined) {
+    // Right after boot the system is still sending its boot broadcasts and applying overlays; an overlay change
+    // recreates every activity. Wait for the broadcast queues to go idle first (the watch still restarts a page
+    // that is replaced before Google's screen is up).
+    sh('am wait-for-broadcast-idle', 180_000);
+    const r = await followConsent();
+    if (r.action === 'fail') throw new Error(r.why);
+    const account = r.account === null ? undefined : keptAccount(JSON.stringify({ account: r.account }));
+    if (r.kind === 'ready' && account !== undefined) {
       mkdirSync(join('.local', 'android'), { recursive: true });
       writeFileSync(ACCOUNT_FILE, `${JSON.stringify({ account })}\n`, { mode: 0o600 });
       console.log('consent: ready; the account Google gave is kept for run c (not shown)');
       code = 0;
     } else {
-      console.log(`consent: authorize answered ${kind}${kind === 'ready' ? ', with no account to keep' : ''}`);
+      console.log(`consent: authorize answered ${r.kind}${r.kind === 'ready' ? ', with no account to keep' : ''}`);
     }
+    if (!leaveReport(r.leftAfter)) code = 1;
   } catch (err) {
     console.log(`consent: FAIL (${err instanceof Error ? err.message : 'failed'})`);
   } finally {
