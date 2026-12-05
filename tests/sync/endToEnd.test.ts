@@ -6,9 +6,13 @@ import type { RecordDb } from '../../src/record/db.ts';
 import { exportBackup } from '../../src/record/backup/export.ts';
 import { restore } from '../../src/record/backup/restore.ts';
 import { firstRun } from '../../src/record/ops/firstRun.ts';
-import { createHabit } from '../../src/record/ops/habits.ts';
+import { createHabit, editHabit } from '../../src/record/ops/habits.ts';
+import { closeDay, reopenDay } from '../../src/record/ops/days.ts';
+import { openLine } from '../../src/record/changes.ts';
+import { openRegister, readRegister } from '../../src/record/registers.ts';
+import { FIRST } from '../../src/sync/merge/rules.ts';
 import { openSession } from '../../src/record/ops/session.ts';
-import { keepJoin, NOT_LOCKED, readDeviceId, readSetup, syncStore } from '../../src/record/ops/sync.ts';
+import { keepJoin, NOT_LOCKED, readDeviceId, readSetup, syncStore, vouchBaseline } from '../../src/record/ops/sync.ts';
 import { vaultRows } from '../../src/record/ops/vault.ts';
 import { saveEntry, sweepTrash, trashEntry, TRASH_MS } from '../../src/record/ops/words.ts';
 import { uuidv7 } from '../../src/record/ids.ts';
@@ -24,7 +28,7 @@ import { encodeDataCopy, openDataCopy } from '../../src/vault/dataCopy.ts';
 import { createVault, importMaster, openKeys } from '../../src/vault/keys.ts';
 import { systemRandom } from '../../src/vault/random.ts';
 import { sessionCiphers, withRawMasterKey } from '../../src/vault/vault.ts';
-import { freshDb } from '../record/helpers.ts';
+import { fillRecord, freshDb } from '../record/helpers.ts';
 import { memoryFiles } from '../record/memoryFiles.ts';
 import { SETTINGS, testClock } from '../record/fixtures.ts';
 import { guarded, guardedBackup } from '../record/txGuard.ts';
@@ -595,6 +599,152 @@ test('a restore of a backup made before sync was on, onto a synced device: the f
   assert.deepEqual(habits(d), ['h-before-sync', 'h-synced']);
   assert.equal(d.sync.view().status, 'in-step');
   await close(d);
+});
+
+// ---- a restore of a backup made before sync was ever on, then sync turned on (design §5.7) ----
+
+/**
+ * A record made on device A and backed up before sync was ever on, restored on device R: R is a new writer, and every
+ * line the record holds is A's, a device with no certificate in the vault. R is left open, sync off.
+ */
+async function restoredBeforeSync(w: World, fill: (a: Dev) => Promise<void>): Promise<Dev> {
+  const a = w.device('A');
+  const made = await createVault(PASSPHRASE, systemRandom, w.clock.now());
+  const { cipher, backup } = sessionCiphers(made.keys);
+  assert.equal((await firstRun(a.core, { cipher: guarded(cipher), backup: guardedBackup(backup), vault: made.vault, wrappers: made.wrappers, settings: SETTINGS })).kind, 'Saved');
+  await fill(a);
+  const exported = await exportBackup(a.core, { appVersion: '0.1.0-test' });
+  if (exported.kind !== 'Saved') throw new Error(`export: ${exported.kind}`);
+  await a.core.lock();
+  const r = w.device('R');
+  assert.deepEqual(await restore(r.core, { file: exported.value.bytes, secret: PASS, backupCipher: backupCipher() }), { kind: 'Restored' });
+  const raw = await withRawMasterKey((await vaultRows(r.core))!, PASS, async m => m.slice());
+  if (raw.kind !== 'Done') throw new Error(`open M: ${raw.kind}`);
+  r.secret = raw.value;
+  await open(r);
+  assert.notEqual(await deviceId(r), await deviceId(a), 'the restore made a new writer');
+  return r;
+}
+
+/** A passphrase join from the folder alone, opened. */
+async function joinByPassphrase(w: World, name: string): Promise<Dev> {
+  const d = w.device(name);
+  const joined = await passphraseJoin(folderView(w.drive), PASS, systemRandom, { newDeviceId: () => uuidv7(w.clock.now()) });
+  assert.equal(joined.kind, 'Saved');
+  if (joined.kind !== 'Saved') throw new Error('join');
+  assert.equal((await finishJoin(await joinDeps(d.core, w.drive, enrolInto(d)), joined.value)).kind, 'Joined');
+  await open(d);
+  return d;
+}
+
+/** What a device opens to, less the raw lines the count reads (a restored device keeps its old writer's lines to itself). */
+const shown = (d: Dev) => ({ ...d.core.session!.model, countLog: undefined });
+
+/** Baseline lines in the log written by `device`. */
+async function baselinesBy(d: Dev, device: string): Promise<number> {
+  let n = 0;
+  for (const row of await d.db.changes.toArray()) {
+    const line = await openLine(d.core.session!.cipher, row);
+    if (line.kind === 'baseline' && line.device === device) n++;
+  }
+  return n;
+}
+
+test('a record restored from a backup made before sync was ever on: turned on, a passphrase joiner gets every habit, day, page and review', async () => {
+  const w = world();
+  const r = await restoredBeforeSync(w, async a => {
+    await fillRecord(a.core, w.clock);
+    await habit(w, a, 'h-old');
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await closeDay(a.core, { date: '2026-01-06' })).kind, 'Saved');
+      assert.equal((await reopenDay(a.core, { date: '2026-01-06' })).kind, 'Saved');
+    }
+  });
+  // the new writer changes a row the old one started, before sync is on
+  w.clock.advance(60_000);
+  assert.equal((await editHabit(r.core, { id: 'h-old', name: 'CANARY-TEST renamed' })).kind, 'Saved');
+  assert.equal((await r.sync.turnOn(PASS)).kind, 'On');
+  await r.sync.settled();
+  assert.equal(r.sync.view().status, 'in-step');
+  await close(r);
+
+  const e = await joinByPassphrase(w, 'E');
+  assert.equal(e.sync.view().status, 'in-step');
+  await open(r);
+  assert.deepEqual(habits(e), ['h-old', 'h-walk']);
+  assert.equal(e.core.session!.model.habits.get('h-old')?.name, 'CANARY-TEST renamed');
+  assert.deepEqual([...e.core.session!.model.entries.keys()], ['e-page']);
+  assert.equal(r.core.session!.model.days.get('2026-01-06')?.reopenedCount, 2, 'the restored device counts each reopening once');
+  assert.equal(e.core.session!.model.days.get('2026-01-06')?.reopenedCount, 2);
+  assert.deepEqual(shown(e), shown(r), 'the joiner opens to the restored record');
+  // and it goes on syncing both ways
+  await habit(w, e, 'h-e');
+  await close(e);
+  await close(r);
+  await open(r);
+  assert.ok(habits(r).includes('h-e'));
+  await close(r);
+});
+
+test('a large record restored from before sync goes up in several segments and reaches a joiner whole', async () => {
+  const w = world();
+  // as the emulator's large seed (scripts/android/checks/seed.ts): 150 pages of 20 KiB of hex, which compresses only
+  // about 2:1 (some 1.75 MB), more than one segment holds
+  const PAGES = 150;
+  const body = (i: number) => `CANARY-BULK-${i} ${Array.from(systemRandom(10_240), b => b.toString(16).padStart(2, '0')).join('')}`;
+  const bodies = new Map<string, string>();
+  const r = await restoredBeforeSync(w, async a => {
+    for (let i = 0; i < PAGES; i++) {
+      w.clock.advance(1_000);
+      const id = `e-bulk-${i}`;
+      bodies.set(id, body(i));
+      assert.equal((await saveEntry(a.core, { id, body: bodies.get(id)! })).kind, 'Saved');
+    }
+  });
+  assert.equal((await r.sync.turnOn(PASS)).kind, 'On');
+  await r.sync.settled();
+  assert.equal(r.sync.view().status, 'in-step');
+  await close(r);
+  assert.ok(files(w, 'seg').length >= 2, `the pages went up in ${files(w, 'seg').length} segment(s)`);
+
+  const e = await joinByPassphrase(w, 'E');
+  const entries = e.core.session!.model.entries;
+  assert.equal(entries.size, PAGES, 'every page reached the joiner');
+  for (const [id, text] of bodies) assert.equal(entries.get(id)?.body, text, `${id} whole`);
+  await close(e);
+});
+
+test('the baseline for an old writer\'s rows is written once: again, and at a turn-on after it, it writes nothing more', async () => {
+  const w = world();
+  const r = await restoredBeforeSync(w, async a => {
+    await habit(w, a, 'h-1');
+    await habit(w, a, 'h-2');
+  });
+  const me = await deviceId(r);
+  const once = await vouchBaseline(r.core);
+  assert.equal(once.kind, 'Saved');
+  assert.ok(once.kind === 'Saved' && once.value > 0, 'the old writer\'s rows get this device\'s baseline');
+  const lines = await lineIds(r);
+  const ours = await baselinesBy(r, me);
+  // the baseline replaces the old writer's versions here: each register it touches holds the baseline's alone, so a
+  // later change made elsewhere over it leaves nothing of the old writer showing on this device only (when the row was
+  // first logged is no such register: the lowest stamp keeps it, never a base)
+  const held = await openRegister(r.core.session!.cipher, (await readRegister(r.db, 'habits|h-1'))!);
+  const regs = Object.entries(held.r!.fields).filter(([name]) => name !== FIRST).map(([, reg]) => reg);
+  assert.ok(regs.length > 0);
+  for (const reg of regs) assert.deepEqual(reg.heads.map(h => h.device), [me], 'one head: the baseline of this device');
+  assert.deepEqual(await vouchBaseline(r.core), { kind: 'Saved', value: 0 }, 'a second run writes nothing');
+  assert.equal((await r.sync.turnOn(PASS)).kind, 'On');
+  await r.sync.settled();
+  assert.deepEqual(await lineIds(r), lines, 'turning on wrote no line');
+  assert.equal(await baselinesBy(r, me), ours);
+  await close(r);
+
+  // a record never restored: every line is this device's own, so nothing is written
+  const n = await first(world(), 'N');
+  await open(n);
+  assert.deepEqual(await vouchBaseline(n.core), { kind: 'Saved', value: 0 });
+  await close(n);
 });
 
 // ---- a wipe ----

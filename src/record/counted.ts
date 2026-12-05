@@ -149,18 +149,24 @@ export function countWrites(lines: readonly StoredLine[]): CountWrite[] {
 }
 
 /**
- * How many times each day was reopened, from its lines: one for each line that raised the count, on any device,
- * plus the count a baseline line found stored. Only days some line says anything about the count for.
+ * How many times each day was reopened, from its lines, read in their order (clock, then device): one for each line
+ * that raised the count, on any device. A baseline line holds the count stored when it was written, every reopening
+ * ordered before it included, so the count is at least that from there on: a row's first baseline (written before
+ * the log knew the row) and the baseline a device writes for an old writer's rows at the first turn-on (whose lines
+ * stay on that device, design §5.7) both count each reopening once. Only days some line says anything about the count for.
  */
 export function reopenCounts(lines: readonly ChangeLine[]): Map<LocalDate, number> {
   const out = new Map<LocalDate, number>();
-  for (const line of lines) {
-    if (line.table !== 'days' || line.ref === undefined) continue;
-    const change = line.field_changes?.reopened_count;
-    if (change === undefined) continue;
-    const date = keyOf(line.ref);
+  const about = lines.filter(l => l.table === 'days' && l.ref !== undefined && l.field_changes?.reopened_count !== undefined);
+  const order = (a: ChangeLine, b: ChangeLine): number => {
+    const x = atOf(a), y = atOf(b);
+    return x[0] - y[0] || x[1] - y[1] || (a.device < b.device ? -1 : a.device > b.device ? 1 : 0);
+  };
+  for (const line of [...about].sort(order)) {
+    const change = line.field_changes!.reopened_count!;
+    const date = keyOf(line.ref!);
     const now = out.get(date) ?? 0;
-    if (line.kind === 'baseline') out.set(date, now + (typeof change.new === 'number' ? change.new : 0));
+    if (line.kind === 'baseline') out.set(date, Math.max(now, typeof change.new === 'number' ? change.new : 0));
     else out.set(date, now + (typeof change.new === 'number' && change.new > (typeof change.old === 'number' ? change.old : 0) ? 1 : 0));
   }
   return out;

@@ -144,10 +144,12 @@ test('pkcs8Probe: the tail in place but a public half that differs from the key\
   assert.deepEqual(JSON.parse(JSON.stringify(r)), { ecdsa: false, ecdh: false });
 });
 
-test('bulkUploadProblem: the large record must go up as at least two more files than the small one, whatever the status', () => {
+test('bulkUploadProblem: the large record must go up as more files than the small one (its pages need a second segment), whatever the status', () => {
   assert.equal(bulkUploadProblem(4, 9), undefined);
   assert.equal(bulkUploadProblem(4, 6), undefined);
+  // 150 pages of 20 KiB of hex compress to about 1.75 MB: two segments, one more file than the small record's one
+  assert.equal(bulkUploadProblem(4, 5), undefined);
   assert.match(bulkUploadProblem(4, 4) ?? '', /did not reach Drive/, 'the 5 Dec dry run: 4 files for both');
-  assert.match(bulkUploadProblem(4, 5) ?? '', /did not reach Drive/);
+  assert.match(bulkUploadProblem(4, 3) ?? '', /did not reach Drive/);
   assert.match(bulkUploadProblem(4, 'Off') ?? '', /could not be counted/);
 });

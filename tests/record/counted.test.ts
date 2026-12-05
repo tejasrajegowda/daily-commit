@@ -214,3 +214,21 @@ test('reopen count: two devices that each reopened the day once make 2, whatever
   const baseline: ChangeLine = { v: 1, kind: 'baseline', ref: 'days|2026-01-05', table: 'days', changed_at: 1, device: 'phone', field_changes: { reopened_count: { new: 3 } } };
   assert.equal(reopenCounts([baseline, line('phone', 10)]).get('2026-01-05'), 4);
 });
+
+test('reopen count: a baseline written after reopenings it saw holds them, so they are not counted twice', () => {
+  const raise = (device: string, at: { t: number } | { hlc: [number, number] }): ChangeLine => ({
+    ...('t' in at ? { v: 1 as const, changed_at: at.t } : { v: 2 as const, changed_at: at.hlc[0], hlc: at.hlc }),
+    kind: 'update', ref: 'days|2026-01-05', table: 'days', device, field_changes: { closed_at: { old: 5 }, reopened_count: { old: 0, new: 1 } },
+  });
+  // an old writer reopened the day twice; a new writer's baseline, written after both, holds the 2; then one more reopening
+  const old = [raise('old', { t: 10 }), raise('old', { t: 20 })];
+  const baseline: ChangeLine = {
+    v: 2, kind: 'baseline', ref: 'days|2026-01-05', table: 'days', changed_at: 30, hlc: [30, 0], device: 'new',
+    field_changes: { reopened_count: { new: 2 } },
+  };
+  const later = raise('new', { hlc: [40, 0] });
+  assert.equal(reopenCounts([...old, baseline]).get('2026-01-05'), 2, 'the device holding every line');
+  assert.equal(reopenCounts([baseline]).get('2026-01-05'), 2, 'a device holding only the baseline');
+  assert.equal(reopenCounts([later, baseline, ...old]).get('2026-01-05'), 3, 'whatever order the lines come in');
+  assert.equal(reopenCounts([baseline, later]).get('2026-01-05'), 3);
+});

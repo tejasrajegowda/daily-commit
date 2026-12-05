@@ -161,13 +161,15 @@ export function pkcs8Verdict(v: unknown): { readonly problems: string[]; readonl
 }
 
 /**
- * The large record must go up as more files than the small one: at least two more (its pages fill segments of their
- * own). As many or fewer means its pages never reached Drive, whatever the status says (found 5 Dec 2026: a record
- * restored from a backup made before sync was on uploads none of its restored lines, and still says in step).
+ * The large record must go up as more files than the small one: its pages need a second segment (150 pages of 20 KiB
+ * of hex compress to about 1.75 MB, past one segment's 1 MiB), and every other file of a vault (manifest, certificate,
+ * vault file) is one each. As many or fewer means its pages never reached Drive, whatever the status says (found 5 Dec
+ * 2026: a record restored from a backup made before sync was on uploaded none of its restored lines, and still said
+ * in step). The folder holds only the large record's files when it is counted: the small one's go before its first run.
  */
 export function bulkUploadProblem(small: number, large: number | string): string | undefined {
   if (typeof large !== 'number') return `the large record's files could not be counted (${large})`;
-  return large >= small + 2 ? undefined : `the large record went up as ${large} file(s) against ${small} for the small one: its pages did not reach Drive`;
+  return large >= small + 1 ? undefined : `the large record went up as ${large} file(s) against ${small} for the small one: its pages did not reach Drive`;
 }
 
 // ---- what the check prints ----
@@ -479,6 +481,11 @@ export async function runSyncCheck(rest: readonly string[]): Promise<number> {
     let bulkPass = '';
     let finishedBeforeLock = false;
     await step('large first upload: lock during it', async () => {
+      // the small record's files go first, so the count after the large upload is the large record's alone (on the
+      // tests Drive they would otherwise stay beside it; in the dry run the stand-in folder goes with the app's data)
+      const cleared = await deleteAll();
+      if (typeof cleared === 'string') return [`the small record's files could not be deleted first (${cleared})`];
+      say(`  the small record's ${cleared} file(s) deleted first`);
       await firstRun(BULK_NAME, args.bulk);
       bulkPass = made!.passphrase;
       say(`  another invented vault with ${args.bulk} extra page(s) of ${BULK_BYTES} characters`);

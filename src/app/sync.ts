@@ -1,5 +1,5 @@
 import type { RecordCore } from '../record/core.ts';
-import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readSync, readVaultRow, syncStore, vaultOrigin, writeSync } from '../record/ops/sync.ts';
+import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readSync, readVaultRow, syncStore, vaultOrigin, vouchBaseline, writeSync } from '../record/ops/sync.ts';
 import { INSPECTED_NOTICE } from './syncWords.ts';
 import { tick } from '../sync/merge/hlc.ts';
 import { Approver, type MasterDoor } from '../sync/keys/joinFlow.ts';
@@ -130,6 +130,7 @@ export function turnOnDeps(core: RecordCore, drive: DriveTransport, random: Rand
     ...(signal !== undefined ? { signal } : {}),
     rows: () => vaultRows(core),
     origin: () => vaultOrigin(core),
+    vouch: () => vouchBaseline(core),
     keep: rows => keepTurnOn(core, rows),
   };
 }

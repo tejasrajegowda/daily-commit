@@ -25,6 +25,8 @@ import { driveErrorOf, type DriveError, type DriveTransport } from './transport.
 //    and nothing is made, here or in Drive;
 // 2. the folder is listed BEFORE anything is made: files of this vault (its tag) from another device mean this device
 //    must join instead (§3.4), and nothing is made; files of another vault are none of this one's and are left alone;
+// 2b. with no file of this vault in the folder, every row no line of this device starts gets this device's baseline
+//    (record/ops/sync.ts vouchBaseline): a restored record's old writer has no certificate, so its lines never travel;
 // 3. the passphrase (or the recovery code) opens M once: S and VK are made (enableSync's row), the device makes its
 //    name id and key pairs, seals the key pairs under M, and VK signs its certificate. All of it is kept in one write,
 //    with a fresh reading of when the copies of M changed;
@@ -43,6 +45,11 @@ export interface TurnOnDeps {
   readonly rows: () => Promise<VaultRowsIn | undefined>;
   /** the device the vault's version-1 lines carry (record/ops/sync.ts vaultOrigin) */
   readonly origin: () => Promise<string>;
+  /**
+   * the first turn-on's baseline for rows no line of this device starts (record/ops/sync.ts vouchBaseline): an old
+   * writer's lines never travel, so this device's baseline carries their rows (design §5.7). Returns the lines written.
+   */
+  readonly vouch: () => Promise<Result<number>>;
   /** keeps sync turned on, in one write (record/ops/sync.ts keepTurnOn): returns when the copies of M changed */
   readonly keep: (rows: TurnOnRows) => Promise<Result<Hlc>>;
   /** this device's id: its certificate and its manifest name it, and its own lines carry it */
@@ -114,6 +121,11 @@ export async function turnOn(deps: TurnOnDeps, secret: Secret): Promise<TurnOnRe
       return { kind: 'NotOn', reason: kind };
     }
     if (listed.some(f => parseName(f.name)?.tag === tag)) return { kind: 'JoinInstead', reason: JOIN_INSTEAD };
+    // no file of this vault: no device holds a certificate in it, so rows only an old writer's lines carry get this
+    // device's baseline first, before anything is kept; a run cut off here does it again (writing nothing twice)
+    const vouched = await deps.vouch();
+    if (vouched.kind === 'Sealed') return { kind: 'Invalid', reason: 'the record is sealed' };
+    if (vouched.kind !== 'Saved') return vouched;
     const origin = await deps.origin();
     const made = await withRawMasterKey(rows, secret, async raw => {
       const held = await importMaster(raw.slice());

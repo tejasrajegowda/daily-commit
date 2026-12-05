@@ -9,10 +9,14 @@ import type { SegmentKind } from '../../sync/format/segment.ts';
 import type { SkeyInfo } from '../../sync/format/skey.ts';
 import { LineError, stampOf } from '../../sync/merge/lineV2.ts';
 import type { ApplyOptions, ApplyOutcome } from '../apply.ts';
-import { LOG_BASELINE, openLine, runBaseline, WIPE_MARK } from '../changes.ts';
+import Dexie from 'dexie';
+import { baseFor, EMPTY as NO_HEADS } from '../../sync/merge/register.ts';
+import { BASELINE_BATCH, liveRows, LOG_BASELINE, openLine, refOf, runBaseline, WIPE_MARK, writeBaselines } from '../changes.ts';
+import { plainOf } from '../payload.ts';
+import { registerWork } from '../registers.ts';
 import type { Put, RecordCore } from '../core.ts';
 import type { RecordDb } from '../db.ts';
-import { invalid, saved, type Result } from '../results.ts';
+import { invalid, locked, saved, type Result } from '../results.ts';
 import { REFUSED_AFTER_UPDATE, waitingCount } from '../waiting.ts';
 import type { ChangeRow, DeviceRow } from '../rows.ts';
 
@@ -1023,6 +1027,76 @@ export function keepVaultRow(core: RecordCore, next: StoredVault, from: number):
 export async function logReady(core: RecordCore): Promise<boolean> {
   if (core.session) await runBaseline(core);
   return (await core.db.device.get(LOG_BASELINE))?.value === 'done';
+}
+
+/** Kinds of line that start a row's life (create, baseline, recreate): what a device vouches for a row with. */
+const STARTS: ReadonlySet<string> = new Set(['create', 'baseline', 'recreate']);
+
+/** Whether a line under `ref` starts the row's life and was written by `device` (a line that won't open says no). */
+async function startedBy(core: RecordCore, ref: string, device: string): Promise<boolean> {
+  const session = core.session;
+  if (!session) return false;
+  for (const row of await core.db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).toArray()) {
+    const { seq: _seq, ...line } = row;
+    try {
+      const opened = await openLine(session.cipher, line);
+      if (opened.device === device && STARTS.has(opened.kind)) return true;
+    } catch {
+      // a line that won't open vouches for nothing
+    }
+  }
+  return false;
+}
+
+/**
+ * The first turn-on's baseline for an old writer's rows (design §5.7; the 6.1 large-upload ruling, 5 Dec). A device
+ * uploads only its own lines, and only a certified device vouches for lines (§3.6, R2-5), so lines a record holds from
+ * a writer with no certificate in the vault (the device a backup came from, when it never synced; this device itself
+ * before a restore made it a new writer) would never reach Drive: a record restored from a backup made before sync
+ * was on would go up empty. At the first turn-on of a vault (no file of it in the folder, so no device holds a
+ * certificate in it but this one, which is about to), every live row no line of this device starts (create, baseline,
+ * recreate) gets one `baseline` line written by this device: its current state, every field in its own key (habit
+ * days, diary rows, planner rows alike), naming as its base every head this device holds, so it replaces them here and
+ * shows nothing twice. A row the old writer started and this device then changed counts too: its later lines alone
+ * would not rebuild the row elsewhere. The old writer's lines, its usage and restore lines included, stay on this
+ * device and are never sent. Written in batches, each its own write; a row that has its baseline is skipped, so a run
+ * cut off part-way carries on and a second run writes nothing. Returns the lines written, or how a write ended.
+ */
+export async function vouchBaseline(core: RecordCore, batch: number = BASELINE_BATCH): Promise<Result<number>> {
+  const session = core.session;
+  if (!session) return locked();
+  const me = session.deviceId;
+  const started = new Set<string>();
+  for (const stored of await core.db.changes.toArray()) {
+    if (stored.ref === undefined) continue;
+    const { seq: _seq, ...row } = stored;
+    try {
+      const line = await openLine(session.cipher, row);
+      if (line.device === me && STARTS.has(line.kind)) started.add(stored.ref);
+    } catch {
+      // a line that won't open vouches for nothing
+    }
+  }
+  const rows = (await liveRows(core.db)).filter(({ table, row }) => !started.has(refOf(table, plainOf(table, row))));
+  const { written, end } = await writeBaselines(core, rows, batch, {
+    skip: ref => startedBy(core, ref, me),
+    async base(cipher, ref, slot, registers) {
+      const held = (await registerWork(core.db, cipher, openLine, core.rules).get(ref))[slot]?.fields ?? {};
+      const base: Record<string, ReturnType<typeof baseFor>> = {};
+      for (const name of registers) {
+        const heads = baseFor(held[name] ?? NO_HEADS);
+        if (heads.length > 0) base[name] = heads;
+      }
+      return base;
+    },
+  });
+  switch (end) {
+    case 'Saved': return saved(written);
+    case 'Locked': return locked();
+    case 'QuotaFull': return { kind: 'QuotaFull' };
+    case 'Sealed': return { kind: 'Sealed' };
+    case 'Invalid': return invalid('the baseline was refused');
+  }
 }
 
 /** The device row saying when this device's copies of M last changed: put in the write that changes them (a passphrase change here). */

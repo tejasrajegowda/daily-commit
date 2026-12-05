@@ -7,6 +7,7 @@ import { SYNCED, type RecordDb } from './db.ts';
 import { MIGRATIONS, type PayloadMigration } from './migrations.ts';
 import { KEY_FIELDS, LOCKED, OTHER_PLAIN, PAYLOAD_VERSION, openParts, plainOf, rowId, type Fields, type Plain } from './payload.ts';
 import type { ChangeRow, DeviceRow } from './rows.ts';
+import type { Result } from './results.ts';
 import type { BaseRef } from '../sync/merge/hlc.ts';
 import { baseFor, EMPTY } from '../sync/merge/register.ts';
 import { registersTouched } from '../sync/merge/fold.ts';
@@ -501,60 +502,97 @@ export async function runBaseline(core: RecordCore, batch: number = BASELINE_BAT
   const { db } = core;
   if ((await db.device.get(LOG_BASELINE))?.value === 'done') return 0;
   const logged = new Set((await db.changes.orderBy('[ref+at]').keys()).map(k => String((k as unknown as [string, number])[0])));
-  const missing: { readonly table: LockedTable; readonly row: Readonly<Record<string, unknown>> }[] = [];
+  const missing = (await liveRows(db)).filter(({ table, row }) => !logged.has(refOf(table, plainOf(table, row))));
+  const { written, end } = await writeBaselines(core, missing, batch, {
+    skip: async ref => (await db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).first()) !== undefined,
+  });
+  if (end !== 'Saved') return written;                   // locked part-way: the next unlock carries on
+  await db.device.put({ key: LOG_BASELINE, value: 'done' });
+  return written;
+}
+
+/** A live row of a synced table, as stored. */
+export interface StoredRow {
+  readonly table: LockedTable;
+  readonly row: Readonly<Record<string, unknown>>;
+}
+
+/** Every live row of every synced table, as stored. */
+export async function liveRows(db: RecordDb): Promise<StoredRow[]> {
+  const out: StoredRow[] = [];
   for (const table of SYNCED) {
-    for (const row of (await db.table(table).toArray()) as Record<string, unknown>[]) {
-      if (row.deleted_at === undefined && !logged.has(refOf(table, plainOf(table, row)))) missing.push({ table, row });
-    }
+    for (const row of (await db.table(table).toArray()) as Record<string, unknown>[]) if (row.deleted_at === undefined) out.push({ table, row });
   }
+  return out;
+}
+
+/** How a run of baseline lines decides, inside each write: whether a row is skipped after all, and what each line replaced. */
+export interface BaselineHow {
+  /** checked in the write, against storage as it then is: true skips the row */
+  readonly skip: (ref: string) => Promise<boolean>;
+  /**
+   * per register the line touches, the heads it replaced (`base`), for the line's slot; none = it replaced nothing (a
+   * row with no line yet). Given the write's session cipher.
+   */
+  readonly base?: (cipher: RowCipher, ref: string, slot: Slot, registers: readonly string[]) => Promise<Readonly<Record<string, readonly BaseRef[]>>>;
+}
+
+/**
+ * Writes one `baseline` line per row (two when it holds words: one per key), holding its values as they are, in
+ * batches, each its own write. Each line is this write's, made on this device; its `detail` says when and on which
+ * device the values it holds were written. Returns the lines written and how the last write ended.
+ */
+export async function writeBaselines(core: RecordCore, rows: readonly StoredRow[], batch: number, how: BaselineHow): Promise<{ readonly written: number; readonly end: 'Saved' | Exclude<Result<number>['kind'], 'Saved'> }> {
   let written = 0;
-  for (let i = 0; i < missing.length; i += batch) {
-    const part = missing.slice(i, i + batch);
+  for (let i = 0; i < rows.length; i += batch) {
+    const part = rows.slice(i, i + batch);
     const result = await core.write({
       tables: ['changes'],
       async prepare(s, stamp, clock) {
         const puts: Put[] = [];
         for (const { table, row } of part) {
           const ref = refOf(table, plainOf(table, row));
-          if (await db.changes.where('[ref+at]').between([ref, Dexie.minKey], [ref, Dexie.maxKey]).first()) continue;
+          if (await how.skip(ref)) continue;
           const values = await valuesOf(s.cipher, table, row, MIGRATIONS);
-          const fields = Object.fromEntries([...values].map(([f, v]) => [f, { new: v.value }]));
           const loggedAt = values.get('logged_at')?.value;
-          const id = core.newId();
-          // a baseline starts the row's history: it replaced nothing. The line is this unlock's, made on this device;
-          // `detail` says when and on which device the values it holds were written (the row's own stamps, plain on
-          // the row), so a device rebuilding the row from it stamps it as stored (record/apply.ts)
+          // a baseline starts the row's history anew. The line is this write's, made on this device; `detail` says
+          // when and on which device the values it holds were written (the row's own stamps, plain on the row), so a
+          // device rebuilding the row from it stamps it as stored (record/apply.ts)
           const rowStamp = typeof row.updated_at === 'number' && typeof row.updated_by === 'string'
             ? { detail: { [BASELINE_STAMP_AT]: row.updated_at, [BASELINE_STAMP_BY]: row.updated_by } }
             : {};
-          let line: ChangeLine = {
-            ...orderFields(clock, {}), kind: 'baseline', ref, table, field_changes: fields,
-            first_logged_at: typeof loggedAt === 'number' ? loggedAt : null, changed_at: stamp.updated_at, device: stamp.updated_by,
-            ...rowStamp,
+          const lineOf = async (slot: Slot, fields: Record<string, { new: unknown }>): Promise<ChangeLine> => {
+            const base = how.base === undefined ? {} : await how.base(s.cipher, ref, slot, registersTouched(table, 'baseline', Object.keys(fields)));
+            return {
+              ...orderFields(clock, base), kind: 'baseline', ref, table, field_changes: fields,
+              first_logged_at: typeof loggedAt === 'number' ? loggedAt : null, changed_at: stamp.updated_at, device: stamp.updated_by,
+              ...rowStamp,
+            };
           };
           // words stay under the words key here too
-          const slot: Slot = [...values.values()].some(v => v.slot === 'w') ? 'w' : 'r';
-          if (slot === 'w') {
+          if ([...values.values()].some(v => v.slot === 'w')) {
             const r = Object.fromEntries([...values].filter(([, v]) => v.slot !== 'w').map(([f, v]) => [f, { new: v.value }]));
             const w = Object.fromEntries([...values].filter(([, v]) => v.slot === 'w').map(([f, v]) => [f, { new: v.value }]));
             if (Object.keys(r).length > 0) {
               const rid = core.newId();
-              puts.push({ table: 'changes', row: { id: rid, at: stamp.updated_at, ref, r: await sealLine(s.cipher, rid, 'r', { ...line, field_changes: r }) } });
-              line = { ...line, hlc: hlcField(clock.next()) };   // its words line is a line of its own: the next reading
+              puts.push({ table: 'changes', row: { id: rid, at: stamp.updated_at, ref, r: await sealLine(s.cipher, rid, 'r', await lineOf('r', r)) } });
             }
-            puts.push({ table: 'changes', row: { id, at: stamp.updated_at, ref, w: await sealLine(s.cipher, id, 'w', { ...line, field_changes: w }) } });
+            // its words line is a line of its own: the next reading
+            const id = core.newId();
+            puts.push({ table: 'changes', row: { id, at: stamp.updated_at, ref, w: await sealLine(s.cipher, id, 'w', await lineOf('w', w)) } });
           } else {
-            puts.push({ table: 'changes', row: { id, at: stamp.updated_at, ref, r: await sealLine(s.cipher, id, 'r', line) } });
+            const fields = Object.fromEntries([...values].map(([f, v]) => [f, { new: v.value }]));
+            const id = core.newId();
+            puts.push({ table: 'changes', row: { id, at: stamp.updated_at, ref, r: await sealLine(s.cipher, id, 'r', await lineOf('r', fields)) } });
           }
         }
         return { puts, apply: () => {}, value: puts.length };
       },
     });
-    if (result.kind !== 'Saved') return written;          // locked part-way: the next unlock carries on
+    if (result.kind !== 'Saved') return { written, end: result.kind };
     written += result.value;
   }
-  await db.device.put({ key: LOG_BASELINE, value: 'done' });
-  return written;
+  return { written, end: 'Saved' };
 }
 
 /**
@@ -570,3 +608,4 @@ export async function eventRows(cipher: RowCipher, events: readonly object[], st
   }
   return puts;
 }
+
