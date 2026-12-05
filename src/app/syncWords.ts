@@ -94,3 +94,9 @@ export const REMOVE_RESULT_WORDS: Readonly<Record<RemoveResult['kind'] | 'Off', 
   NotKept: 'Nothing changed. Try again.',
   Off: 'Sync is not on here.',
 };
+
+/** A device that has just joined, before its first pull has brought the record: said once, calmly. */
+export const FIRST_PULL_WORDS = {
+  title: 'Bringing your record',
+  body: 'The first time, this device takes your record from Google Drive. It opens by itself when that is done, and carries on whenever the device is online.',
+} as const;

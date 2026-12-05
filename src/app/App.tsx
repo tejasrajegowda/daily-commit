@@ -22,15 +22,22 @@ import { logShown, startUsage } from './usage.ts';
 import { AppContext, BackContext, HandOffContext, HeldContext, LeaveContext, NavContext, startReminders, takeHandOff, type AppDeps, type DeviceMode, type HandOffNoteKind, type Nav, type ScreenId } from './context.ts';
 import { backLayers, backStep } from './back.ts';
 import { screenOf, type LockState } from './lockMachine.ts';
+import { settingsReady, showNewRecord } from './newRecord.ts';
+import { FirstPull } from './FirstPull.tsx';
 import { heldWords } from './heldWords.ts';
 import { leaveSaves } from './leaveSaves.ts';
 import { PausedGate } from './Paused.tsx';
 import { readBackupFile } from './restoreSteps.ts';
 import { displayOf } from './yourData.ts';
+import { CheckTag } from '../ui/CheckTag.tsx';
 
 // The app: it draws exactly what the lock allows. Black until the phone answers, the lock screen
 // while locked, and the record only while it is open. Leaving ends whatever was open on screen, and
 // the next unlock starts at Today.
+
+// __DC_TESTS__ is defined by Vite: true only in the tests app, false in every release (the tag below is dropped there)
+declare const __DC_TESTS__: boolean | undefined;
+const TESTS_BUILD = typeof __DC_TESTS__ === 'boolean' && __DC_TESTS__;
 
 const HOME: Nav = { screen: 'today', variant: '' };
 
@@ -192,6 +199,9 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   }, [hasVault, machine]);
 
   const minute = useSyncExternalStore(clock.subscribe, clock.minute);
+  // a device that has just joined opens before its first pull: the record's settings arrive with it (store.changed)
+  useSyncExternalStore(store.subscribe, store.revision);
+  const settingsHere = core.session === undefined || settingsReady(core.session.model.settings);
   const tz = core.session?.model.settings.tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   useEffect(() => {
     document.documentElement.dataset.phase = isNight(clockMinuteOf(minute, tz)) ? 'night' : 'dawn';
@@ -208,12 +218,9 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   }), [nav]);
   const closeRestore = (outcome: 'back' | 'restored') => {
     setFlow(undefined);
-    if (outcome === 'restored') {
-      lock.clear();                                      // the restored record's lock screen starts with no note
-      setHasVault(true);
-      void machine.resume();                             // the lock screen, asking the phone afresh
-    }
+    if (outcome === 'restored') void showNewRecord(newRecord);  // the lock screen with no note, asking the phone afresh
   };
+  const newRecord = { clearNote: () => lock.clear(), knowRecord: () => setHasVault(true), machine };
   // the rail's Lock: the app stays in front, so once locked it asks the phone again and the lock screen shows
   const leave = () => {
     saves.run();
@@ -226,9 +233,10 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   let bare = true;
   if (hasVault === undefined) body = null;
   else if (flow?.kind === 'restore') body = <Restore replacing={hasVault} unopened={flow.unopened} preset={flow.preset} onClose={closeRestore} />;
-  else if (hasVault === false) body = <FirstRun found={found} onRestore={preset => setFlow({ kind: 'restore', preset })} onDone={() => setHasVault(true)} />;
+  else if (hasVault === false) body = <FirstRun found={found} onRestore={preset => setFlow({ kind: 'restore', preset })} onDone={() => setHasVault(true)} onJoined={() => void showNewRecord(newRecord)} />;
   else if (screen === 'blank') body = null;
   else if (screen === 'lock') body = <LockScreen offered={offered.current} passphrase={passphraseHere.current} busy={state.kind === 'Unlocking'} passphraseOnly={passphraseOnly} setPassphraseOnly={setPassphraseOnly} byCode={byCode} setByCode={setByCode} onRestore={() => setFlow({ kind: 'restore', unopened: true })} />;
+  else if (!settingsHere) body = <FirstPull />;
   else {
     body = recordScreen(nav);
     bare = BARE.has(nav.screen);
@@ -241,6 +249,7 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
           <HandOffContext.Provider value={handOff}>
             <HeldContext.Provider value={held}>
               <LeaveContext.Provider value={saves}>
+                {TESTS_BUILD && <CheckTag a="lock-state" x={state.kind} />}
                 <Frame bare={bare} writing={writing && !bare} section={SECTION[nav.screen]} settingsOn={nav.screen === 'settings' || nav.screen === 'support'} onNav={onNav} onLock={leave}>
                   {body}
                 </Frame>

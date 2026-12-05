@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  codesProblem, digestProblem, folderOf, marksFromPage, marksFromScreen, markOf, ownerWords, PAIR_STEPS, pageMarks, pagePress, pageType, pairArgs,
+  codesProblem, digestProblem, fieldAfter, folderOf, joinEnded, lockScreenShown, pageLockShown, marksFromPage, marksFromScreen, markOf, ownerWords, PAIR_STEPS, pageMarks, pagePress, pageType, pairArgs,
   PRESS_TEXT, pidOfUser, refusedOnceProblem, wordsOffProblems,
 } from '../../scripts/android/checks/pairPlan.ts';
 
@@ -112,4 +112,34 @@ test('every button the screen side presses and every field it types in is in the
     assert.ok(src.includes(`data-a="${mark}"`), `${mark} is a field of the panels`);
     assert.ok(src.includes(label), `"${label}" labels a field`);
   }
+});
+
+test('a field on a screen read is the first editable node after its label (web fields show no words of their own)', () => {
+  const n = (text: string, cls = 'android.widget.TextView') => ({ text, desc: '', cls });
+  const nodes = [n("Open it with the phone's lock", 'android.widget.RadioButton'), n("This device's own code"), n('', 'android.widget.EditText'), n('Ask another device to approve', 'android.widget.Button'), n('Passphrase to join'), n('', 'android.widget.EditText')];
+  assert.equal(fieldAfter(nodes, "This device's own code"), nodes[2]);
+  assert.equal(fieldAfter(nodes, 'Passphrase to join'), nodes[5]);
+  assert.equal(fieldAfter(nodes, 'Nothing such'), undefined);
+});
+
+test('a join has ended when the panel says so, or once the lock screen took its place (the panel is gone then)', () => {
+  assert.equal(joinEnded(undefined, false), undefined);
+  assert.equal(joinEnded('join:working', false), undefined);
+  assert.equal(joinEnded('join:NotKept', false), 'join:NotKept');
+  assert.equal(joinEnded('join:Joined', false), 'join:Joined');
+  assert.equal(joinEnded(undefined, true), 'join:Joined');
+  assert.equal(joinEnded('join:working', true), 'join:Joined');
+});
+
+test('the lock screen is told apart from the first screen on a screen read and on the page', () => {
+  assert.equal(lockScreenShown(['LOCKED', 'Open']), true);
+  assert.equal(lockScreenShown(['Locked']), true);
+  assert.equal(lockScreenShown(['STEP 1 OF 4 · THE FIRST DAY ONLY', 'Join a synced vault (tests)']), false);
+  assert.equal(lockScreenShown(['Locked', 'Join a synced vault (tests)']), false);
+  assert.equal(lockScreenShown(['Unlocked habits']), false);
+  const onPage = (text: string): unknown => new Function('document', `return ${pageLockShown()};`)({ body: { innerText: text } });
+  const NL = String.fromCharCode(10);
+  assert.equal(onPage(['LOCKED', 'Open'].join(NL)), true);
+  assert.equal(onPage(['STEP 1 OF 4', 'Join a synced vault (tests)'].join(NL)), false);
+  assert.equal(onPage(''), false);
 });

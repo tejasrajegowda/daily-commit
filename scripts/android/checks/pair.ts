@@ -21,17 +21,24 @@ import { adbOnTestPhone, driver, emu, nodesOf, pause, type DeviceIo, type Emu, t
 import { startEmulator, stopEmulator } from '../emulator.ts';
 import { GB } from '../memory.ts';
 import { smokeSteps } from '../smoke.ts';
-import { enterDigits, launch, openSettings, pastLock, pushSeed, restoreSeed, scrollTo, unlock, type RunCtx } from './a.ts';
+import { dismissKeyguard, enterDigits, launch, openSettings, pastLock, pushSeed, restoreSeed, scrollTo, unlock, type RunCtx } from './a.ts';
 import { hierarchyOf, tabletAdb } from './guard.ts';
 import {
-  codesProblem, digestProblem, FIELD_LABEL, folderOf, markOf, marksFromPage, marksFromScreen, ownerWords, PAIR_STEPS, pageFolder, pageMarks,
-  pagePress, pageType, pairArgs, pidOfUser, PRESS_TEXT, refusedOnceProblem, wordsOffProblems, type Marks, type PairStep,
+  codesProblem, digestProblem, FIELD_LABEL, fieldAfter, folderOf, joinEnded, lockScreenShown, markOf, marksFromPage, marksFromScreen, ownerWords, PAIR_STEPS, pageFolder, pageMarks,
+  pageLockShown, pagePress, pageType, pairArgs, pidOfUser, PRESS_TEXT, refusedOnceProblem, wordsOffProblems, type Marks, type PairStep,
 } from './pairPlan.ts';
 import { seed, type Seed } from './seed.ts';
 import { CLEAR_TESTS_DATA, forTestsUser, TESTS_SCREEN_DUMP } from './shellAllow.ts';
 import { leaks, panelTurnOn } from './sync.ts';
 
+/**
+ * The first of the local ports the devtools calls take, one after another. Each call takes a new one: fetch keeps an
+ * HTTP connection open per port, and a connection made through an earlier forward would still reach the other user's
+ * app (found in the dry run: its page list came from A while the websocket went to B).
+ */
 const DEVTOOLS_PORT = 9341;
+const DEVTOOLS_PORTS = 40;
+let devtoolsCalls = 0;
 const SEED_NAME = 'dc-seed-pair.dcbak';
 /** The dry run's second Android user's name (its id is whatever Android gives it). */
 const DRY_USER_NAME = 'dc-pair-b';
@@ -53,10 +60,11 @@ const containing = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\
 async function pageIn(user: number, expression: string, timeoutMs = 30_000): Promise<unknown> {
   const pid = pidOfUser(sh('ps -A -o PID,USER,NAME'), user, TESTS_ID);
   if (pid === undefined) throw new Error(`the tests app is not running in user ${user}`);
-  const fwd = adbOnTestPhone(['forward', `tcp:${DEVTOOLS_PORT}`, `localabstract:webview_devtools_remote_${pid}`], 20_000);
+  const port = DEVTOOLS_PORT + (devtoolsCalls++ % DEVTOOLS_PORTS);
+  const fwd = adbOnTestPhone(['forward', `tcp:${port}`, `localabstract:webview_devtools_remote_${pid}`], 20_000);
   if (fwd.code !== 0) throw new Error('the devtools socket could not be forwarded');
   try {
-    const listed = await fetch(`http://127.0.0.1:${DEVTOOLS_PORT}/json/list`, { signal: AbortSignal.timeout(5_000) });
+    const listed = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(5_000), keepalive: false });
     const pages = (await listed.json()) as { type?: string; url?: string; webSocketDebuggerUrl?: string }[];
     const page = pages.find(p => p.type === 'page' && (p.url ?? '').startsWith('https://localhost'));
     if (page?.webSocketDebuggerUrl === undefined) throw new Error('the app\'s page is not offered by devtools');
@@ -78,7 +86,7 @@ async function pageIn(user: number, expression: string, timeoutMs = 30_000): Pro
       ws.close();
     }
   } finally {
-    adbOnTestPhone(['forward', '--remove', `tcp:${DEVTOOLS_PORT}`], 20_000);
+    adbOnTestPhone(['forward', '--remove', `tcp:${port}`], 20_000);
   }
 }
 
@@ -161,12 +169,17 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     screenB.tap(label, 20_000);
   };
   const typeB = (mark: string, text: string): void => {
-    const label = containing(FIELD_LABEL[mark]!);
-    scrollTo(screenB, label);
-    screenB.tap(label, 20_000);
-    pause(300);
+    const label = FIELD_LABEL[mark]!;
+    scrollTo(screenB, exact(label));
+    const field = fieldAfter(screenB.dump(), label);
+    if (field === undefined) throw new Error(`B: no field after "${label}"`);
+    const [x0, y0, x1, y1] = field.bounds;
+    screenB.shell(`input tap ${Math.round((x0 + x1) / 2)} ${Math.round((y0 + y1) / 2)}`);
+    pause(400);
     screenB.type(text);
     pause(300);
+    screenB.key('KEYCODE_BACK');                     // the keyboard down again, so the buttons are where the dump says
+    pause(400);
   };
   /** Waits until `done` holds for a side's marks (a look every 1.5 s), or `ms` pass. */
   const until = async (side: 'A' | 'B', done: (m: Marks) => boolean, ms: number): Promise<{ readonly ok: boolean; readonly last: Marks | undefined }> => {
@@ -194,6 +207,70 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     if (f === undefined) throw new Error('the folder could not be read back');
     folder = f;
   };
+  /** Dry: the host's folder loaded into a side whose dry Drive is already on, without bringing it to the front. */
+  const relayInto = async (user: number): Promise<void> => {
+    if (folderOf(await pageIn(user, pageFolder(folder))) === undefined) throw new Error('the folder was not loaded');
+  };
+  /**
+   * Dry: one turn of side B while A stays in front (A's approval lives only while A is unlocked, R5-2, and switching
+   * the emulator's user would lock it): A's folder to the host, then into B's page, B's "Check now", B's folder back
+   * to the host and into A. B's page runs in the background (its tests panel answers devtools there).
+   */
+  const stepBehindA = async (): Promise<Marks | undefined> => {
+    await takeFrom(0);
+    await relayInto(userB);
+    const pressed = await pageIn(userB, pagePress('join-step'));
+    if (pressed !== 'clicked') throw new Error(`B: Check now was ${String(pressed)}`);
+    let marks: Marks | undefined;
+    for (let i = 0; i < 20; i++) {
+      pause(1_000);
+      marks = marksFromPage(await pageIn(userB, pageMarks(), 10_000));
+      if (markOf(marks, 'join-code') !== undefined) break;
+      if (i % 5 === 4) await pageIn(userB, pagePress('join-step'));   // a step that met a Drive hiccup: once more
+    }
+    await takeFrom(userB);
+    await relayInto(0);
+    return marks;
+  };
+  /**
+   * Dry: B taps "They match" and moves its join behind A: A's folder (with its answer) into B's page, the tap, then
+   * "Check now" until the join ends; a kept join moves B's page on to its lock screen. Answers joinEnded's verdict.
+   */
+  const joinBehindA = async (): Promise<string | undefined> => {
+    await takeFrom(0);
+    await relayInto(userB);
+    const tapped = await pageIn(userB, pagePress('join-match'));
+    if (tapped !== 'clicked') throw new Error(`B: They match was ${String(tapped)}`);
+    for (let i = 0; i < 60; i++) {
+      pause(1_000);
+      const locked = (await pageIn(userB, pageLockShown(), 10_000)) === true;
+      const ended = joinEnded(markOf(marksFromPage(await pageIn(userB, pageMarks(), 10_000)), 'join-said'), locked);
+      if (ended !== undefined) return ended;
+      await pageIn(userB, pagePress('join-step'));        // 'absent' once the panel has gone: the next look says why
+    }
+    return undefined;
+  };
+  /** Live: the tablet's screen read until the join ends (its answer, or the lock screen that replaces the panel). */
+  const joinOnScreen = async (ms = 600_000): Promise<string | undefined> => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      const texts = textsOf(screenB.dump());
+      const ended = joinEnded(markOf(marksFromScreen(texts), 'join-said'), lockScreenShown(texts));
+      if (ended !== undefined) return ended;
+      pause(1_500);
+    }
+    return undefined;
+  };
+  /** Dry: waits until a side's folder is no longer `before` (its push landed), a look every 2 s, for `ms` at most. */
+  const folderMoved = async (user: number, before: string | undefined, ms: number): Promise<boolean> => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < ms) {
+      pause(2_000);
+      const now = folderOf(await pageIn(user, pageFolder()));
+      if (now !== undefined && now !== before) return true;
+    }
+    return false;
+  };
   const filesInFolder = (): number => { try { return (JSON.parse(folder) as { files: unknown[] }).files.length; } catch { return -1; } };
 
   /** Brings a side to the front (dry: switches the emulator's Android user; the other side's app leaves and locks). */
@@ -207,10 +284,42 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     while (sh('am get-current-user').trim() !== String(user) && Date.now() - t0 < 60_000) pause(1_000);
     pause(3_000);
     sh('wm dismiss-keyguard');
-    sh(`am start --user ${user} -W -n ${TESTS_ID}/${ACTIVITY}`, 120_000);
-    pause(2_000);
+    dismissKeyguard(phone);                          // a user coming back can be behind its keyguard
+    await appUp(user);
     front = side;
     await loadInto(user);
+  };
+
+  /**
+   * The tests app started in a user and ready: its process up, its window in front, its page answering devtools.
+   * A user's first start is cold and slow (several seconds), so it is asked again every 20 s, for two minutes at most.
+   */
+  const appUp = async (user: number): Promise<void> => {
+    const t0 = Date.now();
+    let asked = 0;
+    let seen = '';
+    for (;;) {
+      if (Date.now() - asked > 20_000) {
+        sh(`am start --user ${user} -W -n ${TESTS_ID}/${ACTIVITY}`, 120_000);
+        asked = Date.now();
+      }
+      const focus = sh('dumpsys window | grep mCurrentFocus');
+      const inFront = focus.includes(`${TESTS_ID}/`) && (user === 0 ? !/ u\d+ app\.dailycommit\.tests\//.test(focus) || / u0 app\.dailycommit\.tests\//.test(focus) : focus.includes(` u${user} ${TESTS_ID}/`));
+      const pid = pidOfUser(sh('ps -A -o PID,USER,NAME'), user, TESTS_ID);
+      let page = 'not asked';
+      if (inFront && pid !== undefined) {
+        try {
+          const ready = await pageIn(user, `typeof Capacitor === 'object' && document.readyState === 'complete'`, 10_000);
+          if (ready === true) return;
+          page = `answered ${String(ready)}`;
+        } catch (err) {
+          page = err instanceof Error ? err.message : 'failed';
+        }
+      }
+      seen = `in front ${inFront ? 'yes' : 'no'}, process ${pid === undefined ? 'no' : 'yes'}, page ${page}`;
+      if (Date.now() - t0 > 120_000) throw new Error(`the tests app did not come up in user ${user} (${seen})`);
+      pause(2_000);
+    }
   };
 
   /** A's record open and its panel shown (A unlocks with the seed's passphrase). */
@@ -225,8 +334,15 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
   const openB = async (): Promise<void> => {
     await toFront('B');
     if (args.dry) {
-      if (!pastLock(screenB.dump())) enterDigits(screenB, B_CODE, 'Open');
-      openSettings(screenB, ctx);
+      try {
+        if (!pastLock(screenB.dump())) enterDigits(screenB, B_CODE, 'Open');
+        openSettings(screenB, ctx);
+      } catch (err) {
+        // the tests app tags its lock machine's state (a kind only): says why B shows nothing
+        const tagged = await pageIn(userB, `((document.querySelector('[data-tag="lock-state"]') || {}).textContent || 'no tag') + ' | ' + (document.documentElement.dataset.dcError || 'no error kept')`, 10_000).catch(() => 'not asked');
+        ctx.save('b-not-open.txt', String(tagged));      // the run's own folder under .local (ignored); invented data only
+        throw new Error(`${err instanceof Error ? err.message : 'B did not open'}; B's lock state ${String(tagged).slice(0, 360)}`);
+      }
     } else {
       say('  owner: on the tablet, open Daily Commit (tests) with its own code, then Plan › Settings, down to "Sync (tests)"');
     }
@@ -274,14 +390,14 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     await pressA('approve-start');
     const waiting = await until('A', m => markOf(m, 'approve-state') === 'waiting', 60_000);
     if (!waiting.ok) return [`A took no request: ${shownMarks(waiting.last)}`];
-    await toFront('B');
-    const codeB = await until('B', m => markOf(m, 'join-code') !== undefined, 120_000);
-    await openA();
+    // B reveals and shows its code: live by itself on the tablet; dry with one step behind A, which stays unlocked
+    const codeB = args.dry ? await stepBehindA() : (await until('B', m => markOf(m, 'join-code') !== undefined, 600_000)).last;
     const codeA = await until('A', m => markOf(m, 'approve-code') !== undefined, 120_000);
-    const codes = codesProblem(markOf(codeA.last, 'approve-code'), markOf(codeB.last, 'join-code'));
+    const codes = codesProblem(markOf(codeA.last, 'approve-code'), markOf(codeB, 'join-code'));
     say(`  codes: ${codes === undefined ? 'the same on both' : codes}`);
     if (codes !== undefined) {
-      if (args.dry) await pressA('approve-refuse');
+      // the refuse button is offered only beside a code; with none on A there is nothing to refuse
+      if (args.dry && markOf(codeA.last, 'approve-code') !== undefined) await pressA('approve-refuse');
       return [codes];
     }
     await typeA('approve-secret', ctx.seed.passphrase);
@@ -289,11 +405,13 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     else await waitOwner(`tap "They match: approve, words ${wordsOn ? 'on' : 'off'}" on A`);
     const yes = await until('A', m => (markOf(m, 'approve-said') ?? '').startsWith('approved:'), args.dry ? 60_000 : 600_000);
     if (markOf(yes.last, 'approve-said') !== `approved:${wordsOn ? 'on' : 'off'}`) return [`A's approval: ${markOf(yes.last, 'approve-said') ?? 'none'}`];
+    // B's tap and its last steps: dry behind A again (bringing B's user to the front restarts B's page, and the join
+    // it holds lives only in that page); live on the tablet, where the owner taps
+    const ended = args.dry ? await joinBehindA() : await joinOnScreen();
+    if (ended !== 'join:Joined') return [`B's join: ${ended ?? 'none'}`];
     await toFront('B');
-    if (args.dry) pressB('join-match');
-    const joined = await until('B', m => (markOf(m, 'join-said') ?? '').startsWith('join:') && markOf(m, 'join-said') !== 'join:working', args.dry ? 120_000 : 600_000);
-    if (markOf(joined.last, 'join-said') !== 'join:Joined') return [`B's join: ${markOf(joined.last, 'join-said') ?? 'none'}`];
     // the lock screen: a device without the words offers no passphrase
+    if (!lockScreenShown(textsOf(screenB.dump()))) screenB.waitFor(/^locked$/i, 30_000);
     const lockNodes = screenB.dump();
     const passphraseOffered = textsOf(lockNodes).some(t => /^Use your passphrase$/i.test(t));
     await openB();
@@ -440,9 +558,12 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     if (await step('B joins again (words off)', () => joinByApproval(false))) {
       await step('a forced delete is refused', async () => {
         await openB();
+        const beforeForce = args.dry ? folderOf(await pageIn(userB, pageFolder())) : undefined;
         pressB('force-delete');
         const forced = await until('B', m => (markOf(m, 'test-said') ?? '').startsWith('force:'), 30_000);
         if (markOf(forced.last, 'test-said') !== 'force:Saved') return [`the forced line: ${markOf(forced.last, 'test-said') ?? 'no answer'}`];
+        // B pushes a few seconds after the write goes quiet: dry, its folder is carried only once that push is in it
+        if (args.dry && !(await folderMoved(userB, beforeForce, 120_000))) return ['B did not push the forced line'];
         await until('B', m => markOf(m, 'sync-status') === 'in-step', 120_000);
         await takeFrom(userB);
         await openA();
@@ -463,8 +584,8 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
         typeB('join-secret', ctx.seed.passphrase);
         pressB('join-passphrase');
       }
-      const joined = await until('B', m => (markOf(m, 'join-said') ?? '').startsWith('join:') && markOf(m, 'join-said') !== 'join:working', args.dry ? 300_000 : 900_000);
-      if (markOf(joined.last, 'join-said') !== 'join:Joined') return [`B's passphrase join: ${markOf(joined.last, 'join-said') ?? 'none'}`];
+      const joined = await joinOnScreen(args.dry ? 300_000 : 900_000);
+      if (joined !== 'join:Joined') return [`B's passphrase join: ${joined ?? 'none'}`];
       await openB();
       const inStep = await until('B', m => markOf(m, 'sync-status') === 'in-step', 300_000);
       if (!inStep.ok) return [`B not in step: ${shownMarks(inStep.last)}`];

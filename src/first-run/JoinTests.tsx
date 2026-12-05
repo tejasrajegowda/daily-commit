@@ -63,11 +63,12 @@ export function JoinTests({ onDone }: { readonly onDone: () => void }) {
     if (r.kind === 'Joined') onDone();
   };
 
-  // the join moves on every STEP_MS while the page is in front; once joined it is kept at once
+  // the join moves on every STEP_MS while the page is in front, and at once with "Check now"; once joined it is kept
+  const move = useRef<(force: boolean) => Promise<void>>(async () => {});
   useEffect(() => {
     if (session === undefined) return undefined;
-    const tick = async () => {
-      if (stepping.current || document.visibilityState !== 'visible') return;
+    const tick = async (force = false) => {
+      if (stepping.current || (!force && document.visibilityState !== 'visible')) return;
       stepping.current = true;
       try {
         const st = await session.step();
@@ -85,6 +86,7 @@ export function JoinTests({ onDone }: { readonly onDone: () => void }) {
         redraw(n => n + 1);
       }
     };
+    move.current = tick;
     const t = setInterval(() => void tick(), STEP_MS);
     return () => clearInterval(t);
   }, [session]);
@@ -136,12 +138,20 @@ export function JoinTests({ onDone }: { readonly onDone: () => void }) {
       <div style={{ marginTop: 8 }}>
         <label className="sub"><input type="radio" name="join-mode" data-a="join-mode-code" checked={mode === 'own-code'} onChange={() => setMode('own-code')} /> Open this device with its own code</label>
         <label className="sub" style={{ display: 'block' }}><input type="radio" name="join-mode" data-a="join-mode-lock" checked={mode === 'phone-lock'} onChange={() => setMode('phone-lock')} /> Open it with the phone's lock</label>
-        {mode === 'own-code' && <input ref={code} type="password" inputMode="numeric" autoComplete="off" aria-label="This device's own code" data-a="join-code-input" />}
+        {mode === 'own-code' && (
+          <label className="sub" style={{ display: 'block', marginTop: 6 }}>
+            <span style={{ display: 'block' }}>This device's own code</span>
+            <input ref={code} type="password" inputMode="numeric" autoComplete="off" aria-label="This device's own code" data-a="join-code-input" />
+          </label>
+        )}
       </div>
       {session === undefined && (
         <div style={{ marginTop: 10 }}>
           <button type="button" className="btn btn--secondary wide" data-a="join-start" disabled={busy} onClick={() => void ask()}>Ask another device to approve</button>
-          <input ref={secret} type="password" autoComplete="off" aria-label="Passphrase to join" data-a="join-secret" style={{ marginTop: 10 }} />
+          <label className="sub" style={{ display: 'block', marginTop: 10 }}>
+            <span style={{ display: 'block' }}>Passphrase to join</span>
+            <input ref={secret} type="password" autoComplete="off" aria-label="Passphrase to join" data-a="join-secret" />
+          </label>
           <button type="button" className="btn btn--text wide" data-a="join-passphrase" disabled={busy} onClick={() => void byPassphrase()}>Join with the passphrase</button>
         </div>
       )}
@@ -152,6 +162,7 @@ export function JoinTests({ onDone }: { readonly onDone: () => void }) {
           {shown !== undefined && <p className="t-l" data-a="join-code" data-x={shown}>Code: {shown}</p>}
           <CheckTag a="join-code" x={shown} />
           {st?.kind === 'code' && <button type="button" className="btn btn--primary wide" data-a="join-match" onClick={() => void session.confirm().then(() => redraw(n => n + 1))}>They match</button>}
+          <button type="button" className="btn btn--text wide" data-a="join-step" onClick={() => void move.current(true)}>Check now</button>
           <CheckTag a="join-failure" x={session.failure()} />
           {session.failure() !== undefined && <p className="sub" data-a="join-failure" data-x={session.failure()}>Drive could not be reached ({session.failure()}); trying again.</p>}
         </div>

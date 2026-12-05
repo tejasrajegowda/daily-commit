@@ -67,3 +67,9 @@ test('a proxy that asks for a password has its own calm status in the agreed wor
   assert.notEqual(STATUS_WORDS['proxy-password'], STATUS_WORDS.offline);
   assert.notEqual(STATUS_WORDS['proxy-password'], STATUS_WORDS.inspected);
 });
+
+test('the first pull of a joined device is said calmly, with no count and no alarm', async () => {
+  const { FIRST_PULL_WORDS } = await import('../../src/app/syncWords.ts');
+  assert.ok(FIRST_PULL_WORDS.title.length > 0 && FIRST_PULL_WORDS.body.length > 0);
+  assert.doesNotMatch(`${FIRST_PULL_WORDS.title} ${FIRST_PULL_WORDS.body}`, /\d|!|error|fail/i);
+});

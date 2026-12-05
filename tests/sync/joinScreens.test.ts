@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appSync, type AppSync } from '../../src/app/sync.ts';
 import { appJoin, passphraseDoor, RECENT_REJOIN_MS, type AppJoin, type JoinHow } from '../../src/app/syncJoin.ts';
-import { lockMachine, type LockMachine } from '../../src/app/lockMachine.ts';
+import { lockMachine, screenOf, type LockMachine } from '../../src/app/lockMachine.ts';
+import { settingsReady, showNewRecord } from '../../src/app/newRecord.ts';
 import { removeWords } from '../../src/app/syncWords.ts';
 import { openRecord, type RecordCore } from '../../src/record/core.ts';
 import type { RecordDb } from '../../src/record/db.ts';
@@ -174,6 +175,34 @@ test('a full device joins through the app: its own code holds M, the lock machin
   await closeJoined(b);
   await b.machine.resume();
   assert.deepEqual(b.machine.state, { kind: 'Locked', offered: ['own-code'] }, 'its first run adopted the copies of M: the passphrase opens it now');
+});
+
+test('a kept join hands over to the lock screen at once, as a restore does: the note cleared, the record known, the phone asked', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = newDevice(w);
+  await approveJoin(w, a, b, true);
+  assert.notEqual(screenOf(b.machine.state), 'lock', 'nothing has asked the phone yet: with the app in front the screen would stay blank');
+  const said: string[] = [];
+  await showNewRecord({ clearNote: () => said.push('cleared'), knowRecord: () => said.push('known'), machine: b.machine });
+  assert.deepEqual(said, ['cleared', 'known']);
+  assert.equal(screenOf(b.machine.state), 'lock');
+  assert.deepEqual(b.machine.state, { kind: 'Locked', offered: ['own-code'], passphrase: false });
+  await openJoined(b);
+  await closeJoined(b);
+});
+
+test('a joined record has no settings until its first pull: the screens wait for them (Today reads the day boundary and the start)', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = newDevice(w);
+  await approveJoin(w, a, b, true);
+  await b.machine.resume();
+  assert.deepEqual(await b.machine.unlock({ mode: 'own-code', code: CODE }), { kind: 'Open' });
+  assert.equal(settingsReady({}), false, 'an empty record is not ready');
+  await b.sync.settled();
+  assert.equal(settingsReady(b.core.session!.model.settings), true, 'after the first pull the settings are there');
+  await closeJoined(b);
 });
 
 test('a words-off device joins through the app: a data copy, no passphrase door, its unlock opens a words-off session, and its lock makes no backup', async () => {

@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { lockMachine } from '../../src/app/lockMachine.ts';
 import { appSync, type AppSync } from '../../src/app/sync.ts';
-import { countDriveFiles, deleteDriveFiles } from '../../src/settings/syncTestsActions.ts';
+import { countDriveFiles, deleteDriveFiles, modelDigests } from '../../src/settings/syncTestsActions.ts';
+import type { Model } from '../../src/record/model.ts';
+import type { StoredLine } from '../../src/record/changes.ts';
 import type { Secret } from '../../src/vault/cipher.ts';
 import { systemRandom } from '../../src/vault/random.ts';
 import { memoryFiles } from '../record/memoryFiles.ts';
@@ -87,4 +89,20 @@ test('a Drive failure is answered as its calm kind, never thrown', async () => {
   await a.sync.settled();
   a.drive.fail({ call: 'list', kind: 'offline' });
   assert.equal(await countDriveFiles(a.sync), 'offline');
+});
+
+test('the record digest leaves out each device’s own log of change lines: two devices with one record but different logs agree', async () => {
+  const model = (countLog?: StoredLine[]): Model => ({
+    settings: { tz: 'UTC', boundary: 240, journeyStart: '2026-01-05', wakePlan: 420, lightsOutPlan: 1380, cuesOn: false },
+    habits: new Map(), observations: new Map(), days: new Map(), entries: new Map(), notyet: new Map(), cues: new Map(), reviews: new Map(),
+    ...(countLog && { countLog }),
+  });
+  const line = (id: string) => ({ id } as unknown as StoredLine);
+  const a = await modelDigests(model([line('l-1'), line('l-2')]));
+  const b = await modelDigests(model([line('l-3')]));
+  const c = await modelDigests(model());
+  assert.deepEqual(a, b);
+  assert.deepEqual(a, c);
+  const other = await modelDigests({ ...model(), settings: { ...model().settings, boundary: 300 } });
+  assert.notEqual(other.full, a.full, 'a change to the record itself still shows');
 });

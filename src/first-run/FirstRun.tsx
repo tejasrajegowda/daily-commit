@@ -28,6 +28,8 @@ export interface FirstRunProps {
   readonly found?: FoundCopy;
   onRestore(found?: FoundCopy): void;
   onDone(): void;
+  /** a join kept from the first screen (tests app): the lock screen takes over */
+  onJoined?(): void;
 }
 
 const tz = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -107,7 +109,7 @@ export function FirstRun(props: FirstRunProps) {
           {next('Begin', () => setStep(2), 'This is said once, here.')}
           <button type="button" className="btn btn--text wide" data-a="restore" style={{ marginTop: 6 }} onClick={() => props.onRestore()}>Restore from a backup instead</button>
         </div>
-        {JoinTestsPanel && <Suspense fallback={null}><JoinTestsPanel onDone={props.onDone} /></Suspense>}
+        {JoinTestsPanel && <Suspense fallback={null}><JoinTestsPanel onDone={props.onJoined ?? props.onDone} /></Suspense>}
       </div>
     );
   }

@@ -81,9 +81,12 @@ function recordKeyPart(model: Model): Model {
   };
 }
 
+// The digest is of the record itself. A model's countLog is that device's own log of change lines (which device wrote
+// each, in what order): two devices holding one record keep different logs by design (a restored device keeps lines
+// of its old writer that never go to Drive), so it is left out.
 async function digestOf(model: Model): Promise<string> {
-  const sorted = model.countLog === undefined ? model : { ...model, countLog: [...model.countLog].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0)) };
-  const bytes = new TextEncoder().encode(JSON.stringify(canonical(sorted)));
+  const { countLog: _ownLog, ...record } = model;
+  const bytes = new TextEncoder().encode(JSON.stringify(canonical(record)));
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   return Array.from(hash.slice(0, 4), b => b.toString(16).padStart(2, '0')).join('');
 }

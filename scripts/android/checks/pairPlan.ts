@@ -83,6 +83,7 @@ export const PRESS_TEXT: Readonly<Record<string, string>> = {
   'join-mode-lock': 'Open it with the phone\'s lock',
   'join-start': 'Ask another device to approve',
   'join-match': 'They match',
+  'join-step': 'Check now',
   'join-passphrase': 'Join with the passphrase',
   'approve-start': 'Look for a device asking to join',
   'approve-sure': 'Is it really lost?',
@@ -108,6 +109,38 @@ export const FIELD_LABEL: Readonly<Record<string, string>> = {
   'approve-secret': 'Passphrase to approve',
   'confirm-code': 'This device\'s own code',
 };
+
+/**
+ * The field a label names on a screen read: Android's screen reader shows a web field with no words of its own, so it
+ * is the first editable node after the node showing its label, in the screen's order. Undefined when there is none.
+ */
+export function fieldAfter<N extends { readonly text: string; readonly desc: string; readonly cls: string }>(nodes: readonly N[], label: string): N | undefined {
+  const at = nodes.findIndex(n => n.text.trim().toLowerCase() === label.toLowerCase() || n.desc.trim().toLowerCase() === label.toLowerCase());
+  if (at < 0) return undefined;
+  return nodes.slice(at + 1).find(n => n.cls.endsWith('EditText'));
+}
+
+const JOIN_PANEL = 'Join a synced vault (tests)';
+
+/**
+ * Where a join stands from what B shows: the panel's answer once it has one; 'join:Joined' once the lock screen took
+ * the first screen's place (a kept join moves the app on to its lock screen, and the panel with its answer is gone);
+ * undefined while it is still working.
+ */
+export function joinEnded(said: string | undefined, lockShown: boolean): string | undefined {
+  if (lockShown) return 'join:Joined';
+  return said !== undefined && said.startsWith('join:') && said !== 'join:working' ? said : undefined;
+}
+
+/** The lock screen on a screen read: its "Locked" heading (shown in capitals), and no join panel beside it. */
+export function lockScreenShown(texts: readonly string[]): boolean {
+  return texts.some(t => /^locked$/i.test(t.trim())) && !texts.some(t => t.includes(JOIN_PANEL));
+}
+
+/** The same on the page, answered as a boolean only (never the page's text). */
+export function pageLockShown(): string {
+  return `(() => { const t = (document.body && document.body.innerText) || ''; return /(^|\\n)\\s*locked\\s*(\\n|$)/i.test(t) && !t.includes(${JSON.stringify(JOIN_PANEL)}); })()`;
+}
 
 /** Presses a panel control by its mark (the nth when several share it): 'clicked', 'disabled' or 'absent'. */
 export function pagePress(mark: string, nth = 0): string {
