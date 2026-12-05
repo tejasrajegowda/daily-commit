@@ -1,9 +1,14 @@
+import type { ManifestEntry } from '../../sync/format/manifest.ts';
+import { isFileNumber, isNameId, vaultTag } from '../../sync/format/names.ts';
 import { isRemovedEntry, mergeRemoved, type OriginLine, type RemovedEntry } from '../../sync/format/removed.ts';
+import type { SegmentKind } from '../../sync/format/segment.ts';
 import { LineError, stampOf } from '../../sync/merge/lineV2.ts';
+import type { ApplyOptions, ApplyOutcome } from '../apply.ts';
 import { openLine } from '../changes.ts';
 import type { RecordCore } from '../core.ts';
 import type { RecordDb } from '../db.ts';
-import type { DeviceRow } from '../rows.ts';
+import type { Result } from '../results.ts';
+import type { ChangeRow, DeviceRow } from '../rows.ts';
 
 // The device rows sync keeps (design §5.5 step 4, §5.7): this device's name id in Drive, how far it has applied
 // each other device's segments, its own segment counter, its manifest sequence. Plain counters and ids, kept on
@@ -194,4 +199,178 @@ export async function originLines(core: RecordCore, devices: ReadonlySet<string>
     lines.push({ row, device: line.device, t });
   }
   return { lines, wiped };
+}
+
+// ---- what push and pull keep (design §4.2, §5.5 step 4; plan Task 5.1) ----
+// The engine (sync/engine/) keeps where it stands in one device row, `sync_state`, saved whole after every step it
+// finishes, so a push or pull cut off anywhere (offline, a lost reply, a lock, the app closed) resumes from the last
+// step kept and never does one twice. The file counters and the manifest sequence are not in it: they are taken
+// through their own counters above, which never go back. The state is read back checked: one that won't read is never
+// taken as empty, since that would upload every own line again under new numbers.
+
+/** A segment planned and numbered but not yet created and checked in Drive. */
+export interface PendingFile {
+  readonly kind: SegmentKind;
+  /** its number, taken from the counter when it was planned */
+  readonly n: number;
+  /** its Drive id, from generateIds when it was planned: a retried create under it answers `exists` */
+  readonly fileId: string;
+  /** it holds this device's own lines stored after `from` and up to `to` (storing numbers) */
+  readonly from: number;
+  readonly to: number;
+  /** every sealing sent under `fileId` (a new IV each time), kept before its create: an `exists` must be one of them */
+  readonly tries: readonly { readonly digest: string; readonly lines: number }[];
+}
+
+/** How far this device has read another device's files: its manifest's Drive id, the sequence read, the segments applied. */
+export interface PeerState {
+  readonly manifestId: string;
+  readonly seq: number;
+  readonly applied: readonly number[];
+}
+
+/** Where sync stands on this device, for this vault and this device's name id. */
+export interface SyncState {
+  readonly vaultId: string;
+  /** the vault's tag in file names, from vaultId */
+  readonly tag: string;
+  /** this device's name id in Drive */
+  readonly nameId: string;
+  /** this device's manifest's Drive id, from generateIds before its first create */
+  readonly manifestId?: string;
+  /** the sequence of the last manifest of this device's known to be in Drive; 0 = none yet */
+  readonly seq: number;
+  /** whether the manifest in Drive names exactly `entries` */
+  readonly listed: boolean;
+  /** the storing number up to which every own line is in a segment created and checked (`entries`) */
+  readonly uploadedTo: number;
+  /** every segment of this device's created and checked in Drive, in order: what its manifest names */
+  readonly entries: readonly ManifestEntry[];
+  /** segments planned after `uploadedTo`, in order, each to be created and checked before the next */
+  readonly pending: readonly PendingFile[];
+  /** by name id */
+  readonly peers: Readonly<Record<string, PeerState>>;
+}
+
+/** Storage as the sync engine sees it: the engine is handed this and reaches the record through nothing else (P1). */
+export interface SyncStoreImpl {
+  /** where sync stands; undefined while this vault has no name id here (sync off) */
+  state(): Promise<SyncState | undefined>;
+  /** keeps it whole, in one transaction; refused for another vault or name id than the stored ones */
+  save(next: SyncState): Promise<void>;
+  /**
+   * This device's own lines stored after `afterSeq`, in storing order (each with its storing number), and the highest
+   * storing number looked at (`afterSeq` when the log holds nothing later). Needs the record open: each line is opened
+   * to read its device (R2-5).
+   */
+  ownUnsent(afterSeq: number): Promise<{ readonly rows: readonly ChangeRow[]; readonly through: number }>;
+  apply(rows: readonly ChangeRow[], opts: ApplyOptions): Promise<Result<ApplyOutcome>>;
+  /** takes numbers for `count` new files of a kind: the first, the rest following (takeFileNumbers) */
+  takeNumbers(kind: FileCounter, count: number): Promise<number>;
+  /** takes the sequence for this device's next manifest (takeManifestSeq) */
+  takeManifestSeq(): Promise<number>;
+}
+
+const NAME_ID = 'name_id';
+const STATE = 'state';
+const DIGEST = /^[0-9a-f]{64}$/;
+const FILE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+const STATE_KEYS = new Set(['manifestId', 'seq', 'listed', 'uploadedTo', 'entries', 'pending', 'peers']);
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isCountValue = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const isKind = (v: unknown): v is SegmentKind => v === 'seg' || v === 'relay';
+const isFileId = (v: unknown): v is string => typeof v === 'string' && FILE_ID.test(v);
+const isDigest = (v: unknown): v is string => typeof v === 'string' && DIGEST.test(v);
+
+function isEntry(v: unknown): v is ManifestEntry {
+  return isObj(v) && Object.keys(v).length === 5 && isKind(v.kind) && isFileNumber(v.n) && isFileId(v.fileId)
+    && isDigest(v.digest) && isCountValue(v.lines) && v.lines >= 1;
+}
+
+function isPending(v: unknown): v is PendingFile {
+  return isObj(v) && Object.keys(v).length === 6 && isKind(v.kind) && isFileNumber(v.n) && isFileId(v.fileId)
+    && isCountValue(v.from) && isCountValue(v.to) && v.to >= v.from && Array.isArray(v.tries)
+    && v.tries.every(t => isObj(t) && Object.keys(t).length === 2 && isDigest(t.digest) && isCountValue(t.lines) && t.lines >= 1);
+}
+
+function isPeer(v: unknown): v is PeerState {
+  return isObj(v) && Object.keys(v).length === 3 && isFileId(v.manifestId) && isCountValue(v.seq)
+    && Array.isArray(v.applied) && v.applied.every(isFileNumber);
+}
+
+type Kept = Omit<SyncState, 'vaultId' | 'tag' | 'nameId'>;
+
+/** The kept part of a state, checked field by field; throws when it won't read. */
+function keptOf(text: unknown): Kept {
+  let v: unknown;
+  try {
+    v = typeof text === 'string' ? JSON.parse(text) : undefined;
+  } catch {
+    v = undefined;
+  }
+  const fine = isObj(v) && Object.keys(v).every(k => STATE_KEYS.has(k))
+    && (v.manifestId === undefined || isFileId(v.manifestId)) && isCountValue(v.seq) && typeof v.listed === 'boolean'
+    && isCountValue(v.uploadedTo) && Array.isArray(v.entries) && v.entries.every(isEntry)
+    && Array.isArray(v.pending) && v.pending.every(isPending)
+    && isObj(v.peers) && Object.entries(v.peers).every(([name, p]) => isNameId(name) && isPeer(p));
+  if (!fine) throw new Error('the sync state kept on this device won\'t read');
+  return v as unknown as Kept;
+}
+
+const EMPTY: Kept = { seq: 0, listed: false, uploadedTo: 0, entries: [], pending: [], peers: {} };
+
+/** The kept part only, every field copied out (nothing else of the caller's object is kept). */
+function keptText(s: SyncState): string {
+  const kept: Kept = {
+    ...(s.manifestId !== undefined ? { manifestId: s.manifestId } : {}),
+    seq: s.seq, listed: s.listed, uploadedTo: s.uploadedTo, entries: s.entries, pending: s.pending, peers: s.peers,
+  };
+  return JSON.stringify(kept);
+}
+
+/** The SyncStore over an open record (sync/engine/state.ts's SyncStore is this shape). */
+export function syncStore(core: RecordCore): SyncStoreImpl {
+  const db = core.db;
+  return {
+    async state() {
+      const [vault, nameId] = await Promise.all([db.vault.get('main'), readSync(db, NAME_ID)]);
+      if (!vault || nameId === undefined) return undefined;
+      if (!isNameId(nameId)) throw new Error('the sync name id kept on this device won\'t read');
+      const text = await readSync(db, STATE);
+      const kept = text === undefined ? EMPTY : keptOf(text);
+      return { vaultId: vault.vault_id, tag: await vaultTag(vault.vault_id), nameId, ...kept };
+    },
+    async save(next) {
+      const text = keptText(next);
+      keptOf(text);   // never keeps what it couldn't read back
+      await db.transaction('rw', db.vault, db.device, async () => {
+        const vault = await db.vault.get('main');
+        if (!vault || vault.vault_id !== next.vaultId) throw new Error('the sync state is for another vault');
+        if ((await readSync(db, NAME_ID)) !== next.nameId) throw new Error('the sync state is for another name id');
+        await db.device.put(syncRow(vault.vault_id, STATE, text));
+      });
+    },
+    async ownUnsent(afterSeq) {
+      const session = core.session;
+      if (!session) throw new Error('the record is locked');
+      const rows: ChangeRow[] = [];
+      let through = afterSeq;
+      for (const stored of await db.changes.where('seq').above(afterSeq).sortBy('seq')) {
+        through = Math.max(through, stored.seq ?? through);
+        const { seq: _seq, ...row } = stored;
+        let device: string;
+        try {
+          device = (await openLine(session.cipher, row)).device;
+        } catch {
+          continue;   // a line that won't open is no line this device can vouch for as its own
+        }
+        if (device === session.deviceId) rows.push(stored);
+      }
+      return { rows, through };
+    },
+    apply: (rows, opts) => core.apply(rows, opts),
+    takeNumbers: (kind, count) => takeFileNumbers(db, kind, count),
+    takeManifestSeq: () => takeManifestSeq(db),
+  };
 }
