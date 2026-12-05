@@ -37,6 +37,7 @@ function noteWords(n: SyncView['notes'][number]): string {
     case 'refused-after-update': return 'The update did not take some of the changes that waited.';
     case 'passphrase-changed': return 'The passphrase was changed on another device: use the new one here too.';
     case 'removed-here': return 'This device was removed on another device. It no longer syncs.';
+    case 'new-key-waits': return 'Another device made a new sync key. New changes wait until this device is confirmed again.';
   }
 }
 

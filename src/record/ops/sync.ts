@@ -324,6 +324,64 @@ export interface SyncStoreImpl {
   keepWipeDone(mark: number): Promise<void>;
   /** of these line ids, the ones the log no longer holds */
   missing(ids: readonly string[]): Promise<Set<string>>;
+  /** what a removal or a recovery still owes Drive (R5-3, R5-4); nothing owed when none is kept */
+  owed(): Promise<OwedWork>;
+  keepOwed(next: OwedWork): Promise<void>;
+}
+
+// ---- work owed to Drive (R5-3, R5-4) ----
+// What a removal or a recovery after a Drive loss still has to put in Drive, kept on the device before anything goes
+// up, so a run cut off part-way (offline, a full Drive, a lock, a crash) finishes at a later run and nothing is done
+// twice: `rekey`, a new S still to make after a Drive loss on a vault with removals; `relay`, the devices whose lines
+// still go up again as relays; `files`, files whose Drive ids were made before they were kept (a removed list, an skey
+// file), created in order once the manifest naming the relays is up. A removal keeps its debt in its own write, a new S
+// in the write that keeps it. While anything is owed, no removed device's file is deleted (recover.ts tidy).
+
+const OWED = 'owed';
+
+/** A file owed to Drive: created under `id` (made before it was kept), `bytes` as base64url. */
+export interface OwedFile {
+  readonly id: string;
+  readonly name: string;
+  readonly bytes: string;
+}
+
+export interface OwedWork {
+  readonly rekey: boolean;
+  /** device ids */
+  readonly relay: readonly string[];
+  readonly files: readonly OwedFile[];
+}
+
+export const NOTHING_OWED: OwedWork = { rekey: false, relay: [], files: [] };
+
+const BASE64URL = /^[A-Za-z0-9_-]+$/;
+
+export function isOwed(v: unknown): v is OwedWork {
+  return isObj(v) && Object.keys(v).length === 3 && typeof v.rekey === 'boolean'
+    && Array.isArray(v.relay) && v.relay.every(d => typeof d === 'string' && d !== '')
+    && Array.isArray(v.files) && v.files.every(f => isObj(f) && Object.keys(f).length === 3 && isFileId(f.id)
+      && typeof f.name === 'string' && f.name !== '' && typeof f.bytes === 'string' && BASE64URL.test(f.bytes));
+}
+
+/** The kept debt, or nothing owed; throws when it won't read (a debt is never taken as paid). */
+export async function readOwed(db: RecordDb): Promise<OwedWork> {
+  const text = await readSync(db, OWED);
+  if (text === undefined) return NOTHING_OWED;
+  let v: unknown;
+  try {
+    v = typeof text === 'string' ? JSON.parse(text) : undefined;
+  } catch {
+    v = undefined;
+  }
+  if (!isOwed(v)) throw new Error('the work owed to Drive kept on this device won\'t read');
+  return v;
+}
+
+/** The device row holding `owed`, bound to the vault, for a write that keeps it with other rows. */
+export function owedRow(vaultId: string, owed: OwedWork): DeviceRow {
+  if (!isOwed(owed)) throw new TypeError('not work owed to Drive');
+  return syncRow(vaultId, OWED, JSON.stringify({ rekey: owed.rekey, relay: [...owed.relay], files: owed.files.map(f => ({ id: f.id, name: f.name, bytes: f.bytes })) }));
 }
 
 const NAME_ID = 'name_id';
@@ -510,6 +568,12 @@ export function syncStore(core: RecordCore): SyncStoreImpl {
       const held = await db.changes.bulkGet([...ids]);
       return new Set(ids.filter((_, i) => held[i] === undefined));
     },
+    owed: () => readOwed(db),
+    keepOwed: next => db.transaction('rw', db.vault, db.device, async () => {
+      const vault = await db.vault.get('main');
+      if (!vault) throw new Error('no vault to bind a sync row to');
+      await db.device.put(owedRow(vault.vault_id, next));
+    }),
   };
 }
 
@@ -686,18 +750,19 @@ export function keepJoin(core: RecordCore, rows: JoinRows, mode: JoinMode): Prom
  * device joining afterwards learns which version is safe), in one write: the vault row holding it. Then its skey
  * information is added to what is kept.
  */
-export async function keepRekey(core: RecordCore, rows: { readonly vault: StoredVault; readonly from: number; readonly skey: SkeyInfo }): Promise<Result<void>> {
+export async function keepRekey(core: RecordCore, rows: { readonly vault: StoredVault; readonly from: number; readonly skey: SkeyInfo; readonly owed: OwedWork }): Promise<Result<void>> {
   const db = core.db;
   const kept = await core.write({
-    tables: ['vault'],
+    tables: ['vault', 'device'],
     async prepare() {
       const vault = await db.vault.get('main');
       if (!vault) return invalid('no vault');
       if (vault.generation !== rows.from) return invalid('the vault changed meanwhile');
       if (rows.vault.vault_id !== vault.vault_id || rows.vault.kid !== vault.kid || rows.vault.generation <= rows.from) return invalid('not this vault\'s next row');
-      if (!isSkeyInfo(rows.skey)) return invalid('not what a new sync key makes');
+      if (!isSkeyInfo(rows.skey) || !isOwed(rows.owed)) return invalid('not what a new sync key makes');
       return {
-        puts: [{ table: 'vault', row: rows.vault }],
+        // the skey file still to create is kept in the same write as the S it hands out (R5-4)
+        puts: [{ table: 'vault', row: rows.vault }, { table: 'device', row: owedRow(vault.vault_id, rows.owed) }],
         check: async () => ((await db.vault.get('main'))?.generation === rows.from ? undefined : invalid('the vault changed meanwhile')),
         apply: () => {},
         value: undefined,
@@ -721,11 +786,13 @@ export interface RemovalRows {
   readonly removedBlob: KeptBlob;
   readonly removedCerts: readonly KeptBlob[];
   readonly skey: SkeyInfo;
+  /** what the removal owes Drive from now on (its relays, the removed list's file, S′'s skey file): kept in the same write (R5-3) */
+  readonly owed: OwedWork;
 }
 
 /**
- * Keeps a removal planned on this full device, in one write: the vault row with S′ and the removed list (which only
- * grows). Then the signed list, the removed devices' certificates and S′'s skey information are added to what is kept.
+ * Keeps a removal planned on this full device, in one write: the vault row with S′, the removed list (which only
+ * grows) and the work it owes Drive. Then the signed list, the removed devices' certificates and S′'s skey information are added to what is kept.
  */
 export async function keepRemoval(core: RecordCore, rows: RemovalRows): Promise<Result<void>> {
   const db = core.db;
@@ -736,12 +803,13 @@ export async function keepRemoval(core: RecordCore, rows: RemovalRows): Promise<
       if (!vault) return invalid('no vault');
       if (vault.generation !== rows.from) return invalid('the vault changed meanwhile');
       if (rows.vault.vault_id !== vault.vault_id || rows.vault.kid !== vault.kid || rows.vault.generation <= rows.from) return invalid('not this vault\'s next row');
-      if (!rows.entries.every(isRemovedEntry) || !isSkeyInfo(rows.skey) || !isBlob(rows.removedBlob)) return invalid('not what a removal makes');
+      if (!rows.entries.every(isRemovedEntry) || !isSkeyInfo(rows.skey) || !isBlob(rows.removedBlob) || !isOwed(rows.owed)) return invalid('not what a removal makes');
       const all = mergeRemoved(await readRemoved(db), rows.entries);
       return {
         puts: [
           { table: 'vault', row: rows.vault },
           { table: 'device', row: syncRow(vault.vault_id, REMOVED, JSON.stringify(all)) },
+          { table: 'device', row: owedRow(vault.vault_id, rows.owed) },
         ],
         check: async () => ((await db.vault.get('main'))?.generation === rows.from ? undefined : invalid('the vault changed meanwhile')),
         apply: () => {},

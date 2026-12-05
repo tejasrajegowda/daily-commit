@@ -9,9 +9,13 @@ import { statusOf, SyncNotes, type RunEnd, type SyncNote, type SyncStatus } from
 //   row changed; every run looks, and calls Drive only when something changed), then a push.
 // - After a write: a push once 5 s have passed with no other write, so a burst of taps is one segment. A run that
 //   finds the last pull unfinished (offline, say) pulls first.
-// - At lock: one push inside the lock's own budget. The lock never waits for it: the session is dropped at once,
+// - At lock: one push inside the lock's own budget (never a pull, even when the unlock's pull didn't read through: R5-7). The lock never waits for it: the session is dropped at once,
 //   the push is stopped when the budget ends (or when the lock is through), and what didn't fit goes next time.
 // - While locked nothing runs and nothing is held: no timer, no keys, no Drive.
+// - Once a pull finds this device removed, the session ends: nothing more of it reaches Drive (R5-5); an unlock that
+//   begins removed runs nothing and says so.
+// - Work that changes what runs seal under or upload (turning sync on, removing a device) is queued as an exclusive job
+//   between runs, with a signal a lock aborts at once (R5-2).
 // Runs never overlap: each waits for the one before. A run that fails says a calm status and nothing else; the next
 // unlock or write tries again. The notes (design §6.2) are collected afresh at every unlock, each said once.
 
@@ -38,8 +42,11 @@ export type RunContext = Omit<PullCtx, 'notes' | 'signal'> & {
 };
 
 export interface LifecycleDeps {
-  /** what this unlock syncs with, or undefined while sync is off (then nothing reaches Drive) */
-  readonly begin: () => Promise<RunContext | undefined>;
+  /**
+   * what this unlock syncs with, or undefined while sync is off (then nothing reaches Drive), or 'removed' once this
+   * device knows it was removed on another device (then nothing reaches Drive, and the note says why)
+   */
+  readonly begin: () => Promise<RunContext | 'removed' | undefined>;
   readonly pull?: (ctx: PullCtx) => Promise<PullResult>;
   readonly push?: (ctx: EngineCtx) => Promise<PushResult>;
   readonly timers?: Timers;
@@ -66,6 +73,11 @@ export interface SyncHandle {
   holding(): boolean;
   /** resolves once no run is under way */
   settled(): Promise<void>;
+  /**
+   * Runs `job` alone, between runs: after the run under way, and before any run asked for after it. Its signal is
+   * aborted by the next lock, at once (and is aborted already when the record locked since the last unlock).
+   */
+  exclusive<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
 
 const realTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: h => clearTimeout(h as ReturnType<typeof setTimeout>) };
@@ -77,6 +89,8 @@ interface Session {
   authorized: boolean;
   /** whether the last pull read everything through */
   pulled: boolean;
+  /** a pull found this device removed: nothing more runs in this session */
+  off: boolean;
 }
 
 export function startSync(deps: LifecycleDeps): SyncHandle {
@@ -93,6 +107,10 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   /** an unlock still working out what it syncs with: a run is about to be queued, so settled() waits for it too */
   let opening: Promise<void> = Promise.resolve();
   let view: SyncView = { status: 'off', notes: [] };
+  /** locked since the last unlock: an exclusive job asked for now starts aborted */
+  let locked = false;
+  /** the exclusive jobs asked for and not ended: a lock aborts them at once */
+  const jobs = new Set<AbortController>();
 
   const show = (next: Partial<SyncView>): void => {
     view = { ...view, ...next };
@@ -130,10 +148,10 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
     return false;
   }
 
-  /** A run for session `s`: a pull first when asked or when the last one didn't read through, then a push. */
-  async function run(s: Session, withPull: boolean): Promise<void> {
+  /** A run for session `s`: a pull first when asked or when the last one didn't read through (never at lock), then a push. */
+  async function run(s: Session, withPull: boolean, atLock = false): Promise<void> {
     const signal = s.controller.signal;
-    if (signal.aborted) return;
+    if (signal.aborted || s.off) return;
     const refresh = async (): Promise<void> => {
       if (s.ctx.refresh === undefined) return;
       const keys = await s.ctx.refresh();
@@ -144,14 +162,20 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       await refresh();
       if (signal.aborted) return;
       let status: SyncStatus | undefined;
-      if (withPull || !s.pulled) {
+      if (withPull || (!s.pulled && !atLock)) {
         const r = await pull(ctxOf(s));
         if (signal.aborted) return;
+        if (r.status === 'off') {
+          // removed on another device (or sync turned off here): the session ends, nothing more reaches Drive
+          s.off = true;
+          show({ status: 'off', notes: [...view.notes, ...r.notes] });
+          return;
+        }
         await refresh();
         if (signal.aborted) return;
         s.pulled = r.end === 'done';
         show({ notes: [...view.notes, ...r.notes] });
-        if (r.end !== 'done' || r.status === 'off') {
+        if (r.end !== 'done') {
           show({ status: r.status });
           return;
         }
@@ -166,6 +190,9 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
           show({ status: statusOf(published) });
           return;
         }
+        // a new S made there (after a Drive loss) is sealed under at once
+        await refresh();
+        if (signal.aborted) return;
       }
       const pushed = await push(ctxOf(s));
       if (signal.aborted) return;
@@ -191,11 +218,12 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   }
 
   async function unlock(): Promise<void> {
+      locked = false;
       stopTimer();
       session?.controller.abort();
       session = undefined;
       const mine = ++turn;
-      let ctx: RunContext | undefined;
+      let ctx: RunContext | 'removed' | undefined;
       try {
         ctx = await deps.begin();
       } catch {
@@ -208,7 +236,11 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
         show({ status: 'off', notes: [] });
         return;
       }
-      const s: Session = { ctx, controller: new AbortController(), notes: new SyncNotes(), authorized: false, pulled: false };
+      if (ctx === 'removed') {
+        show({ status: 'off', notes: [{ kind: 'removed-here' }] });
+        return;
+      }
+      const s: Session = { ctx, controller: new AbortController(), notes: new SyncNotes(), authorized: false, pulled: false, off: false };
       session = s;
       show({ status: 'catching-up', notes: [] });
       void enqueue(() => run(s, true));
@@ -233,14 +265,33 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
 
     async onLock(budget) {
       turn++;
+      locked = true;
       stopTimer();
+      for (const job of jobs) job.abort();   // turning on or a removal under way stops at its next step
       const s = session;
       session = undefined;           // nothing of the session is held from here: the next run starts only at unlock
       if (s === undefined) return;
       // one push inside the lock's budget; a run already under way is that push's place in the queue
-      const lockPush = enqueue(() => run(s, false));
+      const lockPush = enqueue(() => run(s, false, true));
       await Promise.race([budget.then(() => {}, () => {}), lockPush]);
       s.controller.abort();
+    },
+
+    exclusive<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
+      const controller = new AbortController();
+      if (locked) controller.abort();
+      jobs.add(controller);
+      return new Promise<T>((resolve, reject) => {
+        void enqueue(async () => {
+          try {
+            resolve(await job(controller.signal));
+          } catch (e) {
+            reject(e);
+          } finally {
+            jobs.delete(controller);
+          }
+        });
+      });
     },
 
     status: () => view,

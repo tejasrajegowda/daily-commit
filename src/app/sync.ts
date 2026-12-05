@@ -1,5 +1,5 @@
 import type { RecordCore } from '../record/core.ts';
-import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readVaultRow, syncStore, vaultOrigin } from '../record/ops/sync.ts';
+import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readVaultRow, syncStore, vaultOrigin } from '../record/ops/sync.ts';
 import { tick } from '../sync/merge/hlc.ts';
 import { Approver, type MasterDoor } from '../sync/keys/joinFlow.ts';
 import { approverVault, driveChannel, type FinishJoinDeps } from '../sync/engine/joinOverDrive.ts';
@@ -9,9 +9,10 @@ import { verifyCert, type Certificate } from '../sync/keys/cert.ts';
 import { openDeviceKeys } from '../sync/keys/deviceKeys.ts';
 import { addReceivedSyncKey, openSyncKeys, syncIsOn, type SyncKeys } from '../sync/keys/syncKeys.ts';
 import { startSync, type RunContext, type SyncView, type Timers } from '../sync/engine/lifecycle.ts';
-import type { DriveTransport } from '../sync/engine/transport.ts';
+import { lockGated, type DriveTransport } from '../sync/engine/transport.ts';
+import { isRemoved } from '../sync/format/removed.ts';
 import { blobOf, publishOwn, sealingFor, turnOn as turnOnWith, type OwnCtx, type TurnOnDeps, type TurnOnResult } from '../sync/engine/turnOn.ts';
-import { recover, rewriteWiped, tidy, type KeepCtx } from '../sync/engine/recover.ts';
+import { finishOwed, recover, rewriteWiped, settleOwed, tidy, type KeepCtx } from '../sync/engine/recover.ts';
 import type { RunEnd } from '../sync/engine/status.ts';
 import type { EngineCtx } from '../sync/engine/state.ts';
 import type { SyncKeyVersion } from '../sync/format/skey.ts';
@@ -82,11 +83,12 @@ export const NOT_READY = 'the record is still being prepared: open it again';
 class NotReady extends Error {}
 
 /** What turning sync on needs from this record. The record must be open. */
-export function turnOnDeps(core: RecordCore, drive: DriveTransport, random: Random): TurnOnDeps {
+export function turnOnDeps(core: RecordCore, drive: DriveTransport, random: Random, signal?: AbortSignal): TurnOnDeps {
   const session = core.session;
   if (!session) throw new Error('the record is locked');
   return {
     drive, store: syncStore(core), random, now: core.now, deviceId: session.deviceId,
+    ...(signal !== undefined ? { signal } : {}),
     rows: () => vaultRows(core),
     origin: () => vaultOrigin(core),
     keep: rows => keepTurnOn(core, rows),
@@ -96,6 +98,8 @@ export function turnOnDeps(core: RecordCore, drive: DriveTransport, random: Rand
 export function appSync(deps: AppSyncDeps): AppSync {
   const { core } = deps;
   let held: SessionKeys | undefined;
+  /** the approvals handed out since the last unlock: a lock closes their way to Drive */
+  const approvals = new Set<AbortController>();
   let made: Promise<DriveTransport | undefined> | undefined;
   const drive = (): Promise<DriveTransport | undefined> => (made ??= deps.drive());
   const listeners = new Set<() => void>();
@@ -110,14 +114,20 @@ export function appSync(deps: AppSyncDeps): AppSync {
     deps.onChange?.();
   };
 
-  /** What this unlock syncs with, or undefined while sync is off here. Nothing reaches Drive before sync is on. */
-  async function begin(): Promise<RunContext | undefined> {
+  /**
+   * What this unlock syncs with, or undefined while sync is off here, or 'removed' once this device knows it was
+   * removed (R5-5: then nothing of it reaches Drive again). Nothing reaches Drive before sync is on.
+   */
+  async function begin(): Promise<RunContext | 'removed' | undefined> {
     const session = core.session;
     const keys = held;
     if (!session || keys === undefined) return undefined;
     const store = syncStore(core);
     const setup = await store.setup();
     if (setup === undefined) return undefined;
+    const known = await store.removed();
+    const here = (await readDeviceId(core.db)) ?? session.deviceId;
+    if (isRemoved(known, { nameId: setup.nameId }) || isRemoved(known, { device: here })) return 'removed';
     // the log must hold every row before anything goes up or comes in (ledger N2/N3): waited for, calmly
     if (!(await logReady(core))) throw new NotReady();
     // the vault row alone: a device joined by approval holds no copy of M until it adopts them, and a words-off one never
@@ -135,10 +145,18 @@ export function appSync(deps: AppSyncDeps): AppSync {
       return c;
     };
     const common = { drive: transport, store, now: core.now, originDevice: origin };
-    /** what every run does beside pull and push: recover after a Drive loss, rewrite after a wipe, then its own files */
+    /** after a push that went through: the files kept as owed (a removed list, an skey file), then the tidy */
+    const after = async (ctx: EngineCtx): Promise<RunEnd> => {
+      const owed = await finishOwed(ctx);
+      return owed === 'done' ? tidy(ctx) : owed;
+    };
+    /**
+     * what every run does beside pull and push: recover after a Drive loss, the work kept as owed (a new S, relays: a
+     * removal or a recovery cut off part-way, R5-3/R5-4), rewrite after a wipe, then its own files
+     */
     const publishWith = (own: Omit<OwnCtx & KeepCtx, keyof EngineCtx>) => async (ctx: EngineCtx): Promise<RunEnd> => {
       const full: OwnCtx & KeepCtx = { ...ctx, ...own };
-      for (const stepOf of [recover, rewriteWiped]) {
+      for (const stepOf of [recover, settleOwed, rewriteWiped]) {
         const end = await stepOf(full);
         if (end !== 'done') return end;
       }
@@ -150,7 +168,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
       return {
         ...common, keys: await sealingFor(read, keys.versions, store), me: keys.device, cert: await certOf(keys.vkPub),
         refresh: () => sealingFor(read, keys.versions, store),
-        publish: publishWith({ certBlob: blob }), after: tidy,
+        publish: publishWith({ certBlob: blob }), after,
       };
     }
     const m = keys.sync;
@@ -177,7 +195,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
     };
     return {
       ...common, keys: await sealingFor(sync, rows.vault.keys.s ?? [], store), me, cert: await certOf(sync.vkPub), master: m.base, receiveKey,
-      refresh, after: tidy,
+      refresh, after,
       publish: ctx => publishWith({
         certBlob: blob, base: m.base, relayLines: devices => originLines(core, devices),
         rekey: () => rekeyAfterLoss({
@@ -190,13 +208,21 @@ export function appSync(deps: AppSyncDeps): AppSync {
 
   const handle = startSync({ begin, onChange: changed, ...(deps.timers !== undefined ? { timers: deps.timers } : {}) });
 
-  return {
+  /** this unlock's context for work outside the runs (an approval, a removal): undefined unless sync is on and running */
+  const context = async (): Promise<RunContext | undefined> => {
+    const ctx = await begin();
+    return ctx === 'removed' ? undefined : ctx;
+  };
+
+  const api: AppSync = {
     unlocked(keys) {
       held = keys === undefined ? undefined : 'wordsOff' in keys ? keys : { sync: keys.sync };
       void handle.onUnlock();
     },
     locking(budget) {
       held = undefined;
+      for (const a of approvals) a.abort();
+      approvals.clear();
       void handle.onLock(budget);
     },
     wrote: () => handle.onWrite(),
@@ -205,8 +231,18 @@ export function appSync(deps: AppSyncDeps): AppSync {
       if (!(await logReady(core))) return { kind: 'Invalid', reason: NOT_READY };
       const transport = await drive();
       if (transport === undefined) return { kind: 'NoDrive' };
-      const r = await turnOnWith(turnOnDeps(core, transport, deps.random), secret);
-      if (r.kind === 'On' && core.session) {
+      // between runs, and stopped by a lock: nothing of it reaches Drive after the lock (R5-2)
+      let lockedSince = false;
+      const r = await handle.exclusive(async (signal): Promise<TurnOnResult> => {
+        try {
+          if (!core.session || signal.aborted) return { kind: 'Locked' };
+          return await turnOnWith(turnOnDeps(core, lockGated(transport, signal), deps.random, signal), secret);
+        } finally {
+          lockedSince = signal.aborted;
+        }
+      });
+      // on, and still unlocked: it syncs from now on; a lock meanwhile leaves the rest to the next unlock
+      if (r.kind === 'On' && core.session && !lockedSince) {
         held = { sync: r.held };
         await handle.onUnlock();             // syncs from now on, as after an unlock
       }
@@ -223,30 +259,42 @@ export function appSync(deps: AppSyncDeps): AppSync {
     async approval(door) {
       const keys = held;
       if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return undefined;
-      const ctx = await begin();
+      // its way to Drive closes at the next lock: an approval spans several screens, never a lock (R5-2)
+      const gate = new AbortController();
+      approvals.add(gate);
+      const ctx = await context();
       const state = await syncStore(core).state();
       const row = await readVaultRow(core.db);
-      if (ctx === undefined || state === undefined || row === undefined) return undefined;
-      if ((await ctx.drive.authorize(false)) !== 'ready') return undefined;
-      return new Approver({ channel: driveChannel(ctx.drive), clock: core.now, random: deps.random, nameId: state.nameId, vault: await approverVault(ctx, row), openMaster: door });
+      if (ctx === undefined || state === undefined || row === undefined || gate.signal.aborted) return undefined;
+      const gated = { ...ctx, drive: lockGated(ctx.drive, gate.signal), signal: gate.signal };
+      if ((await gated.drive.authorize(false)) !== 'ready') return undefined;
+      return new Approver({ channel: driveChannel(gated.drive), clock: core.now, random: deps.random, nameId: state.nameId, vault: await approverVault(gated, row), openMaster: door });
     },
     async remove(target) {
       const keys = held;
       if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return { kind: 'Off' };
       const m = keys.sync;
-      const ctx = await begin();
-      const setup = await syncStore(core).setup();
-      if (ctx === undefined || setup === undefined) return { kind: 'Off' };
-      const auth = await ctx.drive.authorize(false);
-      if (auth !== 'ready') return { kind: 'Unfinished', reason: auth, keys: ctx.keys };
-      const r = await removeDevice({
-        ...ctx, certBlob: blobOf(setup.cert), base: m.base, master: m.master, random: deps.random,
-        lines: devices => originLines(core, devices),
-        keep: rows => keepRemoval(core, rows),
-        clock: () => tick(core.session?.hlc, core.now()),
-      }, target);
+      // between runs (no run seals under the old S once S′ is kept, no two pushes overlap), stopped by a lock (R5-2)
+      const r = await handle.exclusive(async (signal): Promise<RemoveResult | { readonly kind: 'Off' }> => {
+        const ctx = await context();
+        const setup = await syncStore(core).setup();
+        if (ctx === undefined || setup === undefined || signal.aborted) return { kind: 'Off' };
+        const gated = { ...ctx, drive: lockGated(ctx.drive, signal), signal };
+        const auth = await gated.drive.authorize(false);
+        if (auth !== 'ready') return { kind: 'Unfinished', reason: auth, keys: ctx.keys };
+        return removeDevice({
+          ...gated, certBlob: blobOf(setup.cert), base: m.base, master: m.master, random: deps.random,
+          lines: devices => originLines(core, devices),
+          keep: rows => keepRemoval(core, rows),
+          clock: () => tick(core.session?.hlc, core.now()),
+        }, target);
+      });
       changed();
       return r;
     },
   };
+  // every way of locking the record (a restore, a failed unlock) locks sync with it, at once (R5-1)
+  // (the lock machine's own leave told sync first, with the lock's budget: this second word then finds nothing to drop)
+  core.onLock(() => api.locking(Promise.resolve()));
+  return api;
 }

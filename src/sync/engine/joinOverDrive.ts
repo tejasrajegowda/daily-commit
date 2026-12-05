@@ -137,6 +137,11 @@ export interface FinishJoinDeps {
   readonly heldVaultId: string | undefined;
   /** enrols this device's own unlock with what the join gave (a full device's M, a words-off device's copy) */
   readonly enrol: (atRest: KeysAtRest) => Promise<boolean>;
+  /**
+   * undoes `enrol` when the rows were then not kept: the device's own unlock as it was before (the previous copy on a
+   * re-join, none on a new device). The phone's wiring comes with the screens; until then a stand-in or nothing.
+   */
+  readonly unenrol?: () => Promise<void>;
   /** keeps the join in the record (record/ops/sync.ts keepJoin) */
   readonly keep: (rows: JoinRows, mode: JoinMode) => Promise<Result<void>>;
   /** a record of another vault: its locked export, saved before it is replaced (the existing export path) */
@@ -169,8 +174,18 @@ export async function finishJoin(deps: FinishJoinDeps, result: JoinResult | Pass
     };
     const keepIt = async (): Promise<FinishJoinResult> => {
       if (!(await deps.enrol(result.atRest))) return { kind: 'NotEnrolled' };
-      const kept = await deps.keep(rows, mode);
-      return kept.kind === 'Saved' ? { kind: 'Joined', mode } : { kind: 'NotKept', result: kept };
+      // rows not kept (or a fault keeping them): the enrolment is undone, so the device unlock never holds keys whose
+      // certificate the record doesn't (R5-9)
+      let kept: Result<void>;
+      try {
+        kept = await deps.keep(rows, mode);
+      } catch (e) {
+        await deps.unenrol?.();
+        throw e;
+      }
+      if (kept.kind === 'Saved') return { kind: 'Joined', mode };
+      await deps.unenrol?.();
+      return { kind: 'NotKept', result: kept };
     };
     if (mode !== 'replace') return await keepIt();
     if (deps.exportLocked === undefined) return { kind: 'NotExported', outcome: 'NoSave' };

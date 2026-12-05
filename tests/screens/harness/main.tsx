@@ -159,6 +159,7 @@ function failableCore(core: RecordCore): { readonly core: RecordCore; failNext()
       hasVault: core.hasVault,
       unlock: core.unlock,
       lock: core.lock,
+      onLock: core.onLock,
       write<T>(spec: WriteSpec<T>) {
         if (failing) { failing = false; return Promise.reject(new Error('CANARY-TEST injected write failure')); }
         // the refusal comes back from storage a moment later, as a real one does, not within the tap

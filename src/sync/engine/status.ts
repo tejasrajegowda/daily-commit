@@ -22,7 +22,12 @@ export type SyncNote =
   /** the passphrase was changed on another device: use the new one here too (§4.2) */
   | { readonly kind: 'passphrase-changed' }
   /** this device was removed on another device: it no longer syncs (§3.5) */
-  | { readonly kind: 'removed-here' };
+  | { readonly kind: 'removed-here' }
+  /**
+   * another device made a new sync key (after a removal), and this device without the words can't keep it yet: what
+   * is sealed under it waits until it is confirmed here (R5-6; the confirmation itself is a later step)
+   */
+  | { readonly kind: 'new-key-waits' };
 
 /** What a refusal is reported about: the device whose lines or files were refused. */
 export interface RefusalReport {

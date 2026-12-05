@@ -34,3 +34,24 @@ export function driveErrorOf(e: unknown): DriveError | undefined {
   const kind = (e as Error & { kind?: unknown }).kind;
   return KINDS.has(kind) ? (kind as DriveError) : undefined;
 }
+
+/**
+ * The same Drive, closed by `signal`: once it is aborted (the app locked) every call throws before it reaches Drive.
+ * What sync hands work that runs outside a run's own steps (an approval spanning several screens, turning sync on, a
+ * removal), so no call of theirs reaches Drive after a lock (R5-2).
+ */
+export function lockGated(drive: DriveTransport, signal: AbortSignal): DriveTransport {
+  const open = (): void => {
+    if (signal.aborted) throw new Error('the record locked: nothing more reaches Drive');
+  };
+  return {
+    authorize: async interactive => { open(); return drive.authorize(interactive); },
+    list: async () => { open(); return drive.list(); },
+    generateIds: async count => { open(); return drive.generateIds(count); },
+    create: async (id, name, bytes) => { open(); return drive.create(id, name, bytes); },
+    update: async (id, bytes) => { open(); return drive.update(id, bytes); },
+    read: async id => { open(); return drive.read(id); },
+    remove: async id => { open(); return drive.remove(id); },
+    forget: async () => { open(); return drive.forget(); },
+  };
+}

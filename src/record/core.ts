@@ -127,6 +127,12 @@ export interface RecordCore {
    * or undefined if nothing was open.
    */
   lock<T = void>(beforeDrop?: (session: Session) => Promise<T>): Promise<T | undefined>;
+  /**
+   * Tells `listener` whenever a lock of the open record is asked for, at once (before any write still under way has
+   * finished), whoever asks: the lock machine, a restore, a failed unlock. Sync listens, so no way of locking can leave
+   * its keys held or its runs going (R5-1). Returns the way to stop listening.
+   */
+  onLock(listener: () => void): () => void;
   /** one write, for the operations in record/ */
   write<T>(spec: WriteSpec<T>): Promise<Result<T>>;
   /**
@@ -254,6 +260,7 @@ export function openRecord(deps: RecordDeps): RecordCore {
   const rules = deps.rules ?? RULES;
   const serial = writeQueue();
   let session: Session | undefined;
+  const lockListeners = new Set<() => void>();
 
   async function commit(tables: readonly TableName[], puts: readonly Put[], check?: Plan<unknown>['check'], log?: CommitLog): Promise<CommitOutcome> {
     let wipes: readonly Wipe[] = [];
@@ -351,14 +358,29 @@ export function openRecord(deps: RecordDeps): RecordCore {
         ...((opts?.wordsOff === true || cipher.wordsOff === true) && { wordsOff: true }),
       };
     }),
-    lock: <T>(beforeDrop?: (session: Session) => Promise<T>) => serial(async (): Promise<T | undefined> => {
-      const open = session;
-      try {
-        return open && beforeDrop ? await beforeDrop(open) : undefined;
-      } finally {
-        session = undefined;
+    lock: <T>(beforeDrop?: (session: Session) => Promise<T>) => {
+      if (session) {
+        for (const l of [...lockListeners]) {
+          try {
+            l();
+          } catch {
+            // a listener that fails never stops the lock
+          }
+        }
       }
-    }),
+      return serial(async (): Promise<T | undefined> => {
+        const open = session;
+        try {
+          return open && beforeDrop ? await beforeDrop(open) : undefined;
+        } finally {
+          session = undefined;
+        }
+      });
+    },
+    onLock(listener) {
+      lockListeners.add(listener);
+      return () => { lockListeners.delete(listener); };
+    },
     write: <T>(spec: WriteSpec<T>) => serial(async (): Promise<Result<T>> => {
       const s = session;
       if (!s) return locked();

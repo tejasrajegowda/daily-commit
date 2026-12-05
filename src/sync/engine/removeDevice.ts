@@ -11,7 +11,9 @@ import type { SkeyInfo } from '../format/skey.ts';
 import type { StoredVault } from '../../vault/stored.ts';
 import { openSyncKeys, sealingKeys, type SyncKeys } from '../keys/syncKeys.ts';
 import { push } from './push.ts';
-import { uploadRelays } from './recover.ts';
+import { finishOwed, uploadRelays } from './recover.ts';
+import type { OwedWork } from '../../record/ops/sync.ts';
+import { toBase64url } from '../../vault/encoding.ts';
 import { keptBlob, type OwnCtx } from './turnOn.ts';
 import { driveErrorOf, type DriveError } from './transport.ts';
 
@@ -27,6 +29,9 @@ import { driveErrorOf, type DriveError } from './transport.ts';
 // the account): the removed device is cut off by the list and by S′, never by Google.
 // Said plainly (R3-1): a words-off device removed reads nothing new; a full device keeps M and can always come back
 // by passphrase as a new device. The screen says so.
+
+/** Whether the run was stopped (the app locked); read each time, never narrowed. */
+const stopped = (ctx: { readonly signal?: AbortSignal | undefined }): boolean => ctx.signal?.aborted === true;
 
 /** What a removal is handed: a run of this full device, with M's AES import and the record's part. */
 export interface RemoveCtx extends OwnCtx {
@@ -54,7 +59,7 @@ export type RemoveResult =
 export interface RekeyCtx extends OwnCtx {
   readonly master: CryptoKey;
   /** keeps the new row (record/ops/sync.ts keepRekey) */
-  readonly keepRekey: (rows: { readonly vault: StoredVault; readonly from: number; readonly skey: SkeyInfo }) => Promise<Result<void>>;
+  readonly keepRekey: (rows: { readonly vault: StoredVault; readonly from: number; readonly skey: SkeyInfo; readonly owed: OwedWork }) => Promise<Result<void>>;
   readonly clock: () => Hlc;
   readonly random?: Random;
 }
@@ -69,7 +74,10 @@ export interface RekeyCtx extends OwnCtx {
 export async function rekeyAfterLoss(ctx: RekeyCtx): Promise<void> {
   const state = await ctx.store.state();
   const removed = await ctx.store.removed();
-  if (state === undefined || removed.length === 0) return;
+  const owed = await ctx.store.owed();
+  /** nothing to make: the debt is cleared */
+  const nothing = async (): Promise<void> => { await ctx.store.keepOwed({ ...(await ctx.store.owed()), rekey: false }); };
+  if (state === undefined || removed.length === 0) return nothing();
   const { tag } = state;
   const certs: Certificate[] = [ctx.cert];
   for (const f of await ctx.drive.list()) {
@@ -85,13 +93,17 @@ export async function rekeyAfterLoss(ctx: RekeyCtx): Promise<void> {
     tag, row, master: ctx.master, sync: ctx.keys, me: { cert: ctx.cert, keys: ctx.me }, certs, removed,
     clock: ctx.clock(), now: ctx.now(), ...(ctx.random !== undefined ? { random: ctx.random } : {}),
   });
-  if ('refused' in rekey) return;
-  const kept = await ctx.keepRekey({ vault: rekey.vaultRow, from: row.generation, skey: rekey.info });
-  if (kept.kind !== 'Saved') return;
-  if (ctx.signal?.aborted === true) return;
+  if ('refused' in rekey) return nothing();
+  if (stopped(ctx)) return;
+  // the skey file's id is made first and the file kept as owed in the write that keeps S′ (R5-4): finishOwed creates it
+  // after the push, and a run cut off before that creates it at a later one, under the same id
   const [id] = await ctx.drive.generateIds(1);
   if (id === undefined) throw new Error('Drive gave no id');
-  await ctx.drive.create(id, rekey.skey.name, rekey.skey.bytes);
+  if (stopped(ctx)) return;
+  await ctx.keepRekey({
+    vault: rekey.vaultRow, from: row.generation, skey: rekey.info,
+    owed: { ...owed, rekey: false, files: [...owed.files, { id, name: rekey.skey.name, bytes: toBase64url(rekey.skey.bytes) }] },
+  });
 }
 
 /** Removes the device `target` (its device id), as planned by planRemoval. Throws only for a fault that is no Drive answer. */
@@ -122,33 +134,53 @@ export async function removeDevice(ctx: RemoveCtx, target: string): Promise<Remo
   });
   if ('refused' in plan) return { kind: 'Refused', reason: plan.refused };
 
-  // 1. kept here first, in one write
+  // 1. kept here first, in one write, with everything it owes Drive (R5-3): every removed device's lines as relays, and
+  // the removed list's file and S′'s skey file under ids made now. A removal cut off anywhere after this is finished by
+  // the next runs (recover.ts settleOwed, finishOwed), and nothing of the removed device is deleted until it is.
+  let ids: readonly string[];
+  try {
+    ids = await ctx.drive.generateIds(2);
+  } catch (e) {
+    const kind = driveErrorOf(e);
+    if (kind === undefined) throw e;
+    return { kind: 'Unfinished', reason: kind, keys: ctx.keys };   // nothing kept: as if never asked
+  }
+  if (ids.length !== 2) throw new Error('Drive gave the wrong number of ids');
+  const before = await ctx.store.owed();
+  const owed: OwedWork = {
+    // S′ is made after every removal known: a new S still owed from a Drive loss is no longer needed
+    rekey: false,
+    relay: [...new Set([...before.relay, ...plan.entries.map(e => e.device)])].sort(),
+    files: [
+      ...before.files,
+      { id: ids[0]!, name: fileName({ tag, kind: 'removed' }), bytes: toBase64url(plan.removedFile) },
+      { id: ids[1]!, name: plan.skey.name, bytes: toBase64url(plan.skey.bytes) },
+    ],
+  };
   const kept = await ctx.keep({
     vault: plan.vaultRow, from: row.generation, entries: plan.entries, removedBlob: keptBlob(plan.removed),
     removedCerts: certs.filter(c => isRemoved(plan.entries, { device: c.cert.device })).map(c => keptBlob(c.blob)),
-    skey: plan.info,
+    skey: plan.info, owed,
   });
   if (kept.kind !== 'Saved') return { kind: 'NotKept', result: kept };
   const keys = sealingKeys(await openSyncKeys(ctx.master, plan.vaultRow), plan.sId);
   const next: OwnCtx = { ...ctx, keys };
 
   try {
-    // 2. relays under S′, then the manifest naming them
+    // 2. relays under S′ (every removed device's lines), then the manifest naming them
+    if (stopped(ctx)) return { kind: 'Unfinished', reason: 'stopped', keys };
     await uploadRelays(next, (await ctx.store.state())!, plan.relays.flat());
+    await ctx.store.keepOwed({ ...(await ctx.store.owed()), relay: [] });
     const pushed = await push(next);
     if (pushed !== 'done' && pushed !== 'nothing') return { kind: 'Unfinished', reason: pushed, keys };
     // 3. the removed list as a new file, and S′'s skey file
-    for (const [name, bytes] of [[fileName({ tag, kind: 'removed' }), plan.removedFile], [plan.skey.name, plan.skey.bytes]] as const) {
-      if (ctx.signal?.aborted === true) return { kind: 'Unfinished', reason: 'stopped', keys };
-      const [id] = await ctx.drive.generateIds(1);
-      if (id === undefined) throw new Error('Drive gave no id');
-      await ctx.drive.create(id, name, bytes);
-    }
+    const filed = await finishOwed(next);
+    if (filed !== 'done') return { kind: 'Unfinished', reason: filed, keys };
     // 4. the removed devices' files, but their certificates
     const doomed = new Set(plan.deletes);
     for (const f of listed) {
       if (!doomed.has(f.name)) continue;
-      if (ctx.signal?.aborted === true) return { kind: 'Unfinished', reason: 'stopped', keys };
+      if (stopped(ctx)) return { kind: 'Unfinished', reason: 'stopped', keys };
       await ctx.drive.remove(f.id);
     }
   } catch (e) {

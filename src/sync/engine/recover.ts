@@ -10,16 +10,22 @@ import { planWipeRewrite } from '../format/wipeRewrite.ts';
 import type { RunEnd } from './status.ts';
 import type { EngineCtx, SyncState } from './state.ts';
 import { driveErrorOf, type DriveFile } from './transport.ts';
+import { fromBase64url } from '../../vault/encoding.ts';
+import type { SyncKeys } from '../keys/syncKeys.ts';
 
 // What keeps this device's files in Drive whole (design §4.2, §5.6, §8; plan Task 5.4), run beside push at every run:
 //
 // recover — before the push. When this device's own manifest is gone from the folder (the folder deleted, or Drive
-//   lost), it uploads its own lines again: the upload state starts afresh, but numbers keep coming from the counters
+//   lost: missing from the listing and from a read by its id, never from one listing alone), it uploads its own lines
+//   again: the upload state starts afresh, but numbers keep coming from the counters
 //   that never restart (R2-13), and the next manifest takes a higher sequence than any before, so a reader's cursor
 //   ("applied up to n") never skips a line and no reader takes the new manifest for a rollback. Its certificate and
-//   vault files, when gone, go up again under new ids. A full device also puts up again what only relays carried: the
-//   lines of every device removed (up to each one's line watermark, wiped words left out) in new relay segments, and
-//   those devices' certificates, by which every reader judges their lines (§3.6).
+//   vault files, when gone, go up again under new ids. A full device also owes, kept before anything else (settleOwed
+//   does it, at this run or a later one): a new S, and what only relays carried: the lines of every device removed
+//   (up to each one's line watermark, wiped words left out) in new relay segments, and those devices' certificates, by
+//   which every reader judges their lines (§3.6).
+// settleOwed / finishOwed — the work a removal or a recovery owes Drive (record/ops/sync.ts OwedWork), done before and
+//   after the push until none is left.
 // rewriteWiped — before the push. Once words were wiped from the log since this device last looked (the wipe mark,
 //   record/changes.ts), every own segment and relay holding words lines the log no longer holds is written again
 //   without them (new numbers, new ids); the manifest that names the new files goes up with the push, and the old
@@ -35,8 +41,10 @@ export interface KeepCtx extends EngineCtx {
    * (record/ops/sync.ts originLines): what goes into relays again after a Drive loss
    */
   readonly relayLines?: (devices: ReadonlySet<string>) => Promise<{ readonly lines: readonly OriginLine[]; readonly wiped: ReadonlySet<string> }>;
-  /** full devices only: after a Drive loss on a vault with removals, a new S and its skey file (removeDevice.ts rekeyAfterLoss) */
+  /** full devices only: after a Drive loss on a vault with removals, a new S, its skey file owed (removeDevice.ts rekeyAfterLoss) */
   readonly rekey?: () => Promise<void>;
+  /** the keys as the record holds them now (lifecycle RunContext.refresh): relays are sealed under a new S made just before */
+  readonly refresh?: () => Promise<SyncKeys>;
 }
 
 class Stopped extends Error {}
@@ -105,15 +113,34 @@ export async function recover(ctx: KeepCtx): Promise<RunEnd> {
     const listed = await ctx.drive.list();
     live(ctx);
     const ids = new Set(listed.map(f => f.id));
-    const lost = state.manifestId !== undefined && state.seq > 0 && !ids.has(state.manifestId);
+    /** gone from Drive: not in the listing, and not there when read by its id (a listing can lag or be cut short, R5-8) */
+    const gone = async (id: string): Promise<boolean> => {
+      if (ids.has(id)) return false;
+      live(ctx);
+      const bytes = await ctx.drive.read(id);
+      live(ctx);
+      return bytes === undefined;
+    };
+    const lost = state.manifestId !== undefined && state.seq > 0 && (await gone(state.manifestId));
     if (lost) {
+      // what a full device owes after it (a new S once removals are known, every removed device's lines as relays) is
+      // kept first, so a run cut off from here on finishes them later (R5-4); settleOwed does them
+      const removed = await ctx.store.removed();
+      if (removed.length > 0 && (ctx.rekey !== undefined || ctx.relayLines !== undefined)) {
+        const owed = await ctx.store.owed();
+        live(ctx);
+        await ctx.store.keepOwed({
+          ...owed, rekey: owed.rekey || ctx.rekey !== undefined,
+          relay: ctx.relayLines !== undefined ? [...new Set([...owed.relay, ...removed.map(r => r.device)])].sort() : owed.relay,
+        });
+      }
       // the counters keep their places: the same lines go up again under new numbers and a higher sequence
       const { manifestId: _gone, ...rest } = state;
       state = await save(ctx, { ...rest, seq: 0, listed: false, uploadedTo: 0, entries: [], pending: [] });
     }
     for (const kind of ['cert', 'vault'] as const) {
       const p = await ctx.store.published(kind);
-      if (p === undefined || !p.done || ids.has(p.id)) continue;
+      if (p === undefined || !p.done || !(await gone(p.id))) continue;
       live(ctx);
       const [id] = await ctx.drive.generateIds(1);
       if (id === undefined) throw new Error('Drive gave no id');
@@ -121,14 +148,87 @@ export async function recover(ctx: KeepCtx): Promise<RunEnd> {
       const { old: _old, ...rest } = p;
       await ctx.store.keepPublished(kind, { ...rest, id, done: false });
     }
-    if (lost && ctx.rekey !== undefined) await ctx.rekey();
-    if (lost && ctx.relayLines !== undefined) await relayRemoved(ctx, state, listed, ctx.relayLines);
   });
 }
 
-/** A full device after a Drive loss: every removed device's certificate and lines put up again. */
-async function relayRemoved(ctx: EngineCtx, start: SyncState, listed: readonly DriveFile[], relayLines: NonNullable<KeepCtx['relayLines']>): Promise<void> {
-  const removed = await ctx.store.removed();
+/**
+ * The work kept as owed, done before the push (see record/ops/sync.ts): a new S after a Drive loss (its skey file is
+ * owed in the write that keeps it), then the owed devices' certificates and lines as relays, sealed under the keys held
+ * now, which the push's manifest then names. Each debt is cleared only once done, so a run cut off part-way does it
+ * again at the next run (a relay cut off part-way goes up whole again: a line already received is applied once).
+ */
+export async function settleOwed(ctx: KeepCtx): Promise<RunEnd> {
+  return step(ctx, async () => {
+    live(ctx);
+    let owed = await ctx.store.owed();
+    if (owed.rekey) {
+      if (ctx.rekey !== undefined) await ctx.rekey();
+      else await ctx.store.keepOwed({ ...owed, rekey: false });
+      live(ctx);
+      owed = await ctx.store.owed();
+      if (owed.rekey) return;   // not kept (the row changed meanwhile): again next run, relays wait for it
+    }
+    if (owed.relay.length === 0) return;
+    if (ctx.relayLines === undefined) {
+      await ctx.store.keepOwed({ ...owed, relay: [] });   // only a full device holds the lines to relay
+      return;
+    }
+    const state = await ctx.store.state();
+    if (state === undefined) return;
+    const keys = ctx.refresh !== undefined ? await ctx.refresh() : ctx.keys;
+    live(ctx);
+    const listed = await ctx.drive.list();
+    live(ctx);
+    await relayRemoved({ ...ctx, keys }, state, listed, ctx.relayLines, new Set(owed.relay));
+    live(ctx);
+    await ctx.store.keepOwed({ ...(await ctx.store.owed()), relay: [] });
+  });
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/**
+ * After a push that went through: the files owed (a removed list, an skey file), created in order under the ids made
+ * before they were kept, each cleared once it is there. They wait while a new S or relays are still owed, and while
+ * the manifest naming the relays isn't up: a device learns a removal only once its lines are relayed (R5-3).
+ */
+export async function finishOwed(ctx: EngineCtx): Promise<RunEnd> {
+  return step(ctx, async () => {
+    live(ctx);
+    const first = await ctx.store.owed();
+    if (first.files.length === 0 || first.rekey || first.relay.length > 0) return;
+    const state = await ctx.store.state();
+    if (state === undefined || (!state.listed && state.entries.length > 0)) return;
+    for (const f of first.files) {
+      const bytes = fromBase64url(f.bytes);
+      let id = f.id;
+      for (let tries = 0; ; tries++) {
+        live(ctx);
+        const answer = await ctx.drive.create(id, f.name, bytes);
+        if (answer === 'created') break;
+        // exists: an earlier try landed (its reply lost), which must be these bytes; else (gone since, or not ours)
+        // it goes up once more under a new id, kept first
+        const back = await ctx.drive.read(id);
+        if (back !== undefined && sameBytes(back, bytes)) break;
+        if (tries > 0) throw new Error('an owed file did not go up under a new id');
+        live(ctx);
+        const [fresh] = await ctx.drive.generateIds(1);
+        if (fresh === undefined) throw new Error('Drive gave no id');
+        const now = await ctx.store.owed();
+        live(ctx);
+        await ctx.store.keepOwed({ ...now, files: now.files.map(x => (x.id === id ? { ...x, id: fresh } : x)) });
+        id = fresh;
+      }
+      const now = await ctx.store.owed();
+      live(ctx);
+      await ctx.store.keepOwed({ ...now, files: now.files.filter(x => x.id !== id) });
+    }
+  });
+}
+
+/** Owed devices' certificates and lines put up again as relays: what a removal or a Drive loss left owed. */
+async function relayRemoved(ctx: EngineCtx, start: SyncState, listed: readonly DriveFile[], relayLines: NonNullable<KeepCtx['relayLines']>, devices: ReadonlySet<string>): Promise<void> {
+  const removed = (await ctx.store.removed()).filter(r => devices.has(r.device));
   if (removed.length === 0) return;
   const names = new Set(listed.map(f => f.name));
   for (const kept of await ctx.store.removedCerts()) {
@@ -217,7 +317,9 @@ export async function tidy(ctx: EngineCtx): Promise<RunEnd> {
     const listed = await ctx.drive.list();
     live(ctx);
     const named = new Set([...state.entries.map(e => e.fileId), ...state.pending.map(p => p.fileId)]);
-    const removed = await ctx.store.removed();
+    // a removed device's files stay while anything is owed: its lines may not be relayed yet, nor the removal told (R5-3)
+    const owed = await ctx.store.owed();
+    const removed = owed.rekey || owed.relay.length > 0 || owed.files.length > 0 ? [] : await ctx.store.removed();
     for (const f of listed) {
       const p = parseName(f.name);
       if (p === undefined || p.tag !== state.tag || p.nameId === undefined) continue;

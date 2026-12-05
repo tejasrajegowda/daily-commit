@@ -198,6 +198,9 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     if (ctx.receiveKey === undefined || ctx.signal?.aborted === true) {
       r.key.key.fill(0);
       live();
+      // a device without the words can't keep a new S yet (its copy is re-made with one confirmation, a later step):
+      // it says so, so files under the new S waiting are never shown only as catching up (R5-6)
+      if (ctx.receiveKey === undefined) notes.once({ kind: 'new-key-waits' });
       continue;
     }
     keys = await ctx.receiveKey(r.key);

@@ -78,7 +78,7 @@ const done: PullResult = { end: 'done', status: 'in-step', notes: [], vaultChang
 const okDrive = { authorize: async () => 'ready' as const } as unknown as DriveTransport;
 
 /** The lifecycle over stand-ins: what ran, and when. */
-function stubbed(opts: { begin?: () => Promise<RunContext | undefined>; push?: (signal: AbortSignal | undefined) => Promise<PushResult>; pull?: () => Promise<PullResult> } = {}) {
+function stubbed(opts: { begin?: () => Promise<RunContext | 'removed' | undefined>; push?: (signal: AbortSignal | undefined) => Promise<PushResult>; pull?: () => Promise<PullResult> } = {}) {
   const t = fakeTimers();
   const ran: string[] = [];
   const deps: LifecycleDeps = {
@@ -406,4 +406,78 @@ test('a device without the words makes no backup at lock; a full device does', a
     }
     assert.equal(rec.core.session, undefined);
   }
+});
+
+// ---- R5 (review of step 5) ----
+
+test('R5-7: the lock\'s run is one push: it never pulls, even when the unlock\'s pull did not read through', async () => {
+  let pulls = 0;
+  const { ran, handle } = stubbed({ pull: async () => { pulls++; return { ...done, end: 'offline', status: 'offline' }; } });
+  await handle.onUnlock();
+  await handle.settled();
+  assert.equal(pulls, 1);
+  await handle.onLock(new Promise(() => {}).then(() => {}));   // a budget that never ends: the run decides alone
+  await handle.settled();
+  assert.equal(pulls, 1, 'no pull at lock');
+  assert.ok(ran.at(-1)?.startsWith('push@'), 'the lock pushed');
+});
+
+test('R5-5: a pull that finds this device removed ends the session: no later write or lock reaches publish or push', async () => {
+  let published = 0;
+  const { t, ran, handle } = stubbed({
+    begin: async () => ({ drive: okDrive, publish: async () => { published++; return 'done'; } }) as unknown as RunContext,
+    pull: async () => ({ ...done, status: 'off', notes: [{ kind: 'removed-here' }] }),
+  });
+  await handle.onUnlock();
+  await handle.settled();
+  assert.equal(handle.status().status, 'off');
+  handle.onWrite();
+  t.advance(QUIET_MS);
+  await handle.settled();
+  await handle.onLock(Promise.resolve());
+  await handle.settled();
+  assert.deepEqual(ran, ['pull@0'], 'nothing after the pull that said removed');
+  assert.equal(published, 0);
+});
+
+test('R5-5: an unlock that begins removed says off and removed-here, and runs nothing', async () => {
+  const { ran, handle } = stubbed({ begin: async () => 'removed' });
+  await handle.onUnlock();
+  await handle.settled();
+  assert.deepEqual(ran, []);
+  assert.equal(handle.status().status, 'off');
+  assert.deepEqual(handle.status().notes, [{ kind: 'removed-here' }]);
+});
+
+test('R5-2: an exclusive job waits for the run under way, the next run waits for it, and a lock aborts its signal at once', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  let first = true;
+  const { ran, handle } = stubbed({ push: async () => { if (first) { first = false; await gate; } return 'done'; } });
+  await handle.onUnlock();
+  let seen: AbortSignal | undefined;
+  const job = handle.exclusive(async signal => {
+    ran.push('job');
+    seen = signal;
+    await new Promise(r => setTimeout(r, 5));
+    return 7;
+  });
+  await new Promise(r => setTimeout(r, 5));
+  assert.deepEqual(ran, ['pull@0', 'push@0'], 'the job has not started while the run is under way');
+  release();
+  assert.equal(await job, 7);
+  assert.deepEqual(ran, ['pull@0', 'push@0', 'job']);
+  assert.equal(seen?.aborted, false);
+  // a lock while a job is under way aborts its signal at once; a job asked for after the lock starts aborted
+  let during: AbortSignal | undefined;
+  let letGo!: () => void;
+  const held = new Promise<void>(r => { letGo = r; });
+  const second = handle.exclusive(async signal => { during = signal; await held; return signal.aborted; });
+  await new Promise(r => setTimeout(r, 5));
+  void handle.onLock(Promise.resolve());
+  assert.equal(during?.aborted, true, 'aborted by the lock');
+  letGo();
+  assert.equal(await second, true);
+  assert.equal(await handle.exclusive(async signal => signal.aborted), true, 'a job after the lock starts aborted');
+  await handle.settled();
 });

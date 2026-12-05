@@ -65,6 +65,13 @@ export class FakeDrive implements DriveTransport {
     h.bytes = bytes.slice();
   }
 
+  /** Leaves a held file out of the next `listings` listings while it still exists (a listing that lags or is cut short). */
+  hide(id: string, listings: number): void {
+    const h = this.held.get(id);
+    if (h === undefined) throw new Error(`no file ${id}`);
+    h.hiddenFor = listings;
+  }
+
   /** Puts a file straight into the folder, as another writer would (a test playing another device). */
   plant(name: string, bytes: Uint8Array): string {
     const id = this.mint();

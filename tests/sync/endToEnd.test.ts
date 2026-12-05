@@ -29,6 +29,7 @@ import { memoryFiles } from '../record/memoryFiles.ts';
 import { SETTINGS, testClock } from '../record/fixtures.ts';
 import { guarded, guardedBackup } from '../record/txGuard.ts';
 import { FakeDrive } from './fakeDrive.ts';
+import type { Timers } from '../../src/sync/engine/lifecycle.ts';
 import { comparable, wordsOffView } from './sim.ts';
 
 // End to end over a stand-in Drive (design §3.4, §3.5, §5.6, §5.7, §6; plan Task 5.4): several simulated devices,
@@ -56,9 +57,9 @@ interface Dev {
 function world() {
   const clock = testClock('2026-01-05T09:00:00Z');
   const drive = new FakeDrive();
-  const device = (name: string, kind: Kind = 'full', db: RecordDb = freshDb()): Dev => {
+  const device = (name: string, kind: Kind = 'full', db: RecordDb = freshDb(), timers: Timers = never): Dev => {
     const core = openRecord({ db, now: clock.now });
-    return { name, kind, db, core, sync: appSync({ core, drive: async () => drive, random: systemRandom, timers: never }) };
+    return { name, kind, db, core, sync: appSync({ core, drive: async () => drive, random: systemRandom, timers }) };
   };
   return { clock, drive, device };
 }
@@ -628,4 +629,221 @@ test('a wipe on one device: once each device has been opened, no file in Drive h
   assert.ok((await wordsOf(keepRef)).length > 0, 'other words are kept');
   for (const d of [a, c]) await open(d);
   await assertSame([a, c]);
+});
+
+// ---- R5 (review of step 5) ----
+
+/** Timers a test fires by hand. */
+function handTimers() {
+  const due = new Map<number, () => void>();
+  let next = 1;
+  const timers: Timers = { set: fn => { due.set(next, fn); return next++; }, clear: h => { due.delete(h as number); } };
+  return { timers, fire: () => { const fns = [...due.values()]; due.clear(); for (const fn of fns) fn(); }, pending: () => due.size };
+}
+
+test('R5-1: an in-app restore locks the record and sync with it: no keys held, and a write timer armed before it reaches no Drive', async () => {
+  const w = world();
+  const a = await first(w);
+  const t = handTimers();
+  const a2: Dev = { ...a, sync: appSync({ core: a.core, drive: async () => w.drive, random: systemRandom, timers: t.timers }) };
+  await open(a2);
+  await habit(w, a2, 'h-kept');
+  t.fire();
+  await a2.sync.settled();
+  const backup = await exportBackup(a2.core, { appVersion: '0.2.0-test' });
+  assert.equal(backup.kind, 'Saved');
+  await habit(w, a2, 'h-timer');                  // a write: its push is armed for 5 s from now
+  assert.equal(t.pending(), 1);
+  if (backup.kind !== 'Saved') return;
+  // the app's restore: no hand-made sync.locking before it
+  const restored = await restore(a2.core, { file: backup.value.bytes, secret: PASS, backupCipher: backupCipher(), replace: { files: memoryFiles().files, appVersion: '0.2.0-test' } });
+  assert.deepEqual(restored, { kind: 'Restored' });
+  assert.equal(a2.sync.holding(), false, 'nothing of the session is held once the record locked');
+  const calls = w.drive.calls.length;
+  t.fire();
+  await a2.sync.settled();
+  assert.equal(w.drive.calls.length, calls, 'the timer armed before the restore reached no Drive');
+});
+
+test('R5-2: a lock during turning sync on stops it: nothing reaches Drive after the lock', async () => {
+  const w = world();
+  const d = w.device('A');
+  const made = await createVault(PASSPHRASE, systemRandom, w.clock.now());
+  const { cipher, backup } = sessionCiphers(made.keys);
+  assert.equal((await firstRun(d.core, { cipher: guarded(cipher), backup: guardedBackup(backup), vault: made.vault, wrappers: made.wrappers, settings: SETTINGS })).kind, 'Saved');
+  for (let i = 0; i < 2; i++) await habit(w, d, `h-${i}`);
+  let lockedAt: number | undefined;
+  w.drive.onCall = (call, index) => {
+    if (call === 'create' && lockedAt === undefined) {
+      lockedAt = index;
+      d.sync.locking(Promise.resolve());
+    }
+  };
+  const r = await d.sync.turnOn(PASS);
+  await d.sync.settled();
+  assert.ok(lockedAt !== undefined);
+  assert.deepEqual(w.drive.calls.slice(lockedAt! + 1), [], `nothing after the lock (${r.kind})`);
+  assert.equal(d.sync.holding(), false);
+});
+
+test('R5-3: a removal cut off after its keep finishes at the next run: B\'s files stay until its lines are relayed, then the removed list and S′ go up', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, false);
+  await open(b);
+  await habit(w, b, 'h-b1');
+  await close(b);
+  await open(a);
+  const bId = await deviceId(b);
+  const bName = (await readSetup(b.db))!.nameId;
+  w.drive.fail({ call: 'create', kind: 'offline' });     // the first relay
+  const r = await a.sync.remove(bId);
+  assert.equal(r.kind, 'Unfinished');
+  assert.equal(files(w, 'removed').length, 0);
+  assert.ok(files(w, 'seg').some(f => f.nameId === bName), 'B\'s segment is still there');
+  // the next runs: the first again cut at its first create, then one that goes through
+  w.drive.fail({ call: 'create', kind: 'offline' });
+  await close(a);
+  assert.ok(files(w, 'seg').some(f => f.nameId === bName), 'never deleted before its lines are relayed');
+  await visit(a);
+  assert.equal(files(w, 'removed').length, 1, 'the removed list went up');
+  assert.equal(files(w, 'skey').length, 1, 'S′ went up');
+  assert.ok(files(w, 'relay').length >= 1);
+  assert.ok(!files(w).some(f => f.nameId === bName && f.kind !== 'cert'), 'then B\'s files went');
+  const e = w.device('E');
+  await approveJoin(w, a, e, true);
+  await open(e);
+  assert.ok(habits(e).includes('h-b1'), 'B\'s line reached the device that joined afterwards');
+  await habit(w, e, 'h-e1');
+  await close(e);
+  await open(a);
+  await open(e);
+  await assertSame([a, e]);
+  assert.equal(a.sync.view().status, 'in-step');
+});
+
+test('R5-4: after a lost folder, a run cut off at any create finishes its new S and relays at the next run, and a later joiner converges and writes', async () => {
+  for (let skip = 0; ; skip++) {
+    const w = world();
+    const a = await first(w);
+    const b = w.device('B');
+    await approveJoin(w, a, b, false);
+    await open(b);
+    await habit(w, b, 'h-b1');
+    await close(b);
+    await open(a);
+    assert.equal((await a.sync.remove(await deviceId(b))).kind, 'Removed');
+    await close(a);
+    for (const id of w.drive.files().keys()) await w.drive.remove(id);
+    const from = w.drive.calls.length;
+    w.drive.fail({ call: 'create', kind: 'offline', skip });
+    await visit(a);
+    const creates = w.drive.calls.slice(from).filter(c => c === 'create').length;
+    await visit(a);
+    const e = w.device('E');
+    const joined = await passphraseJoin(folderView(w.drive), PASS, systemRandom, { newDeviceId: () => uuidv7(w.clock.now()) });
+    assert.equal(joined.kind, 'Saved');
+    if (joined.kind !== 'Saved') return;
+    assert.equal((await finishJoin(await joinDeps(e.core, w.drive, enrolInto(e)), joined.value)).kind, 'Joined');
+    await open(e);
+    assert.ok(habits(e).includes('h-b1'), `cut at create ${skip}: B's line reached the joiner`);
+    await habit(w, e, 'h-e1');
+    await close(e);
+    await open(a);
+    assert.ok(habits(a).includes('h-e1'), `cut at create ${skip}: the joiner can write`);
+    await open(e);
+    await assertSame([a, e]);
+    assert.equal(e.sync.view().status, 'in-step', `cut at create ${skip}`);
+    // once the fault is no longer reached in the first visit, every create point of it was cut once
+    if (creates <= skip) break;
+    assert.ok(skip < 30);
+  }
+});
+
+test('R5-5: a device that learnt it was removed writes nothing to Drive again: not after a write, not at lock, not at the next unlock', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await open(b);
+  await habit(w, b, 'h-b1');
+  await close(b);
+  await open(a);
+  assert.equal((await a.sync.remove(await deviceId(b))).kind, 'Removed');
+  await close(a);
+  const t = handTimers();
+  const b2: Dev = { ...b, sync: appSync({ core: b.core, drive: async () => w.drive, random: systemRandom, timers: t.timers }) };
+  await open(b2);
+  assert.equal(b2.sync.view().status, 'off');
+  const from = w.drive.calls.length;
+  await habit(w, b2, 'h-b-after');
+  t.fire();
+  await b2.sync.settled();
+  await close(b2);
+  await open(b2);
+  await close(b2);
+  assert.deepEqual(w.drive.calls.slice(from), [], 'nothing reaches Drive from the removed device once it knows');
+  await open(b2);
+  assert.equal(b2.sync.view().status, 'off');
+  assert.ok(b2.sync.view().notes.some(n => n.kind === 'removed-here'), 'it says why, at every unlock');
+  await close(b2);
+});
+
+test('R5-6: a words-off device that remains after another device\'s removal says it needs its full unlock, never only "catching up"', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, false);
+  const c = w.device('C');
+  await approveJoin(w, a, c, true);
+  await visit(b);
+  await visit(c);
+  await open(a);
+  assert.equal((await a.sync.remove(await deviceId(c))).kind, 'Removed');
+  await close(a);
+  await open(b);
+  assert.ok(b.sync.view().notes.some(n => n.kind === 'new-key-waits'), JSON.stringify(b.sync.view()));
+  await close(b);
+});
+
+test('R5-8: one listing that leaves out this device\'s own manifest is no Drive loss: nothing is uploaded again or deleted', async () => {
+  const w = world();
+  const a = await first(w);
+  await open(a);
+  await habit(w, a, 'h-a1');
+  await close(a);
+  const before = [...w.drive.files().keys()].sort();
+  const manifest = files(w, 'manifest')[0]!;
+  // every listing of the next visit leaves the manifest out, while the file is still there
+  w.drive.onCall = call => { if (call === 'list') w.drive.hide(manifest.id, 1); };
+  await visit(a);
+  w.drive.onCall = undefined;
+  assert.deepEqual([...w.drive.files().keys()].sort(), before, 'the same files, none added and none deleted');
+});
+
+test('R5-9: a join whose rows are not kept after the device unlock was enrolled undoes the enrolment', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await open(a);
+  const ap = await a.sync.approval(async job => ({ kind: 'Done', value: await job(a.secret!.slice()) }));
+  assert.ok(ap);
+  const [tag] = await vaultTagsIn(w.drive);
+  const j = new Joiner({ channel: driveChannel(w.drive), clock: w.clock.now, newDeviceId: () => uuidv7(w.clock.now()) });
+  await j.start(tag!);
+  await ap.step();
+  await j.step();
+  await ap.step();
+  await j.confirm();
+  assert.equal((await ap.approve({ wordsOn: true })).kind, 'approved');
+  await j.step();
+  const result = j.result();
+  assert.ok(result);
+  let undone = 0;
+  const deps = await joinDeps(b.core, w.drive, enrolInto(b));
+  const kept = await finishJoin({ ...deps, keep: async () => ({ kind: 'Invalid', reason: 'CANARY refused' }), unenrol: async () => { undone++; } }, result);
+  assert.equal(kept.kind, 'NotKept');
+  assert.equal(undone, 1, 'the enrolment was undone');
+  await close(a);
 });
