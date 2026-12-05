@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { finishFirstRun, firstSettings, HAND_OFF_WORDS, LEAVE_IT, meter, MIN_PASSPHRASE_CHARS, prepareVault, useApp, useHandOff, type Bars, type Prepared } from '../app/context.ts';
 import { HandOffNote } from '../ui/HandOffNote.tsx';
 import { I } from '../ui/icons.tsx';
@@ -9,6 +9,12 @@ import { FIRST_TWICE, madeAtWords } from './restoreWords.ts';
 // The first day: four steps, once, never repeated. The passphrase is read from its field once, at
 // Continue, and stretched into the keys; the field is emptied and nothing keeps it. The recovery
 // code is shown, then typed back from the paper; only then is anything written.
+
+// Ruling P10: the tests-only join panel exists only in the tests app's bundle (as Settings' sync panel): Vite replaces
+// __DC_TESTS__ with false in every release, so the branch and the panel's module are dropped from it.
+declare const __DC_TESTS__: boolean | undefined;
+const TESTS_BUILD = typeof __DC_TESTS__ === 'boolean' && __DC_TESTS__;
+const JoinTestsPanel = TESTS_BUILD ? lazy(() => import('./JoinTests.tsx')) : undefined;
 
 export interface FoundCopy {
   readonly bytes: Uint8Array;
@@ -101,6 +107,7 @@ export function FirstRun(props: FirstRunProps) {
           {next('Begin', () => setStep(2), 'This is said once, here.')}
           <button type="button" className="btn btn--text wide" data-a="restore" style={{ marginTop: 6 }} onClick={() => props.onRestore()}>Restore from a backup instead</button>
         </div>
+        {JoinTestsPanel && <Suspense fallback={null}><JoinTestsPanel onDone={props.onDone} /></Suspense>}
       </div>
     );
   }

@@ -305,6 +305,8 @@ export class Joiner {
   }
 
   state(): JoinerState { return this.#state; }
+  /** this request's id (its files carry it), once started */
+  joinId(): string { return this.#joinId; }
   code(): string | undefined { return this.#state.kind === 'code' || this.#state.kind === 'confirmed' ? this.#state.code : undefined; }
   result(): JoinResult | undefined { return this.#result; }
 
@@ -879,40 +881,53 @@ export class Approver {
     return state;
   }
 
+  /** The request whose code or waiting is shown now, or undefined: a cleanup leaves its files alone. */
+  shown(): string | undefined {
+    return this.#taken !== undefined && (this.#state.kind === 'waiting' || this.#state.kind === 'code') ? this.#taken.joinId : undefined;
+  }
+
   /**
-   * Removes finished joins' files: all four once the new device's first signed manifest has appeared
-   * (`joinerManifestSeen(its name id)`), or once the newest of them is 24 hours old by `nowMs`. It
-   * reads only the files, so it works after a restart. The request shown now is left alone.
-   * Returns how many files it removed.
+   * Removes finished joins' files (cleanupJoins), leaving the request shown now alone. Returns how many files it
+   * removed.
    */
   async cleanup(nowMs: number, joinerManifestSeen: (nameId: string) => boolean): Promise<number> {
-    const tag = await this.#vaultTag();
-    const groups = new Map<string, Map<JoinPart, string>>();
-    for (const n of await this.#deps.channel.list(joinPrefix(tag))) {
-      const p = parseJoinFileName(n, tag);
-      if (p) groups.set(p.joinId, (groups.get(p.joinId) ?? new Map<JoinPart, string>()).set(p.part, n));
-    }
-    let removed = 0;
-    for (const [joinId, parts] of groups) {
-      const shown = this.#taken?.joinId === joinId && (this.#state.kind === 'waiting' || this.#state.kind === 'code');
-      if (shown) continue;
-      let newest: number | undefined;
-      let joinerName: string | undefined;
-      for (const [part, name] of parts) {
-        const bytes = await this.#deps.channel.get(name);
-        const at = messageTime(bytes, part);
-        if (at !== undefined) newest = Math.max(newest ?? at, at);
-        if (part === 'rev') joinerName = readRev(bytes)?.reveal.nameId;
-      }
-      if (newest === undefined) continue;
-      const answered = parts.has('ans') && joinerName !== undefined && joinerManifestSeen(joinerName);
-      const old = nowMs - newest > CLEANUP_AFTER_MS || newest - nowMs > CLEANUP_AFTER_MS;
-      if (!answered && !old) continue;
-      for (const name of parts.values()) {
-        await this.#deps.channel.remove(name);
-        removed++;
-      }
-    }
-    return removed;
+    const shown = this.shown();
+    return cleanupJoins(this.#deps.channel, await this.#vaultTag(), nowMs, joinerManifestSeen, shown === undefined ? new Set() : new Set([shown]));
   }
+}
+
+/**
+ * Removes finished joins' files of the vault with this tag: all four once the new device's first signed manifest has
+ * appeared (`joinerManifestSeen(its name id)`), or once the newest of them is 24 hours old by `nowMs` (or as far ahead).
+ * It reads only the files, so any full device can run it at any time, after a restart too (plan: at each run on a
+ * device that can approve). The requests named in `skip` (shown on a screen now) are left alone. Returns how many
+ * files it removed.
+ */
+export async function cleanupJoins(channel: JoinChannel, tag: string, nowMs: number, joinerManifestSeen: (nameId: string) => boolean, skip: ReadonlySet<string> = new Set()): Promise<number> {
+  const groups = new Map<string, Map<JoinPart, string>>();
+  for (const n of await channel.list(joinPrefix(tag))) {
+    const p = parseJoinFileName(n, tag);
+    if (p) groups.set(p.joinId, (groups.get(p.joinId) ?? new Map<JoinPart, string>()).set(p.part, n));
+  }
+  let removed = 0;
+  for (const [joinId, parts] of groups) {
+    if (skip.has(joinId)) continue;
+    let newest: number | undefined;
+    let joinerName: string | undefined;
+    for (const [part, name] of parts) {
+      const bytes = await channel.get(name);
+      const at = messageTime(bytes, part);
+      if (at !== undefined) newest = Math.max(newest ?? at, at);
+      if (part === 'rev') joinerName = readRev(bytes)?.reveal.nameId;
+    }
+    if (newest === undefined) continue;
+    const answered = parts.has('ans') && joinerName !== undefined && joinerManifestSeen(joinerName);
+    const old = nowMs - newest > CLEANUP_AFTER_MS || newest - nowMs > CLEANUP_AFTER_MS;
+    if (!answered && !old) continue;
+    for (const name of parts.values()) {
+      await channel.remove(name);
+      removed++;
+    }
+  }
+  return removed;
 }

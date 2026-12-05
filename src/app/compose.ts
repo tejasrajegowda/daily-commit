@@ -12,6 +12,7 @@ import { lockActions } from './lockNotes.ts';
 import { PHONE_ANSWER_MS } from './phoneAnswer.ts';
 import { recordStore } from './store.ts';
 import { appSync, type AppSync } from './sync.ts';
+import { appJoin } from './syncJoin.ts';
 import { SYNC_NOTICE_ID } from './syncWords.ts';
 
 // Builds what the app runs on: the phone's port inside the Android app, the browser's elsewhere.
@@ -53,14 +54,18 @@ export function assemble(core: RecordCore, device: DevicePort, random: Random = 
   const sleep = device.sleep ?? ((ms: number) => new Promise<void>(done => setTimeout(done, ms)));
   let sync: AppSync | undefined;
   const store = recordStore(core, () => sync?.wrote());
+  // one way to Drive for sync and for joining, made on first use only
+  let made: ReturnType<typeof googleDrive> | undefined;
+  const drive = () => (made ??= googleDrive(core));
   sync = appSync({
-    core, random, drive: () => googleDrive(core), onChange: () => store.changed(),
+    core, random, drive, onChange: () => store.changed(), plugin: device.plugin,
     // D-52a: network moves heard while unlocked; the one notice, where the phone shows notifications
     network: () => networkWatch(),
     notify: async body => { await device.reminders?.showNow?.(SYNC_NOTICE_ID, body); },
   });
   const machine = lockMachine({ core, plugin: device.plugin, close: { files: device.files, sleep, appVersion }, answerMs, sync });
-  return { core, machine, lock: lockActions(machine, device.timing), store, clock: minuteClock(core.now), device, random, appVersion, sync };
+  const join = appJoin({ core, drive, plugin: device.plugin, random });
+  return { core, machine, lock: lockActions(machine, device.timing), store, clock: minuteClock(core.now), device, random, appVersion, sync, join };
 }
 
 /**

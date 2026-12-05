@@ -278,7 +278,7 @@ test('DriveSync is registered before the bridge is built', () => {
 test('DriveSync answers exactly the calls the transport needs', () => {
   const src = read('sync/DriveSync.java');
   const methods = [...src.matchAll(/@PluginMethod\s+public void (\w+)\(PluginCall/g)].map(m => m[1]).sort();
-  assert.deepEqual(methods, ['authorize', 'create', 'dry', 'forget', 'generateIds', 'list', 'read', 'remove', 'update', 'watchNetwork']);
+  assert.deepEqual(methods, ['authorize', 'create', 'dry', 'dryFolder', 'forget', 'generateIds', 'list', 'read', 'remove', 'update', 'watchNetwork']);
   assert.match(src, /@CapacitorPlugin\(name = "DriveSync"\)/);
 });
 
@@ -295,6 +295,11 @@ test('the dry switch: the release gate has no stand-in, the tests gate hands out
   for (const f of ALL_JAVA()) assert.doesNotMatch(read(f), /DryDrive/, f);
   const sync = liveLines(read('sync/DriveSync.java'));
   assert.match(methodBody(read('sync/DriveSync.java'), 'public void dry('), /DriveHttp stand = DryGate\.stand\(\);\s*if \(stand == null\) throw new DriveCore\.Failed\(DriveCore\.Kind\.REFUSED\);/);
+  // the host relay's folder (Task 6.2) is refused unless dry mode is on, and only the tests gate can dump or load one
+  assert.match(methodBody(read('sync/DriveSync.java'), 'public void dryFolder('), /if \(!dry \|\| stand == null\) throw new DriveCore\.Failed\(DriveCore\.Kind\.REFUSED\);/);
+  const offGate = liveLines(readSrc('dryOff', 'java', 'app', 'dailycommit', 'sync', 'DryGate.java'));
+  assert.match(offGate, /static String dump\(DriveHttp h\) \{ throw new IllegalStateException\(\); \}/);
+  assert.match(offGate, /static void load\(DriveHttp h, String folder\) \{ throw new IllegalStateException\(\); \}/);
   // dry mode never asks Play services: authorize answers from memory before ask()
   const authorize = methodBody(read('sync/DriveSync.java'), 'public void authorize(');
   assert.ok(authorize.indexOf('if (dry)') > 0 && authorize.indexOf('if (dry)') < authorize.indexOf('ask(asked)'), 'dry is answered before Play services is asked');

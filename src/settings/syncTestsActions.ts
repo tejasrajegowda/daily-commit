@@ -1,4 +1,8 @@
 import type { AppSync } from '../app/context.ts';
+import type { RecordCore } from '../record/core.ts';
+import type { Model } from '../record/model.ts';
+import { sweepTrash, TRASH_MS } from '../record/ops/words.ts';
+import { invalid, type Result } from '../record/results.ts';
 
 // The tests panel's Drive actions (Task 6.1, Ruling P10): compiled into the tests app only, because only SyncTests.tsx
 // imports this file and Settings loads that panel only in the tests build. Each runs as one job between sync's runs,
@@ -24,4 +28,71 @@ export async function deleteDriveFiles(sync: Pick<AppSync, 'withDrive'>): Promis
     }
     return deleted;
   });
+}
+
+// ---- the two-device pass's test actions (plan Task 6.2 Steps 2 and 3), tests app only ----
+
+/**
+ * Step 3's raw-line test action: a delete line about the first page this record holds, written as any row change is
+ * (one record-key line under this device's id), with none of the screens' refusals in the way. On a device without
+ * the words the screens never offer it; forced here, a full device must refuse the line and say so once (design §3.6,
+ * WORDS_AUTHORITY). Answers the page's id, or Invalid when there is none.
+ */
+export function forceDeleteLine(core: RecordCore): Promise<Result<string>> {
+  return core.write({
+    tables: ['entries'],
+    async prepare(_session, stamp) {
+      const row = (await core.db.entries.toArray()).filter(r => r.deleted_at === undefined).sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))[0];
+      if (row === undefined) return invalid('no page here');
+      return {
+        puts: [{ table: 'entries', row: { ...row, deleted_at: stamp.updated_at, updated_at: stamp.updated_at, updated_by: stamp.updated_by } }],
+        apply: () => {},
+        value: row.id,
+      };
+    },
+  });
+}
+
+/** Step 2's "swept (test clock)": the trash swept as it will stand once its 7 days are over (every item in it now). */
+export function sweepWithTestClock(core: RecordCore): Promise<Result<number>> {
+  return sweepTrash(core, core.now() + TRASH_MS);
+}
+
+/** A value made comparable: maps as entries sorted by key, objects with sorted keys. */
+function canonical(v: unknown): unknown {
+  if (v instanceof Map) return [...v.entries()].sort(([x], [y]) => (String(x) < String(y) ? -1 : String(x) > String(y) ? 1 : 0)).map(([k, x]) => [k, canonical(x)]);
+  if (Array.isArray(v)) return v.map(canonical);
+  if (v !== null && typeof v === 'object') return Object.fromEntries(Object.keys(v).sort().map(k => [k, canonical((v as Record<string, unknown>)[k])]));
+  return v;
+}
+
+const strip = <T extends object>(x: T, keys: readonly string[]): T => Object.fromEntries(Object.entries(x).filter(([k]) => !keys.includes(k))) as T;
+
+/** What a device without the words holds of a record (design §3.3, §5.4): every record-key value, no words. */
+function recordKeyPart(model: Model): Model {
+  return {
+    ...model,
+    settings: strip(model.settings, ['contact', 'badNightNote']),
+    days: new Map([...model.days].map(([k, v]) => [k, strip(v, ['intent', 'remark', 'badNightNote'])] as const)),
+    entries: new Map([...model.entries].map(([k, e]) => [k, { ...strip(e, ['trashedAt']), body: '' }] as const)),
+    notyet: new Map(),
+    reviews: new Map([...model.reviews].map(([k, r]) => [k, { ...strip(r, ['closedAt']), answers: {} }] as const)),
+    cues: new Map([...model.cues].map(([k, c]) => [k, c.private ? { ...c, text: '' } : c] as const)),
+  };
+}
+
+async function digestOf(model: Model): Promise<string> {
+  const sorted = model.countLog === undefined ? model : { ...model, countLog: [...model.countLog].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0)) };
+  const bytes = new TextEncoder().encode(JSON.stringify(canonical(sorted)));
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(hash.slice(0, 4), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Step 2's comparison: two short digests of the open record, the whole of it and its record-key part, so the check
+ * can tell two devices hold the same record (a full device's `full` equals another full device's; a device without the
+ * words has `recordKey` equal to a full device's) without anything of the record being shown or printed.
+ */
+export async function modelDigests(model: Model): Promise<{ readonly full: string; readonly recordKey: string }> {
+  return { full: await digestOf(model), recordKey: await digestOf(recordKeyPart(model)) };
 }

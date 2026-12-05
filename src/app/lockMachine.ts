@@ -1,10 +1,10 @@
 import type { RecordCore } from '../record/core.ts';
 import { SNAPSHOT_CAP_MS, type SnapshotOutcome } from '../record/backup/snapshot.ts';
 import { closeSession, openSession, type CloseDeps } from '../record/ops/session.ts';
-import { vaultRows } from '../record/ops/vault.ts';
+import { passphraseOpensHere, vaultRowOnly, vaultRows, type VaultRows } from '../record/ops/vault.ts';
 import type { Secret } from '../vault/cipher.ts';
-import { offeredModes, unlockWithDevice, type DeviceAuth, type DeviceUnlock } from '../vault/devices.ts';
-import type { DeviceMode, VaultPlugin } from '../vault/plugin.ts';
+import { unlockWithDevice, type DeviceAuth, type DeviceUnlock } from '../vault/devices.ts';
+import type { DeviceMode, PluginStatus, VaultPlugin } from '../vault/plugin.ts';
 import type { WordsOffKeys } from '../vault/dataCopy.ts';
 import type { OpenKeys } from '../vault/keys.ts';
 import { sessionCiphers, unlockWithSecret, type Unopened } from '../vault/vault.ts';
@@ -17,8 +17,12 @@ import { answering, isSilent } from './phoneAnswer.ts';
 // own label: anything under way finishes first, then it reads whether the record is really open.
 
 export type LockState =
-  /** `offered` is the device unlock choices; undefined while the phone hasn't answered yet */
-  | { readonly kind: 'Locked'; readonly offered: readonly DeviceMode[] | undefined }
+  /**
+   * `offered` is the device unlock choices; undefined while the phone hasn't answered yet. `passphrase: false` (and
+   * only then present): the passphrase can't open this record (it holds no copy of M yet, or the device holds no words,
+   * R5-10), so the screen offers only the device copies.
+   */
+  | { readonly kind: 'Locked'; readonly offered: readonly DeviceMode[] | undefined; readonly passphrase?: false }
   | { readonly kind: 'Unlocking' }
   | { readonly kind: 'Open' }
   | { readonly kind: 'Locking' };
@@ -110,26 +114,31 @@ export function lockMachine(deps: LockDeps): LockMachine {
 
   /** Asks the phone which device copies exist; asked once more if it refuses, then the passphrase is offered. */
   async function askPhone(mine: number): Promise<void> {
-    let offered: readonly DeviceMode[];
+    let status: PluginStatus;
     try {
-      offered = await offeredModes(plugin);
+      status = await plugin.status();
     } catch (e) {
-      if (isSilent(e)) offered = [];                     // a give-up is not asked again (C-6)
+      if (isSilent(e)) status = { modes: [] };           // a give-up is not asked again (C-6)
       else {
         try {
-          offered = await offeredModes(plugin);
+          status = await plugin.status();
         } catch {
-          offered = [];                                  // the phone didn't say twice: the passphrase opens it (U4 follow-up)
+          status = { modes: [] };                        // the phone didn't say twice: the passphrase opens it (U4 follow-up)
         }
       }
     }
-    if (mine === turn && inFront && state.kind === 'Locked') set({ kind: 'Locked', offered });
+    // a data copy says this device holds no words; the record says it too, and whether both copies of M are here
+    const dataCopy = status.modes.some(m => status.flavours?.[m] === 'data');
+    const passphrase = !dataCopy && await passphraseOpensHere(core).catch(() => true);
+    if (mine === turn && inFront && state.kind === 'Locked') set({ kind: 'Locked', offered: status.modes, ...(passphrase ? {} : { passphrase: false as const }) });
   }
 
   async function opening(how: Secret | DeviceAuth, mine: number): Promise<UnlockOutcome> {
-    const rows = await vaultRows(core);
+    // a device copy needs the vault row alone (R5-10): a words-off device, or a full one joined by approval before its
+    // first adoption, holds no copy of M
+    const rows = 'method' in how ? await vaultRows(core) : await vaultRowOnly(core);
     if (!rows) throw new Error('nothing to unlock: first run has not finished');
-    const opened = 'method' in how ? await unlockWithSecret(rows, how) : await unlockWithDevice(rows, plugin, how);
+    const opened = 'method' in how ? await unlockWithSecret(rows as VaultRows, how) : await unlockWithDevice(rows, plugin, how);
     if (mine !== turn) return { kind: 'Left' };          // the keys just made are never used
     if (opened.kind !== 'Unlocked') {
       set({ kind: 'Locked', offered: undefined });

@@ -5,4 +5,8 @@ final class DryGate {
     private DryGate() { }
 
     static DriveHttp stand() { return null; }
+
+    static String dump(DriveHttp h) { throw new IllegalStateException(); }
+
+    static void load(DriveHttp h, String folder) { throw new IllegalStateException(); }
 }

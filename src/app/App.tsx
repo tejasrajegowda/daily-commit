@@ -100,7 +100,11 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   const [layers] = useState(backLayers);
   const [cut, setCut] = useState<HandOffNoteKind | undefined>(undefined);
   const offered = useRef<readonly DeviceMode[]>([]);
-  if (state.kind === 'Locked' && state.offered !== undefined) offered.current = state.offered;
+  const passphraseHere = useRef(true);
+  if (state.kind === 'Locked' && state.offered !== undefined) {
+    offered.current = state.offered;
+    passphraseHere.current = state.passphrase !== false;
+  }
 
   useEffect(() => {
     let live = true;
@@ -224,7 +228,7 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   else if (flow?.kind === 'restore') body = <Restore replacing={hasVault} unopened={flow.unopened} preset={flow.preset} onClose={closeRestore} />;
   else if (hasVault === false) body = <FirstRun found={found} onRestore={preset => setFlow({ kind: 'restore', preset })} onDone={() => setHasVault(true)} />;
   else if (screen === 'blank') body = null;
-  else if (screen === 'lock') body = <LockScreen offered={offered.current} busy={state.kind === 'Unlocking'} passphraseOnly={passphraseOnly} setPassphraseOnly={setPassphraseOnly} byCode={byCode} setByCode={setByCode} onRestore={() => setFlow({ kind: 'restore', unopened: true })} />;
+  else if (screen === 'lock') body = <LockScreen offered={offered.current} passphrase={passphraseHere.current} busy={state.kind === 'Unlocking'} passphraseOnly={passphraseOnly} setPassphraseOnly={setPassphraseOnly} byCode={byCode} setByCode={setByCode} onRestore={() => setFlow({ kind: 'restore', unopened: true })} />;
   else {
     body = recordScreen(nav);
     bare = BARE.has(nav.screen);

@@ -1,0 +1,495 @@
+// Task 6.2: the two-device pass. DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --dry | --tablet <serial> [--from <step>]
+// Behind the emulator's RAM gate (startEmulator), with the tests app only. Side A is the test emulator's tests app
+// (user 0), driven through devtools. Side B is read from its screen (the panel's ⟦mark=value⟧ tags) and pressed by
+// its buttons' words, exactly as the tablet is:
+// - live (--tablet): B is the tablet's Tests user, through the tablet lane (every command inside the gate's check
+//   that the Tests user is on screen); A talks to the tests Google account; the owner's hands do the joins and taps,
+//   told in plain words (pairPlan.ts ownerWords), and the check waits on both panels' marks;
+// - dry (--dry): B is the same emulator's second Android user, made for it, its tests app in dry mode; Drive is
+//   carried by the host between turns (DriveSync.dryFolder: the folder read after each side's turn and loaded into
+//   the next side's stand-in), while the side not in its turn is in the background, locked. The stand-in presses
+//   what the owner would.
+// What it keeps and prints: step names, statuses, marks (states, kinds, counts, digests), timings. Never a passphrase,
+// a code typed, a canary, an account or anything of the record: every line passes `leaks` first.
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { freemem } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline/promises';
+import { TESTS_APK } from '../apk-check.ts';
+import { ACTIVITY, APP_ID, TESTS_ID } from '../appId.ts';
+import { adbOnTestPhone, driver, emu, nodesOf, pause, type DeviceIo, type Emu, type UiNode } from '../drive.ts';
+import { startEmulator, stopEmulator } from '../emulator.ts';
+import { GB } from '../memory.ts';
+import { smokeSteps } from '../smoke.ts';
+import { enterDigits, launch, openSettings, pastLock, pushSeed, restoreSeed, scrollTo, unlock, type RunCtx } from './a.ts';
+import { hierarchyOf, tabletAdb } from './guard.ts';
+import {
+  codesProblem, digestProblem, FIELD_LABEL, folderOf, markOf, marksFromPage, marksFromScreen, ownerWords, PAIR_STEPS, pageFolder, pageMarks,
+  pagePress, pageType, pairArgs, pidOfUser, PRESS_TEXT, refusedOnceProblem, wordsOffProblems, type Marks, type PairStep,
+} from './pairPlan.ts';
+import { seed, type Seed } from './seed.ts';
+import { CLEAR_TESTS_DATA, forTestsUser, TESTS_SCREEN_DUMP } from './shellAllow.ts';
+import { leaks, panelTurnOn } from './sync.ts';
+
+const DEVTOOLS_PORT = 9341;
+const SEED_NAME = 'dc-seed-pair.dcbak';
+/** The dry run's second Android user's name (its id is whatever Android gives it). */
+const DRY_USER_NAME = 'dc-pair-b';
+/** The own code each joined side B sets up: invented, six digits. */
+const B_CODE = '246813';
+
+const sh = (command: string, timeoutMs = 60_000) => adbOnTestPhone(['shell', command], timeoutMs).out;
+
+function stamp(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+const textsOf = (nodes: readonly UiNode[]): string[] => nodes.flatMap(n => [n.text, n.desc]).filter(t => t !== '');
+const exact = (s: string) => new RegExp(`^${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+const containing = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+
+/** One Runtime.evaluate in the page of the tests app's process in one Android user of the emulator. */
+async function pageIn(user: number, expression: string, timeoutMs = 30_000): Promise<unknown> {
+  const pid = pidOfUser(sh('ps -A -o PID,USER,NAME'), user, TESTS_ID);
+  if (pid === undefined) throw new Error(`the tests app is not running in user ${user}`);
+  const fwd = adbOnTestPhone(['forward', `tcp:${DEVTOOLS_PORT}`, `localabstract:webview_devtools_remote_${pid}`], 20_000);
+  if (fwd.code !== 0) throw new Error('the devtools socket could not be forwarded');
+  try {
+    const listed = await fetch(`http://127.0.0.1:${DEVTOOLS_PORT}/json/list`, { signal: AbortSignal.timeout(5_000) });
+    const pages = (await listed.json()) as { type?: string; url?: string; webSocketDebuggerUrl?: string }[];
+    const page = pages.find(p => p.type === 'page' && (p.url ?? '').startsWith('https://localhost'));
+    if (page?.webSocketDebuggerUrl === undefined) throw new Error('the app\'s page is not offered by devtools');
+    const ws = new WebSocket(page.webSocketDebuggerUrl);
+    try {
+      return await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('the page did not answer in time')), timeoutMs);
+        ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('the devtools connection failed')); });
+        ws.addEventListener('open', () => ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } })));
+        ws.addEventListener('message', ev => {
+          const msg = JSON.parse(String(ev.data)) as { id?: number; result?: { result?: { value?: unknown }; exceptionDetails?: unknown } };
+          if (msg.id !== 1) return;
+          clearTimeout(timer);
+          if (msg.result?.exceptionDetails !== undefined) reject(new Error('the page threw'));
+          else resolve(msg.result?.result?.value);
+        });
+      });
+    } finally {
+      ws.close();
+    }
+  } finally {
+    adbOnTestPhone(['forward', '--remove', `tcp:${DEVTOOLS_PORT}`], 20_000);
+  }
+}
+
+/** The tablet's Tests user as a driver: every command through the tablet lane, the screen read whole. */
+function tabletDriver(serial: string): Emu {
+  const io: DeviceIo = {
+    shell: command => tabletAdb(['-s', serial, 'shell', forTestsUser(command)]),
+    execOut: () => new Uint8Array(0),
+    dump() {
+      const xml = hierarchyOf(tabletAdb(['-s', serial, 'shell', TESTS_SCREEN_DUMP]).out);
+      return xml === '' ? undefined : { xml: '', nodes: nodesOf(xml) };
+    },
+    finger() { throw new Error('the fingerprint is the owner\'s'); },
+  };
+  return driver(io);
+}
+
+/** DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --dry | --tablet <serial> [--from <step>]. Exit 0 when every step passes. */
+export async function runPairCheck(rest: readonly string[]): Promise<number> {
+  const args = pairArgs(rest);
+  if (args === undefined) {
+    console.log(`usage: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --dry | --tablet <serial> [--from "<step>"]\n  steps: ${PAIR_STEPS.join(' · ')}`);
+    return 2;
+  }
+  if (APP_ID !== TESTS_ID) {
+    console.log('the two-device pass runs the tests app only: set DC_TESTS_BUILD=1');
+    return 2;
+  }
+  if (!existsSync(TESTS_APK)) {
+    console.log('no tests APK; run npm run android:build-tests first');
+    return 1;
+  }
+  const id = stamp(new Date());
+  const dir = join('.local', 'android', `pair-${id}`);
+  const logPath = join('.local', 'android', `pair-${id}.log`);
+  mkdirSync(dir, { recursive: true });
+  const secrets: string[] = [B_CODE];
+  const say = (line: string) => {
+    const out = leaks(line, secrets) ? '(a line was held back: it would have shown private test data)' : line;
+    console.log(out);
+    appendFileSync(logPath, `${out}\n`);
+  };
+  const phone = emu();
+  let made: Seed | undefined;
+  const ctx: RunCtx = {
+    dir,
+    get seed() { if (made === undefined) throw new Error('no seed'); return made; },
+    set seed(value: Seed) { made = value; },
+    cues: { shown: 0, private: 2 },
+    seededAtSec: 0,
+    note: () => {},
+    save: (name, data) => { writeFileSync(join(dir, name), data); },
+    install: () => '',
+    reseed: () => Promise.reject(new Error('the pair check does not reseed')),
+  };
+
+  // ---- the sides ----
+  let userB = 10;                      // dry: the second Android user's id, read when it is made
+  const screenB: Emu = args.dry ? phone : tabletDriver(args.serial!);
+  /** the folder the host carries between the sides (dry only) */
+  let folder = '{"files":[]}';
+  let front: 'A' | 'B' | undefined;
+
+  const marksA = async (): Promise<Marks | undefined> => {
+    try { return marksFromPage(await pageIn(0, pageMarks(), 10_000)); } catch { return undefined; }
+  };
+  const marksB = (): Marks => marksFromScreen(textsOf(screenB.dump()));
+  const pressA = async (mark: string, nth = 0): Promise<void> => {
+    const r = await pageIn(0, pagePress(mark, nth));
+    if (r !== 'clicked') throw new Error(`A: ${mark} was ${String(r)}`);
+  };
+  const typeA = async (mark: string, text: string): Promise<void> => {
+    const r = await pageIn(0, pageType(mark, text));
+    if (r !== 'typed') throw new Error(`A: the field ${mark} was ${String(r)}`);
+  };
+  /** B's button by its words, scrolled into view first (the stand-in's press in the dry run). */
+  const pressB = (mark: string): void => {
+    const label = exact(PRESS_TEXT[mark]!);
+    scrollTo(screenB, label);
+    screenB.tap(label, 20_000);
+  };
+  const typeB = (mark: string, text: string): void => {
+    const label = containing(FIELD_LABEL[mark]!);
+    scrollTo(screenB, label);
+    screenB.tap(label, 20_000);
+    pause(300);
+    screenB.type(text);
+    pause(300);
+  };
+  /** Waits until `done` holds for a side's marks (a look every 1.5 s), or `ms` pass. */
+  const until = async (side: 'A' | 'B', done: (m: Marks) => boolean, ms: number): Promise<{ readonly ok: boolean; readonly last: Marks | undefined }> => {
+    const t0 = Date.now();
+    for (;;) {
+      const m = side === 'A' ? await marksA() : marksB();
+      if (m !== undefined && done(m)) return { ok: true, last: m };
+      if (Date.now() - t0 > ms) return { ok: false, last: m };
+      pause(1_500);
+    }
+  };
+  const shownMarks = (m: Marks | undefined) => (m === undefined ? 'no panel' : [...m].map(([a, xs]) => `${a}=${xs.join('/')}`).join(' ').slice(0, 400) || 'no marks');
+
+  /** Dry: the stand-in Drive switched on in a side's page and the host's folder loaded into it. */
+  const loadInto = async (user: number): Promise<void> => {
+    if (!args.dry) return;
+    const on = await pageIn(user, `Capacitor.nativePromise('DriveSync', 'dry', { on: true }).then(() => 'on', e => 'refused ' + ((e && e.code) || ''))`);
+    if (on !== 'on') throw new Error(`the dry switch answered ${String(on)}`);
+    if (folderOf(await pageIn(user, pageFolder(folder))) === undefined) throw new Error('the folder was not loaded');
+  };
+  /** Dry: the side's folder taken back by the host after its turn. */
+  const takeFrom = async (user: number): Promise<void> => {
+    if (!args.dry) return;
+    const f = folderOf(await pageIn(user, pageFolder()));
+    if (f === undefined) throw new Error('the folder could not be read back');
+    folder = f;
+  };
+  const filesInFolder = (): number => { try { return (JSON.parse(folder) as { files: unknown[] }).files.length; } catch { return -1; } };
+
+  /** Brings a side to the front (dry: switches the emulator's Android user; the other side's app leaves and locks). */
+  const toFront = async (side: 'A' | 'B'): Promise<void> => {
+    if (!args.dry) { front = side; return; }
+    if (front === side) return;
+    if (front !== undefined) await takeFrom(front === 'A' ? 0 : userB);
+    const user = side === 'A' ? 0 : userB;
+    sh(`am switch-user ${user}`);
+    const t0 = Date.now();
+    while (sh('am get-current-user').trim() !== String(user) && Date.now() - t0 < 60_000) pause(1_000);
+    pause(3_000);
+    sh('wm dismiss-keyguard');
+    sh(`am start --user ${user} -W -n ${TESTS_ID}/${ACTIVITY}`, 120_000);
+    pause(2_000);
+    front = side;
+    await loadInto(user);
+  };
+
+  /** A's record open and its panel shown (A unlocks with the seed's passphrase). */
+  const openA = async (): Promise<void> => {
+    await toFront('A');
+    if (!pastLock(phone.dump())) unlock(phone, ctx.seed.passphrase);
+    openSettings(phone, ctx);
+    const w = await until('A', m => m.has('sync-status'), 30_000);
+    if (!w.ok) throw new Error('A\'s tests panel is not in Settings');
+  };
+  /** B's record open with its own code (the stand-in's; the owner's in the live run) and its panel shown. */
+  const openB = async (): Promise<void> => {
+    await toFront('B');
+    if (args.dry) {
+      if (!pastLock(screenB.dump())) enterDigits(screenB, B_CODE, 'Open');
+      openSettings(screenB, ctx);
+    } else {
+      say('  owner: on the tablet, open Daily Commit (tests) with its own code, then Plan › Settings, down to "Sync (tests)"');
+    }
+    const w = await until('B', m => m.has('sync-status'), args.dry ? 60_000 : 600_000);
+    if (!w.ok) throw new Error('B\'s tests panel is not on screen');
+  };
+  /** B's tests app with no data at all: its first screen, the join panel shown. */
+  const freshB = async (): Promise<void> => {
+    if (args.dry) {
+      sh(`am force-stop --user ${userB} ${TESTS_ID}`);
+      sh(`pm clear --user ${userB} ${TESTS_ID}`);
+      front = undefined;
+      await toFront('B');
+    } else {
+      tabletAdb(['-s', args.serial!, 'shell', CLEAR_TESTS_DATA]);
+      tabletAdb(['-s', args.serial!, 'shell', forTestsUser(`am start -W -n ${TESTS_ID}/${ACTIVITY}`)], 120_000);
+    }
+    if (!screenB.waitFor(containing('Join a synced vault (tests)'), 60_000)) {
+      scrollTo(screenB, containing('Join a synced vault (tests)'));
+    }
+  };
+
+  const ownerSays = async (step: PairStep): Promise<void> => {
+    const words = ownerWords(step);
+    if (words.length === 0) return;
+    for (const w of words) say(`  ${args.dry ? '(stand-in) ' : 'owner: '}${w}`);
+  };
+  const waitOwner = async (prompt: string): Promise<void> => {
+    if (args.dry) return;
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    try { await rl.question(`  ${prompt} (press Enter when done) `); } finally { rl.close(); }
+  };
+
+  /** One join by approval: B asks, A approves with `wordsOn`, both tap; ends with B joined and opened, in step. */
+  const joinByApproval = async (wordsOn: boolean): Promise<string[]> => {
+    const problems: string[] = [];
+    await freshB();
+    if (args.dry) {
+      typeB('join-code-input', B_CODE);
+      pressB('join-start');
+    }
+    const asked = await until('B', m => markOf(m, 'join-state') === 'requested', args.dry ? 60_000 : 600_000);
+    if (!asked.ok) return [`B did not ask to join: ${shownMarks(asked.last)}`];
+    await openA();
+    await pressA('approve-start');
+    const waiting = await until('A', m => markOf(m, 'approve-state') === 'waiting', 60_000);
+    if (!waiting.ok) return [`A took no request: ${shownMarks(waiting.last)}`];
+    await toFront('B');
+    const codeB = await until('B', m => markOf(m, 'join-code') !== undefined, 120_000);
+    await openA();
+    const codeA = await until('A', m => markOf(m, 'approve-code') !== undefined, 120_000);
+    const codes = codesProblem(markOf(codeA.last, 'approve-code'), markOf(codeB.last, 'join-code'));
+    say(`  codes: ${codes === undefined ? 'the same on both' : codes}`);
+    if (codes !== undefined) {
+      if (args.dry) await pressA('approve-refuse');
+      return [codes];
+    }
+    await typeA('approve-secret', ctx.seed.passphrase);
+    if (args.dry) await pressA(wordsOn ? 'approve-on' : 'approve-off');
+    else await waitOwner(`tap "They match: approve, words ${wordsOn ? 'on' : 'off'}" on A`);
+    const yes = await until('A', m => (markOf(m, 'approve-said') ?? '').startsWith('approved:'), args.dry ? 60_000 : 600_000);
+    if (markOf(yes.last, 'approve-said') !== `approved:${wordsOn ? 'on' : 'off'}`) return [`A's approval: ${markOf(yes.last, 'approve-said') ?? 'none'}`];
+    await toFront('B');
+    if (args.dry) pressB('join-match');
+    const joined = await until('B', m => (markOf(m, 'join-said') ?? '').startsWith('join:') && markOf(m, 'join-said') !== 'join:working', args.dry ? 120_000 : 600_000);
+    if (markOf(joined.last, 'join-said') !== 'join:Joined') return [`B's join: ${markOf(joined.last, 'join-said') ?? 'none'}`];
+    // the lock screen: a device without the words offers no passphrase
+    const lockNodes = screenB.dump();
+    const passphraseOffered = textsOf(lockNodes).some(t => /^Use your passphrase$/i.test(t));
+    await openB();
+    const inStep = await until('B', m => markOf(m, 'sync-status') === 'in-step', 300_000);
+    if (!inStep.ok) problems.push(`B not in step: ${shownMarks(inStep.last)}`);
+    if (!wordsOn) problems.push(...wordsOffProblems(inStep.last ?? new Map(), passphraseOffered));
+    else if (markOf(inStep.last, 'sync-kind') !== 'full') problems.push('B says it holds no words');
+    await takeFrom(userB);
+    say(`  B joined, words ${wordsOn ? 'on' : 'off'}; ${args.dry ? `${filesInFolder()} file(s) in the folder` : 'in step'}`);
+    return problems;
+  };
+
+  const digestOf = async (side: 'A' | 'B'): Promise<string | undefined> => {
+    if (side === 'A') {
+      await openA();
+      await pressA('digest');
+      return markOf((await until('A', m => m.has('sync-digest'), 30_000)).last, 'sync-digest');
+    }
+    await openB();
+    pressB('digest');
+    return markOf((await until('B', m => m.has('sync-digest'), 30_000)).last, 'sync-digest');
+  };
+
+  // ---- the run ----
+  const started = Date.now();
+  let failed = false;
+  let booted = false;
+  const fromIndex = PAIR_STEPS.indexOf(args.from);
+  const step = async (name: PairStep, body: () => Promise<string[]>): Promise<boolean> => {
+    if (PAIR_STEPS.indexOf(name) < fromIndex) return true;
+    const t0 = Date.now();
+    let problems: string[];
+    try {
+      await ownerSays(name);
+      problems = await body();
+    } catch (err) {
+      problems = [err instanceof Error ? err.message : 'failed'];
+    }
+    for (const p of problems) say(`  problem: ${p}`);
+    say(`${problems.length ? 'FAIL' : 'PASS'} ${name} (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
+    if (problems.length) failed = true;
+    return problems.length === 0;
+  };
+
+  try {
+    say(`two-device pass (${args.dry ? 'dry: both sides on the emulator, the folder carried by the host' : 'live: the emulator and the tablet\'s Tests user, the tests Google account'}); free memory before the emulator: ${(freemem() / GB).toFixed(1)} GB`);
+    await step('brief', async () => []);
+    booted = await startEmulator(undefined, args.dry ? {} : { window: true });
+    if (!booted) throw new Error('the emulator did not start');
+    adbOnTestPhone(['root'], 60_000);
+    adbOnTestPhone(['wait-for-device'], 120_000);
+    if (sh('getprop ro.build.type').trim() !== 'userdebug') throw new Error('side A is driven through devtools, which needs a userdebug image');
+    sh('am wait-for-broadcast-idle', 180_000);
+
+    if (!(await step('A ready', async () => {
+      const problems: string[] = [];
+      await smokeSteps({ releaseApk: TESTS_APK, releaseSigned: true, checkEdge: false }, (s, ok, detail) => {
+        if (!ok) problems.push(`smoke: ${s}${detail ? ` (${detail})` : ''}`);
+      });
+      if (problems.length) return problems;
+      sh(`am force-stop ${APP_ID}`);
+      sh(`pm clear ${APP_ID}`);
+      made = await seed(Date.now(), { shown: 0, private: 2 });
+      secrets.push(made.passphrase, made.recoveryCode, ...Object.values(made.canaries));
+      pushSeed(ctx, SEED_NAME);
+      launch(phone, true);
+      if (!phone.waitFor(/Restore from a backup instead/i, 60_000)) return ['the welcome screen did not offer restore'];
+      restoreSeed(phone, ctx, SEED_NAME, true);
+      front = 'A';
+      await loadInto(0);
+      openSettings(phone, ctx);
+      if ((await pageIn(0, panelTurnOn(made.passphrase))) !== 'pressed') return ['Turn sync on was not pressed'];
+      const on = await until('A', m => markOf(m, 'sync-said') === 'on:On' && markOf(m, 'sync-status') === 'in-step', 300_000);
+      if (!on.ok) return [`A did not turn sync on: ${shownMarks(on.last)}`];
+      await takeFrom(0);
+      if (args.dry) {
+        // side B: the emulator's second Android user, standing for the tablet's Tests user
+        sh(`settings put global hide_error_dialogs 1`);
+        const max = Number(/(\d+)/.exec(sh('pm get-max-users'))?.[1] ?? '1');
+        if (max < 2) sh('setprop fw.max_users 4');
+        const listed = sh('pm list users');
+        const known = new RegExp(`UserInfo\\{(\\d+):${DRY_USER_NAME}:`).exec(listed);
+        if (known?.[1] !== undefined) userB = Number(known[1]);
+        else {
+          const madeUser = /created user id (\d+)/i.exec(sh(`pm create-user ${DRY_USER_NAME}`));
+          if (madeUser?.[1] === undefined) return ['the emulator could not make a second Android user'];
+          userB = Number(madeUser[1]);
+        }
+        sh(`settings --user ${userB} put secure user_setup_complete 1`);
+        sh(`settings --user ${userB} put global device_provisioned 1`);
+        sh(`am start-user ${userB}`, 120_000);
+        sh(`pm install-existing --user ${userB} ${TESTS_ID}`, 120_000);
+        say(`  side B: the emulator's Android user ${userB}`);
+      } else {
+        say('  side B: the tablet\'s Tests user; the tests app must be installed there (npm run phone -- --tests --serial <tablet>)');
+      }
+      say(`  A in step${args.dry ? `; ${filesInFolder()} file(s) in the folder` : ''}`);
+      return [];
+    }))) throw new Error('stopped: side A is not ready');
+
+    if (!(await step('B joins (words on)', () => joinByApproval(true)))) throw new Error('stopped: B did not join');
+
+    await step('same record', async () => {
+      const b = await digestOf('B');
+      const a = await digestOf('A');
+      const p = digestProblem(a, b, false);
+      say(`  digests: ${p === undefined ? 'the same record on both' : p}`);
+      return p === undefined ? [] : [p];
+    });
+
+    await step('Step 2 by hand', async () => {
+      if (args.dry) {
+        say('  dry: these edits are made by hand in the live sitting (the app\'s own screens); nothing to do here');
+        return [];
+      }
+      await waitOwner('make the Step 2 edits on both devices as listed');
+      const b = await digestOf('B');
+      const a = await digestOf('A');
+      const p = digestProblem(a, b, false);
+      say(`  digests after the edits: ${p === undefined ? 'the same record on both' : p}`);
+      return p === undefined ? [] : [p];
+    });
+
+    await step('remove B', async () => {
+      await openA();
+      await pressA('devices-show');
+      const listed = await until('A', m => (m.get('device-row') ?? []).length >= 2, 60_000);
+      const rows = listed.last?.get('device-row') ?? [];
+      say(`  devices: ${rows.join(', ')}`);
+      if (!rows.includes('full') || !rows.includes('me')) return [`A lists ${rows.join(', ') || 'no devices'}`];
+      await pressA('device-remove');
+      const ask = await until('A', m => m.has('remove-ask'), 20_000);
+      if (markOf(ask.last, 'remove-ask') !== 'full') return ['the remove screen did not name a device that holds the words'];
+      await pressA('remove-confirm');
+      const done = await until('A', m => (markOf(m, 'remove-said') ?? '').startsWith('removed:'), 120_000);
+      if (markOf(done.last, 'remove-said') !== 'removed:Removed') return [`removing B: ${markOf(done.last, 'remove-said') ?? 'no answer'}`];
+      await takeFrom(0);
+      await openB();
+      const off = await until('B', m => markOf(m, 'sync-status') === 'off' && (m.get('sync-note') ?? []).includes('removed-here'), 300_000);
+      return off.ok ? [] : [`B does not say it was removed: ${shownMarks(off.last)}`];
+    });
+
+    let digestA: string | undefined;
+    if (await step('B joins again (words off)', () => joinByApproval(false))) {
+      await step('a forced delete is refused', async () => {
+        await openB();
+        pressB('force-delete');
+        const forced = await until('B', m => (markOf(m, 'test-said') ?? '').startsWith('force:'), 30_000);
+        if (markOf(forced.last, 'test-said') !== 'force:Saved') return [`the forced line: ${markOf(forced.last, 'test-said') ?? 'no answer'}`];
+        await until('B', m => markOf(m, 'sync-status') === 'in-step', 120_000);
+        await takeFrom(userB);
+        await openA();
+        const seen = await until('A', m => (m.get('sync-note') ?? []).includes('refused'), 300_000);
+        const p = refusedOnceProblem(seen.last?.get('sync-note') ?? []);
+        await pressA('digest');
+        digestA = markOf((await until('A', m => m.has('sync-digest'), 30_000)).last, 'sync-digest');
+        return p === undefined ? [] : [p];
+      });
+    }
+
+    await step('passphrase join from Drive alone', async () => {
+      if (digestA === undefined) digestA = await digestOf('A');
+      if (front === 'A' && args.dry) await toFront('B');   // A stays in the background, locked: "off" from here
+      await freshB();
+      if (args.dry) {
+        typeB('join-code-input', B_CODE);
+        typeB('join-secret', ctx.seed.passphrase);
+        pressB('join-passphrase');
+      }
+      const joined = await until('B', m => (markOf(m, 'join-said') ?? '').startsWith('join:') && markOf(m, 'join-said') !== 'join:working', args.dry ? 300_000 : 900_000);
+      if (markOf(joined.last, 'join-said') !== 'join:Joined') return [`B's passphrase join: ${markOf(joined.last, 'join-said') ?? 'none'}`];
+      await openB();
+      const inStep = await until('B', m => markOf(m, 'sync-status') === 'in-step', 300_000);
+      if (!inStep.ok) return [`B not in step: ${shownMarks(inStep.last)}`];
+      pressB('digest');
+      const b = markOf((await until('B', m => m.has('sync-digest'), 30_000)).last, 'sync-digest');
+      const p = digestProblem(digestA, b, false);
+      say(`  digests: ${p === undefined ? 'the whole record came back from Drive' : p}`);
+      return p === undefined ? [] : [p];
+    });
+
+    await step('release', async () => []);
+  } catch (err) {
+    say(`FAIL ${err instanceof Error ? err.message : 'setup'}`);
+    failed = true;
+  } finally {
+    if (booted) {
+      try { if (args.dry) sh('am switch-user 0'); } catch { /* the emulator may already be gone */ }
+      try { sh(`am force-stop ${APP_ID}`); } catch { /* gone */ }
+      try { sh(`rm -f /sdcard/Download/${SEED_NAME}`); } catch { /* gone */ }
+      const stopped = await stopEmulator();
+      say(stopped ? 'emulator stopped' : 'FAIL emulator stop');
+      if (!stopped) failed = true;
+    }
+  }
+  const wall = ((Date.now() - started) / 60_000).toFixed(1);
+  say(failed ? `two-device pass: FAIL (${wall} min)` : `two-device pass: every step PASS (${wall} min)`);
+  return failed ? 1 : 0;
+}

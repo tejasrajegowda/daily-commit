@@ -16,13 +16,16 @@ import type { HandOffNoteKind } from './handOffWords.ts';
 import type { LockActions } from './lockNotes.ts';
 import type { RecordStore } from './store.ts';
 import type { AppSync } from './sync.ts';
+import type { AppJoin } from './syncJoin.ts';
 
 // What the screens get from the app: the record, the lock, the store, the clock and the device,
 // through React context. A feature imports app/ only through this file, and never vault/; the
 // types a screen needs from below are re-exported here.
 
 export type { DeviceMode } from '../vault/plugin.ts';
-export type { AppSync } from './sync.ts';
+export type { AppSync, ApprovalHandle, ApprovalState, ConfirmKeyResult, DeviceListed } from './sync.ts';
+export type { AppJoin, JoinHow, JoinKept, JoinReach, JoinSession } from './syncJoin.ts';
+export { passphraseDoor } from './syncJoin.ts';
 export type { SyncView } from '../sync/engine/lifecycle.ts';
 export type { Secret } from '../vault/cipher.ts';
 export type { LockNote, UnlockHow } from './lockNotes.ts';
@@ -129,13 +132,15 @@ export interface AppDeps {
   readonly appVersion: string;
   /** sync (app/sync.ts): runs only while unlocked, and only once turned on; absent in the screen harness */
   readonly sync?: AppSync;
+  /** joining a synced vault from this device (app/syncJoin.ts); absent in the screen harness */
+  readonly join?: AppJoin;
 }
 
 export type ScreenId = 'today' | 'look' | 'habit' | 'week' | 'month' | 'diary' | 'notyet' | 'plan' | 'settings' | 'support'
   | 'restore' | 'secret' | 'reminders';
 
 export { startReminders, readNotifAsked, writeNotifAsked } from './reminders.ts';
-export { INSPECTED_NOTICE, LOST_DEVICE_STEPS, noteWords, REMOVE_EXPLAIN, REMOVE_FULL_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_WORDS_OFF_EXPLAIN, STATUS_WORDS } from './syncWords.ts';
+export { CONFIRM_KEY_WORDS, INSPECTED_NOTICE, LOST_DEVICE_STEPS, noteWords, REMOVE_EXPLAIN, REMOVE_FULL_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_WORDS_OFF_EXPLAIN, removeWords, STATUS_WORDS, SURE_LOST_WORDS } from './syncWords.ts';
 
 export interface Nav {
   readonly screen: ScreenId;

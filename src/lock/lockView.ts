@@ -22,3 +22,12 @@ export function fingerprintKey(offered: readonly DeviceMode[]): boolean {
 /** Past this, an unlock still under way shows "Opening…" (U3 Task 11). */
 export const SLOW_MS = 2000;
 export const OPENING_WORDS = { title: 'Opening…', hint: 'It can take a few seconds.' } as const;
+
+/**
+ * R5-10: a device the passphrase can't open (it holds no words, or no copy of M yet) whose own unlock is gone: it gets
+ * back in by joining again from another device (design §3.3, R2-9).
+ */
+export const NO_PASSPHRASE_WORDS = {
+  title: 'Locked',
+  text: 'This device opens only with its own unlock, and none is set up here now. Join it again from another of your devices to get back in.',
+} as const;

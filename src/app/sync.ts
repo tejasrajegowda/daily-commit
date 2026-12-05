@@ -2,23 +2,28 @@ import type { RecordCore } from '../record/core.ts';
 import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readSync, readVaultRow, syncStore, vaultOrigin, vouchBaseline, writeSync } from '../record/ops/sync.ts';
 import { INSPECTED_NOTICE } from './syncWords.ts';
 import { tick } from '../sync/merge/hlc.ts';
-import { Approver, type MasterDoor } from '../sync/keys/joinFlow.ts';
+import { Approver, cleanupJoins, type ApproverState, type JoinChannel, type MasterDoor, type Replaces } from '../sync/keys/joinFlow.ts';
 import { approverVault, driveChannel, type FinishJoinDeps } from '../sync/engine/joinOverDrive.ts';
 import { rekeyAfterLoss, removeDevice, type RemoveResult } from '../sync/engine/removeDevice.ts';
 import { vaultRows } from '../record/ops/vault.ts';
-import { verifyCert, type Certificate } from '../sync/keys/cert.ts';
+import { currentCerts, verifyCert, type Certificate } from '../sync/keys/cert.ts';
 import { openDeviceKeys } from '../sync/keys/deviceKeys.ts';
 import { addReceivedSyncKey, openSyncKeys, syncIsOn, type SyncKeys } from '../sync/keys/syncKeys.ts';
 import { startSync, type RunContext, type SyncView, type Timers } from '../sync/engine/lifecycle.ts';
 import { driveErrorOf, lockGated, type DriveError, type DriveTransport } from '../sync/engine/transport.ts';
 import { isRemoved } from '../sync/format/removed.ts';
+import { fileName } from '../sync/format/names.ts';
 import { blobOf, publishOwn, sealingFor, turnOn as turnOnWith, type OwnCtx, type TurnOnDeps, type TurnOnResult } from '../sync/engine/turnOn.ts';
 import { finishOwed, recover, rewriteWiped, settleOwed, tidy, type KeepCtx } from '../sync/engine/recover.ts';
 import type { RunEnd } from '../sync/engine/status.ts';
 import type { EngineCtx } from '../sync/engine/state.ts';
+import type { DriveFile } from '../sync/engine/transport.ts';
 import type { SyncKeyVersion } from '../sync/format/skey.ts';
 import type { Secret } from '../vault/cipher.ts';
-import type { WordsOffKeys } from '../vault/dataCopy.ts';
+import { decodeDataCopy, encodeDataCopy, openDataCopy, zeroDataCopy, type DataCopy, type WordsOffKeys } from '../vault/dataCopy.ts';
+import { enrolData, type DeviceAuth } from '../vault/devices.ts';
+import { fromBase64url } from '../vault/encoding.ts';
+import type { VaultPlugin } from '../vault/plugin.ts';
 import type { SyncMaster } from '../vault/keys.ts';
 import type { Random } from '../vault/random.ts';
 
@@ -52,7 +57,75 @@ export interface AppSyncDeps {
   readonly network?: () => Promise<NetworkWatchPort | undefined>;
   /** D-52a: one notification, shown at once (the phone's tray); none where there is no tray */
   readonly notify?: (body: string) => Promise<void>;
+  /** the phone's key store: a device without the words confirms a new sync key into its copy (R5-6); absent in a browser */
+  readonly plugin?: VaultPlugin;
 }
+
+/**
+ * K2 part 3: a re-join of a device whose manifest this device saw change within this long asks "is it really lost?"
+ * before the yes (7 days: a device in use syncs far more often; one lost or reset a week ago is past it).
+ */
+export const RECENT_REJOIN_MS = 7 * 24 * 60 * 60_000;
+
+/** The device row keeping, by name id, the last manifest sequence seen here and when it was first seen (K2 part 3). */
+export const PEER_SEEN = 'peer_seen';
+
+type PeerSeen = Record<string, { readonly seq: number; readonly at: number }>;
+
+async function readPeerSeen(core: RecordCore): Promise<PeerSeen> {
+  const v = await readSync(core.db, PEER_SEEN).catch(() => undefined);
+  if (typeof v !== 'string') return {};
+  try {
+    const o: unknown = JSON.parse(v);
+    if (typeof o !== 'object' || o === null || Array.isArray(o)) return {};
+    const out: PeerSeen = {};
+    for (const [k, x] of Object.entries(o)) {
+      const e = x as { seq?: unknown; at?: unknown } | null;
+      if (Number.isSafeInteger(e?.seq) && Number.isSafeInteger(e?.at)) out[k] = { seq: e!.seq as number, at: e!.at as number };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** An approval as the screens hold it (R5-2): dropped at the next lock, after which nothing of it runs. */
+export type ApprovalState = ApproverState | { readonly kind: 'dropped' };
+
+export interface ApprovalHandle {
+  state(): ApprovalState;
+  code(): string | undefined;
+  /** the device the shown code re-joins, when it is one this vault certified */
+  replaces(): Replaces | undefined;
+  /** K2 part 3: that device's manifest changed here within RECENT_REJOIN_MS, so the yes needs `sure` */
+  recent(): boolean;
+  /** the request shown now (its files are left alone by the cleanup at each run) */
+  shown(): string | undefined;
+  step(): Promise<ApproverState | 'Off'>;
+  /** the yes, with words on or off; a recent re-join without `sure` answers NeedsSure and posts nothing */
+  approve(choice: { readonly wordsOn: boolean; readonly sure?: boolean }): Promise<ApproverState | 'Off' | 'NeedsSure'>;
+  refuse(): Promise<ApproverState | 'Off'>;
+}
+
+/** One device of this vault, as the devices list shows it: its kind and whether it is this one or removed. */
+export interface DeviceListed {
+  readonly device: string;
+  readonly nameId: string;
+  readonly wordsOn: boolean;
+  readonly serial: number;
+  readonly me: boolean;
+  readonly removed: boolean;
+}
+
+/** How confirming a new sync key into a words-off device's copy ended (R5-6). */
+export type ConfirmKeyResult =
+  | { readonly kind: 'Confirmed' }
+  /** no new key waits */
+  | { readonly kind: 'Nothing' }
+  /** not unlocked, not a device without the words, or no key store here */
+  | { readonly kind: 'Off' }
+  /** the unlock was backed out of or refused, or the new copy didn't open back: nothing changed */
+  | { readonly kind: 'NotConfirmed'; readonly why: string };
 
 /** The device row naming the networks already told they inspect secure traffic: their digests only (D-52a). */
 export const TOLD_NETWORKS = 'told_networks';
@@ -101,6 +174,18 @@ export interface AppSync {
    * The tests panel's Drive actions use it (count, delete); nothing in the release app calls it.
    */
   withDrive<T>(job: (drive: DriveTransport, signal: AbortSignal) => Promise<T>): Promise<T | 'Off' | DriveError>;
+  /**
+   * The approval as the screens hold it (R5-2): undefined where `approval` is; dropped at the next lock. A re-join of
+   * a device active lately needs `sure` (K2 part 3).
+   */
+  approving(door: MasterDoor): Promise<ApprovalHandle | undefined>;
+  /** Every device of this vault, as the devices list shows it (D-53): 'Off' unless sync is on and unlocked here. */
+  devices(): Promise<readonly DeviceListed[] | 'Off' | DriveError>;
+  /**
+   * R5-6: a device without the words keeps a new sync key boxed to it by confirming it into its own copy: the copy is
+   * opened with `auth` (its own unlock), made again with the new key added, opened back, and sync starts again with it.
+   */
+  confirmNewKey(auth: DeviceAuth): Promise<ConfirmKeyResult>;
 }
 
 /**
@@ -140,6 +225,14 @@ export function appSync(deps: AppSyncDeps): AppSync {
   let held: SessionKeys | undefined;
   /** the approvals handed out since the last unlock: a lock closes their way to Drive */
   const approvals = new Set<AbortController>();
+  /** the approvals the screens hold: a lock drops each (R5-2) */
+  const handles = new Set<{ drop(): void; shown(): string | undefined }>();
+  /** R5-6: new versions of S boxed to this words-off device this session, raw, until confirmed; zero-filled at lock */
+  const pending = new Map<string, SyncKeyVersion>();
+  const dropPending = (): void => {
+    for (const v of pending.values()) v.key.fill(0);
+    pending.clear();
+  };
   let made: Promise<DriveTransport | undefined> | undefined;
   const drive = (): Promise<DriveTransport | undefined> => (made ??= deps.drive());
   const listeners = new Set<() => void>();
@@ -184,11 +277,20 @@ export function appSync(deps: AppSyncDeps): AppSync {
       if ('refused' in c) throw new Error('the certificate kept on this device does not check');
       return c;
     };
-    const common = { drive: transport, store, now: core.now, originDevice: origin };
-    /** after a push that went through: the files kept as owed (a removed list, an skey file), then the tidy */
-    const after = async (ctx: EngineCtx): Promise<RunEnd> => {
+    // announce: a device's first manifest goes up at its first run even with no line to name (a device that joined and
+    // wrote nothing yet): the approver learns the join finished (its files go) and when the device was last active
+    const common = { drive: transport, store, now: core.now, originDevice: origin, announce: true };
+    /**
+     * after a push that went through: when each device's manifest was seen to change (K2 part 3), the files kept as
+     * owed (a removed list, an skey file), then the tidy; on a device that can approve, finished joins' files go too
+     */
+    const afterFor = (approves: boolean) => async (ctx: EngineCtx): Promise<RunEnd> => {
+      await stampSeen(ctx);
       const owed = await finishOwed(ctx);
-      return owed === 'done' ? tidy(ctx) : owed;
+      if (owed !== 'done') return owed;
+      const end = await tidy(ctx);
+      if (end === 'done' && approves) await cleanJoinsAtRun(ctx);
+      return end;
     };
     /**
      * what every run does beside pull and push: recover after a Drive loss, the work kept as owed (a new S, relays: a
@@ -208,7 +310,12 @@ export function appSync(deps: AppSyncDeps): AppSync {
       return {
         ...common, keys: await sealingFor(read, keys.versions, store), me: keys.device, cert: await certOf(keys.vkPub),
         refresh: () => sealingFor(read, keys.versions, store),
-        publish: publishWith({ certBlob: blob }), after,
+        publish: publishWith({ certBlob: blob }), after: afterFor(false),
+        // R5-6: a new S boxed to it is held in memory until confirmed into its copy (confirmNewKey), zero-filled at lock
+        keyWaits: (version: SyncKeyVersion) => {
+          if (held !== keys || pending.has(version.id) || keys.s.has(version.id)) version.key.fill(0);
+          else pending.set(version.id, version);
+        },
       };
     }
     const m = keys.sync;
@@ -235,7 +342,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
     };
     return {
       ...common, keys: await sealingFor(sync, rows.vault.keys.s ?? [], store), me, cert: await certOf(sync.vkPub), master: m.base, receiveKey,
-      refresh, after,
+      refresh, after: afterFor(true),
       publish: ctx => publishWith({
         certBlob: blob, base: m.base, relayLines: devices => originLines(core, devices),
         rekey: () => rekeyAfterLoss({
@@ -244,6 +351,51 @@ export function appSync(deps: AppSyncDeps): AppSync {
         }),
       })(ctx),
     };
+  }
+
+  /** K2 part 3: each device whose manifest sequence changed since the last run is stamped as seen now */
+  async function stampSeen(ctx: EngineCtx): Promise<void> {
+    try {
+      const state = await ctx.store.state();
+      if (state === undefined) return;
+      const seen = await readPeerSeen(core);
+      let changed = false;
+      for (const [nameId, p] of Object.entries(state.peers)) {
+        if (seen[nameId]?.seq === p.seq) continue;
+        seen[nameId] = { seq: p.seq, at: core.now() };
+        changed = true;
+      }
+      if (changed) await writeSync(core.db, PEER_SEEN, JSON.stringify(seen));
+    } catch {
+      // stamped at the next run; a missing stamp only means no second confirmation is asked
+    }
+  }
+
+  /**
+   * At each run of a device that can approve (ledger 5.4 (d)): finished joins' files go once the new device's manifest
+   * is up, or after 24 hours (cleanupJoins), the requests shown on a screen here left alone. One listing, read again
+   * only when join files are there; a failure leaves them for the next run.
+   */
+  async function cleanJoinsAtRun(ctx: EngineCtx): Promise<void> {
+    try {
+      const state = await ctx.store.state();
+      if (state === undefined) return;
+      const listing: readonly DriveFile[] = await ctx.drive.list();
+      const prefix = `dc1.${state.tag}.join.`;
+      if (!listing.some(f => f.name.startsWith(prefix))) return;
+      const idsOf = (name: string): string[] => listing.filter(f => f.name === name).map(f => f.id).sort();
+      const channel: JoinChannel = {
+        put: async () => { throw new Error('the cleanup writes nothing'); },
+        get: async name => { const [id] = idsOf(name); return id === undefined ? undefined : ctx.drive.read(id); },
+        list: async p => [...new Set(listing.map(f => f.name).filter(n => n.startsWith(p)))].sort(),
+        remove: async name => { for (const id of idsOf(name)) await ctx.drive.remove(id); },
+      };
+      const names = new Set(listing.map(f => f.name));
+      const skip = new Set([...handles].map(h => h.shown()).filter((j): j is string => j !== undefined));
+      await cleanupJoins(channel, state.tag, core.now(), nameId => names.has(fileName({ tag: state.tag, kind: 'manifest', nameId })), skip);
+    } catch {
+      // left for the next run
+    }
   }
 
   /** D-52a: the network watch, made once, on the first session with sync on; a stop asked before it is made stops it at once */
@@ -293,12 +445,16 @@ export function appSync(deps: AppSyncDeps): AppSync {
   const api: AppSync = {
     unlocked(keys) {
       held = keys === undefined ? undefined : 'wordsOff' in keys ? keys : { sync: keys.sync };
+      dropPending();
       void handle.onUnlock();
     },
     locking(budget) {
       held = undefined;
       for (const a of approvals) a.abort();
       approvals.clear();
+      for (const h of handles) h.drop();
+      handles.clear();
+      dropPending();
       void handle.onLock(budget);
     },
     wrote: () => handle.onWrite(),
@@ -388,6 +544,123 @@ export function appSync(deps: AppSyncDeps): AppSync {
           throw e;
         }
       });
+    },
+    async approving(door) {
+      const ap = await api.approval(door);
+      if (ap === undefined) return undefined;
+      let live: Approver | undefined = ap;
+      let recent = false;
+      /** K2 part 3: whether the device the shown code re-joins changed its manifest here lately */
+      const judge = async (): Promise<void> => {
+        const st = live?.state();
+        const was = st?.kind === 'code' ? st.replaces : undefined;
+        if (was === undefined) {
+          recent = false;
+          return;
+        }
+        const at = (await readPeerSeen(core))[was.nameId]?.at;
+        recent = at !== undefined && core.now() - at < RECENT_REJOIN_MS;
+      };
+      const h: ApprovalHandle & { drop(): void } = {
+        drop: () => { live = undefined; recent = false; },
+        state: () => live?.state() ?? { kind: 'dropped' },
+        code: () => live?.code(),
+        replaces: () => { const st = live?.state(); return st?.kind === 'code' ? st.replaces : undefined; },
+        recent: () => recent,
+        shown: () => live?.shown(),
+        async step() {
+          const a = live;
+          if (a === undefined) return 'Off';
+          const st = await a.step();
+          if (live !== a) return 'Off';
+          await judge();
+          return st;
+        },
+        async approve(choice) {
+          const a = live;
+          if (a === undefined) return 'Off';
+          if (recent && choice.sure !== true) return 'NeedsSure';
+          const st = await a.approve({ wordsOn: choice.wordsOn });
+          return live === a ? st : 'Off';
+        },
+        async refuse() {
+          const a = live;
+          if (a === undefined) return 'Off';
+          const st = await a.refuse();
+          return live === a ? st : 'Off';
+        },
+      };
+      if (held === undefined) return undefined;   // locked while it was being made
+      handles.add(h);
+      return h;
+    },
+    async devices() {
+      if (held === undefined || !core.session) return 'Off';
+      return api.withDrive(async drive => {
+        const ctx = await context();
+        const row = await readVaultRow(core.db);
+        if (ctx === undefined || row === undefined) return 'Off' as const;
+        const vault = await approverVault({ ...ctx, drive }, row);
+        const certs: Certificate[] = [];
+        for (const blob of vault.certs) {
+          const c = await verifyCert(blob, ctx.keys.vkPub, row.vault_id);
+          if (!('refused' in c)) certs.push(c);
+        }
+        const removed = await ctx.store.removed();
+        return [...currentCerts(certs).values()]
+          .map((c): DeviceListed => ({
+            device: c.device, nameId: c.nameId, wordsOn: c.wordsOn, serial: c.serial, me: c.device === ctx.cert.device,
+            removed: isRemoved(removed, { device: c.device, nameId: c.nameId }),
+          }))
+          .sort((x, y) => Number(y.me) - Number(x.me) || (x.nameId < y.nameId ? -1 : x.nameId > y.nameId ? 1 : 0));
+      });
+    },
+    async confirmNewKey(auth) {
+      const keys = held;
+      const plugin = deps.plugin;
+      if (keys === undefined || !('wordsOff' in keys) || !core.session || plugin === undefined) return { kind: 'Off' };
+      const waiting = [...pending.values()].filter(v => !keys.s.has(v.id));
+      if (waiting.length === 0) return { kind: 'Nothing' };
+      const back = auth.mode === 'own-code' ? await plugin.verifyCode(auth.code) : await plugin.unwrap(auth.mode);
+      if (back.kind !== 'Data') return { kind: 'NotConfirmed', why: back.kind };
+      let copy: DataCopy;
+      const bytes = fromBase64url(back.payload);
+      try {
+        copy = decodeDataCopy(bytes);
+      } catch {
+        return { kind: 'NotConfirmed', why: 'damaged' };
+      } finally {
+        bytes.fill(0);
+      }
+      const row = await readVaultRow(core.db);
+      if (row === undefined) {
+        zeroDataCopy(copy);
+        return { kind: 'Off' };
+      }
+      const added = waiting.filter(v => !copy.s.some(x => x.id === v.id)).map(v => ({ id: v.id, madeAt: v.madeAt, key: v.key.slice() }));
+      const next: DataCopy = { ...copy, s: [...copy.s, ...added] };
+      const encoded = encodeDataCopy(next);
+      let opened: WordsOffKeys;
+      try {
+        opened = await openDataCopy(encoded, row);
+      } catch {
+        zeroDataCopy(next);
+        return { kind: 'NotConfirmed', why: 'damaged' };
+      } finally {
+        encoded.fill(0);
+      }
+      // the same mode made again with the new key added, opened back and compared; every key byte zero-filled
+      const r = await enrolData(plugin, auth.mode, next, auth.mode === 'own-code' ? auth.code : undefined);
+      if (r.kind !== 'Enrolled') return { kind: 'NotConfirmed', why: r.kind };
+      if (held !== keys || !core.session) return { kind: 'Off' };   // locked meanwhile: the copy holds it for the next unlock
+      for (const v of waiting) {
+        v.key.fill(0);
+        pending.delete(v.id);
+      }
+      held = opened;
+      await handle.onUnlock();                                       // a new session under the keys the copy holds now
+      changed();
+      return { kind: 'Confirmed' };
     },
   };
   // every way of locking the record (a restore, a failed unlock) locks sync with it, at once (R5-1)

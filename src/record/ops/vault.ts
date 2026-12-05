@@ -1,7 +1,7 @@
 import type { Put, RecordCore } from '../core.ts';
 import type { VaultRow, WrapperRow } from '../rows.ts';
 import { invalid, type Result } from '../results.ts';
-import { heldAtRow } from './sync.ts';
+import { heldAtRow, readWordsOff } from './sync.ts';
 
 // The vault's own plain rows: read before unlock, so the lock has something to open, and changed
 // only when the passphrase or the recovery code is replaced. Nothing here sees a key.
@@ -20,6 +20,27 @@ export async function vaultRows(core: RecordCore): Promise<VaultRows | undefined
   if (!vault) return undefined;
   if (!passphrase || !recovery) throw new Error('the vault is incomplete');
   return { vault, passphrase, recovery };
+}
+
+/**
+ * The vault row alone, read with nothing decrypted: what a device copy opens against (its copy holds M or the
+ * words-off payload, so no copy of M is needed: a full device joined by approval holds none until its first adoption,
+ * and a words-off device never does). Undefined before first run.
+ */
+export async function vaultRowOnly(core: RecordCore): Promise<{ readonly vault: VaultRow } | undefined> {
+  const vault = await core.db.vault.get('main');
+  return vault ? { vault } : undefined;
+}
+
+/**
+ * Whether the passphrase box can open this record (R5-10): both copies of M are here, and the record doesn't say the
+ * device holds no words (the passphrase would bring the words key onto it, design §3.3).
+ */
+export async function passphraseOpensHere(core: RecordCore): Promise<boolean> {
+  const { db } = core;
+  if (await readWordsOff(db)) return false;
+  const [p, r] = await Promise.all([db.wrappers.get('passphrase'), db.wrappers.get('recovery')]);
+  return p !== undefined && r !== undefined;
 }
 
 /**

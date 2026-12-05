@@ -6,6 +6,7 @@ import type { SnapshotFiles } from '../../src/record/files.ts';
 import { LATEST } from '../../src/record/backup/snapshot.ts';
 import { openSession } from '../../src/record/ops/session.ts';
 import { setSetting } from '../../src/record/ops/settings.ts';
+import { syncRow } from '../../src/record/ops/sync.ts';
 import type { BackupCipher, Secret } from '../../src/vault/cipher.ts';
 import { enrolMode } from '../../src/vault/devices.ts';
 import type { VaultPlugin } from '../../src/vault/plugin.ts';
@@ -384,4 +385,24 @@ test('a status that never answers offers the passphrase after the give-up, witho
   await t.machine.resume();
   assert.deepEqual(t.machine.state, { kind: 'Locked', offered: [] });
   assert.equal(asked, 1);
+});
+
+test('R5-10: a device copy opens a record that holds no copy of M (joined by approval, or words off); the passphrase is not offered there', async () => {
+  const t = await setup();
+  assert.equal((await enrolMode(await rowsOf(t.core), PASS, t.f.plugin, 'phone-lock')).kind, 'Enrolled');
+  await t.machine.leave();
+  await t.db.wrappers.clear();                                   // as a full device joined by approval holds none until its first adoption
+  await t.machine.resume();
+  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: ['phone-lock'], passphrase: false });
+  assert.deepEqual(await t.machine.unlock({ mode: 'phone-lock' }), { kind: 'Open' });
+  assert.ok(sessionOf(t.core));
+});
+
+test('R5-10: a device whose record says it holds no words offers no passphrase, with its copies or without', async () => {
+  const t = await setup();
+  await t.machine.leave();
+  await t.db.device.put(syncRow((await t.db.vault.get('main'))!.vault_id, 'words_off', true));
+  await t.machine.resume();
+  const st = t.machine.state;
+  assert.equal(st.kind === 'Locked' && st.passphrase, false);
 });

@@ -59,6 +59,7 @@ public class DriveSync extends Plugin {
     private ActivityResultLauncher<IntentSenderRequest> consent;
     private PluginCall waiting;                        // main thread only: the authorize call behind the consent screen
     private boolean dry;                               // worker thread only: the tests app's dry mode is on
+    private DriveHttp stand;                           // worker thread only: dry mode's Drive held in memory
     private NetworkWatch network;
 
     @Override
@@ -242,8 +243,26 @@ public class DriveSync extends Plugin {
             boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
             grant = null;
             dry = on;
+            this.stand = on ? stand : null;
             core = on ? new DriveCore(stand, new MadeUpTokens(), ms -> { }, new SecureRandom()) : live();
             call.resolve();
+        });
+    }
+
+    /**
+     * { load? } → { folder } — the tests app's dry Drive as one text, for the two-device check's host relay
+     * (Task 6.2): with `load`, the folder is first replaced by it. Refused unless dry mode is on (the release
+     * app has no stand-in, and its gate can neither dump nor load one).
+     */
+    @PluginMethod
+    public void dryFolder(PluginCall call) {
+        run(call, () -> {
+            if (!dry || stand == null) throw new DriveCore.Failed(DriveCore.Kind.REFUSED);
+            String load = call.getString("load");
+            if (load != null) DryGate.load(stand, load);
+            JSObject out = new JSObject();
+            out.put("folder", DryGate.dump(stand));
+            call.resolve(out);
         });
     }
 

@@ -12,7 +12,7 @@ import { openLine } from '../../src/record/changes.ts';
 import { openRegister, readRegister } from '../../src/record/registers.ts';
 import { FIRST } from '../../src/sync/merge/rules.ts';
 import { openSession } from '../../src/record/ops/session.ts';
-import { keepJoin, NOT_LOCKED, readDeviceId, readSetup, syncStore, vouchBaseline } from '../../src/record/ops/sync.ts';
+import { keepJoin, NOT_LOCKED, readDeviceId, readSetup, syncStore, vouchBaseline, WORDS_HELD } from '../../src/record/ops/sync.ts';
 import { vaultRows } from '../../src/record/ops/vault.ts';
 import { saveEntry, sweepTrash, trashEntry, TRASH_MS } from '../../src/record/ops/words.ts';
 import { uuidv7 } from '../../src/record/ids.ts';
@@ -249,11 +249,12 @@ test('approval joins over Drive, words on and words off: both end with the recor
   assert.equal(files(w, 'cert').length, 3);
   assert.equal(files(w, 'manifest').length, 3);
   assert.equal(files(w, 'vault').length, 2);
-  // the approver removes the join files once the new devices' manifests are up
+  // the join files went at the runs of the devices that can approve, once the new devices' manifests were up; an
+  // explicit cleanup then finds nothing left
+  assert.equal(files(w, 'join').length, 0);
   const ap = await a.sync.approval(async job => ({ kind: 'Done', value: await job(a.secret!.slice()) }));
   assert.ok(ap);
-  assert.ok((await cleanJoins(ap, w.drive, files(w, 'manifest')[0]!.tag, w.clock.now())) > 0);
-  assert.equal(files(w, 'join').length, 0);
+  assert.equal(await cleanJoins(ap, w.drive, files(w, 'manifest')[0]!.tag, w.clock.now()), 0);
 });
 
 test('passphrase join from Drive alone, with no other device online: the whole record comes back', async () => {
@@ -377,7 +378,7 @@ test('joining with a record of another vault: replaced only once its locked expo
   assert.ok(!habits(e).includes('h-elsewhere'));
 });
 
-test('a words-off join kept on a record that holds copies of M removes them, so the passphrase door is gone (K8)', async () => {
+test('a words-off join is never kept on a record of the same vault that holds the words: it is refused and nothing changes (K8, design §3.3)', async () => {
   const w = world();
   const d = w.device('D');
   const made = await createVault(PASSPHRASE, systemRandom, w.clock.now());
@@ -388,11 +389,10 @@ test('a words-off join kept on a record that holds copies of M removes them, so 
   const rows = { vault: row, deviceId: await deviceId(d), nameId: 'c'.repeat(32), cert: { body: 'CANARY', sig: 'TEST' }, wordsOff: true, removed: [], removedBlobs: [], removedCerts: [], seen: {} };
   assert.deepEqual(await keepJoin(d.core, rows, 'same-vault'), { kind: 'Invalid', reason: NOT_LOCKED }, 'never while the record is open');
   await d.core.lock();
-  assert.deepEqual(await keepJoin(d.core, rows, 'same-vault'), { kind: 'Saved', value: undefined });
-  assert.equal(await d.db.wrappers.count(), 0, 'no copy of M left');
-  await assert.rejects(vaultRows(d.core), /incomplete/);
-  assert.equal((await readSetup(d.db))?.wordsOff, true);
-  assert.equal((await readSetup(d.db))?.devkeys, undefined);
+  // its rows and lines hold the words (sealed under W): "not even the locked copy is stored" on a device without them
+  assert.deepEqual(await keepJoin(d.core, rows, 'same-vault'), { kind: 'Invalid', reason: WORDS_HELD });
+  assert.equal(await d.db.wrappers.count(), 2, 'nothing changed');
+  assert.equal(await readSetup(d.db), undefined);
 });
 
 // ---- removing ----
@@ -434,7 +434,8 @@ test('removing the words-off device: a new S, it reads nothing new, its lines st
   assert.ok(!files(w).some(f => f.nameId === bCert.nameId && f.kind !== 'cert'));
 
   // C takes S′ from the skey file, reads A's new lines and writes under S′
-  const segsBefore = new Set(files(w).map(f => f.id));
+  const before = new Map(files(w).map(f => [f.id, f.bytes]));
+  const sameBytes = (x: Uint8Array, y: Uint8Array) => x.length === y.length && x.every((b, i) => b === y[i]);
   await open(c);
   assert.ok(habits(c).includes('h-after'));
   assert.equal((await c.db.vault.get('main'))!.keys.s!.length, sBefore + 1);
@@ -442,7 +443,8 @@ test('removing the words-off device: a new S, it reads nothing new, its lines st
   await close(c);
   // nothing written since the removal opens with what B holds
   const bKeys = await openDataCopy(b.secret!.slice(), (await b.db.vault.get('main'))!);
-  const fresh = files(w).filter(f => !segsBefore.has(f.id) && (f.kind === 'seg' || f.kind === 'manifest'));
+  // new files, or files written again (a manifest keeps its id): C's first manifest went up already at its first run
+  const fresh = files(w).filter(f => (f.kind === 'seg' || f.kind === 'manifest') && !(before.has(f.id) && sameBytes(before.get(f.id)!, f.bytes)));
   assert.ok(fresh.length >= 2, 'C wrote a segment and its manifest');
   for (const f of fresh) await assert.rejects(openFile(f.bytes, { s: id => bKeys.s.get(id) }), `B can't open C's new ${f.kind}`);
   // a device joining afterwards gets B's lines through A's relays

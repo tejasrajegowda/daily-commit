@@ -649,6 +649,9 @@ async function isWordsOff(db: RecordDb): Promise<boolean> {
   return (await readSync(db, WORDS_OFF_ROW)) === true;
 }
 
+/** Whether this device's record says it holds no words (a words-off join kept it; it outlasts the device copies). */
+export const readWordsOff = (db: RecordDb): Promise<boolean> => isWordsOff(db);
+
 /** This device's id (the device row the core reads at unlock), or undefined before one was made. */
 export async function readDeviceId(db: RecordDb): Promise<string | undefined> {
   const v = (await db.device.get('device_id'))?.value;
@@ -696,6 +699,8 @@ export interface JoinRows {
 export type JoinMode = 'new' | 'replace' | 'same-vault' | 'rejoin';
 
 export const NOT_LOCKED = 'the record must be locked to take in a join';
+/** A words-off join refused on a record that holds the words: clear this app's data to join without them. */
+export const WORDS_HELD = 'this record holds the words: a device without them joins with an empty record';
 
 /** Keeps a finished join (see above). Refused while the record is open, and for a mode the record doesn't fit. */
 export function keepJoin(core: RecordCore, rows: JoinRows, mode: JoinMode): Promise<Result<void>> {
@@ -705,6 +710,9 @@ export function keepJoin(core: RecordCore, rows: JoinRows, mode: JoinMode): Prom
     if (!isNameId(rows.nameId) || !isBlob(rows.cert) || (rows.devkeys !== undefined && !isEnvelopeValue(rows.devkeys))) return invalid('not what a join makes');
     if (rows.wordsOff === (rows.devkeys !== undefined)) return invalid('a full device keeps its device keys, a words-off one does not');
     if (rows.wordsOff && rows.wraps !== undefined) return invalid('a words-off device holds no copy of M');
+    // a record of this vault from before (a restore) holds the words in its rows and lines: it can't stay on a device
+    // that is to hold none (design §3.3); such a device joins with an empty record (a re-join keeps its kind anyway)
+    if (rows.wordsOff && mode === 'same-vault') return invalid(WORDS_HELD);
     if (!rows.removed.every(isRemovedEntry) || !isSeen(rows.seen)) return invalid('not what a join makes');
     const tables = db.tables.map(t => t.name);
     return db.transaction('rw', tables, async (): Promise<Result<void>> => {

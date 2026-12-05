@@ -49,6 +49,11 @@ export interface PullCtx extends EngineCtx {
    * the raw bytes with zeros, and gives back the keys held now. Without it a boxed version is left for later.
    */
   readonly receiveKey?: (version: SyncKeyVersion) => Promise<SyncKeys>;
+  /**
+   * A device without `receiveKey` (one without the words, R5-6) is handed a copy of a version boxed to it, to hold in
+   * memory until it confirms it into its own copy (one prompt of its own unlock); it zero-fills the copy itself.
+   */
+  readonly keyWaits?: (version: SyncKeyVersion) => void;
 }
 
 export interface PullResult {
@@ -196,6 +201,7 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
       continue;
     }
     if (ctx.receiveKey === undefined || ctx.signal?.aborted === true) {
+      if (ctx.receiveKey === undefined && ctx.signal?.aborted !== true) ctx.keyWaits?.({ id: r.key.id, madeAt: r.key.madeAt, key: r.key.key.slice() });
       r.key.key.fill(0);
       live();
       // a device without the words can't keep a new S yet (its copy is re-made with one confirmation, a later step):

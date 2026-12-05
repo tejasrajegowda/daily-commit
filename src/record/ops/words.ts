@@ -72,12 +72,15 @@ export function saveNotYet(core: RecordCore, input: { readonly id: string; reado
 export const trashNotYet = (core: RecordCore, input: { readonly id: string }) => moveTrash(core, NOT_YET, input.id, true);
 export const restoreNotYet = (core: RecordCore, input: { readonly id: string }) => moveTrash(core, NOT_YET, input.id, false);
 
-/** Wipes the words of everything that has been in the trash for 7 days: each becomes a tombstone. */
-export function sweepTrash(core: RecordCore): Promise<Result<number>> {
+/**
+ * Wipes the words of everything that has been in the trash for 7 days: each becomes a tombstone. `asOf` is the time
+ * the trash is judged at: now, unless the tests panel sweeps as the trash will stand later (plan Task 6.2's test clock).
+ */
+export function sweepTrash(core: RecordCore, asOf?: number): Promise<Result<number>> {
   return core.write({
     tables: ['entries', 'notyet'],
     async prepare(s, stamp) {
-      const now = core.now();
+      const now = asOf ?? core.now();
       const due = <T extends Trashable>(items: Map<string, T>) =>
         [...items.values()].filter(x => x.trashedAt !== undefined && now - x.trashedAt >= TRASH_MS);
       const entries = due(s.model.entries), items = due(s.model.notyet);

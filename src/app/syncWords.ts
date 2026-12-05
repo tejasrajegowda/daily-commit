@@ -72,6 +72,20 @@ export const LOST_DEVICE_STEPS: readonly string[] = [
   'When an update brings "new master key", run it once: every device then types the passphrase once, and the lost device is cut off for good.',
 ];
 
+/**
+ * D-53: what the remove screen says before its confirm, for the device it would remove: the words for every device, then
+ * those for its kind (its certificate's words on or off).
+ */
+export function removeWords(wordsOn: boolean): readonly string[] {
+  return [REMOVE_EXPLAIN, wordsOn ? REMOVE_FULL_EXPLAIN : REMOVE_WORDS_OFF_EXPLAIN];
+}
+
+/** R5-6: a device without the words confirms a new sync key into its own unlock (the tests panel's words until the screens). */
+export const CONFIRM_KEY_WORDS = 'Confirm this device with its own unlock, so it keeps the new sync key.';
+
+/** K2 part 3: asked before approving a re-join of a device that was active lately. */
+export const SURE_LOST_WORDS = 'This device was active in the last 7 days. Is it really lost?';
+
 /** What the remove screen says once it is done. */
 export const REMOVE_RESULT_WORDS: Readonly<Record<RemoveResult['kind'] | 'Off', string>> = {
   Removed: 'Removed. It no longer syncs with your devices.',

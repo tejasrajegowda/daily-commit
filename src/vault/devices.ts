@@ -77,26 +77,7 @@ export async function enrolMode(rows: VaultRowsIn, auth: Secret, plugin: VaultPl
   const before = status.modes;
   if (mode === 'fingerprint' && !(before.includes('own-code') && flavourOf(status, 'own-code') === 'master')) return { kind: 'NeedsOwnCode' };
   const again = before.includes(mode) && flavourOf(status, mode) === 'master';   // set up again: the phone keeps the old copy until the new one opens back
-  const done = await withRawMasterKey(rows, auth, async (raw): Promise<EnrolResult> => {
-    await plugin.enrol(mode, toBase64url(raw), mode === 'own-code' ? code : undefined);
-    const back = mode === 'own-code' ? await plugin.verifyCode(code ?? '') : await plugin.unwrap(mode);
-    if (back.kind !== 'Key') {
-      // backed out of, or the new copy never took: the phone dropped it, and a mode set up again still opens as before
-      if (!again) await plugin.remove(mode);
-      return { kind: 'NotVerified' };
-    }
-    const bytes = masterBytes(back.masterKey);
-    const same = bytes !== undefined && sameBytes(bytes, raw);
-    bytes?.fill(0);
-    if (!same) {
-      // a copy that opens to some other key is never kept, and the fingerprint can't stay without its code
-      await plugin.remove(mode);
-      if (mode === 'own-code') await plugin.remove('fingerprint');
-      return { kind: 'NotVerified' };
-    }
-    await removeReplaced(plugin, status, mode, 'master');
-    return { kind: 'Enrolled' };
-  });
+  const done = await withRawMasterKey(rows, auth, (raw): Promise<EnrolResult> => masterInto(plugin, status, mode, raw, code, again, true));
   return done.kind === 'Done' ? done.value : done;
 }
 
@@ -107,7 +88,7 @@ export type DataEnrolResult = Exclude<EnrolResult, Unopened>;
  * opened again), made, opened back and compared byte for byte, then the copies it replaces deleted, every
  * master copy among them. Every key byte in `copy` is zero-filled whatever happens.
  */
-export async function enrolData(plugin: VaultPlugin, mode: DeviceMode, copy: DataCopy, code?: string): Promise<DataEnrolResult> {
+export async function enrolData(plugin: VaultPlugin, mode: DeviceMode, copy: DataCopy, code?: string, replace = true): Promise<DataEnrolResult> {
   let payload: Uint8Array<ArrayBuffer> | undefined;
   try {
     if (mode === 'own-code' && !codeOk(code)) return { kind: 'CodeTooShort' };
@@ -133,12 +114,98 @@ export async function enrolData(plugin: VaultPlugin, mode: DeviceMode, copy: Dat
       if (mode === 'own-code') await plugin.remove('fingerprint');
       return { kind: 'NotVerified' };
     }
-    await removeReplaced(plugin, status, mode, 'data');
+    if (replace) await removeReplaced(plugin, status, mode, 'data');
     return { kind: 'Enrolled' };
   } finally {
     payload?.fill(0);
     zeroDataCopy(copy);
   }
+}
+
+/** What a finished join hands the device unlock: a full device's raw M, or a words-off device's payload. */
+export type JoinSecret =
+  | { readonly kind: 'full'; readonly master: Uint8Array<ArrayBuffer> }
+  | { readonly kind: 'words-off'; readonly copy: DataCopy };
+
+/**
+ * The device unlock a finished join sets up (design §3.4; ledger R5-9), in three moves the join drives:
+ * - `enrol`: the chosen mode's copy made from what the join gave, opened back and compared; no other copy is touched
+ *   yet. True once it opened back. Every key byte handed in is zero-filled whatever happens.
+ * - `undo`: the record did not keep the join, so the device unlock goes back to what it was: the new copy is removed,
+ *   and the copies of other modes, never touched, open as before. The phone keeps one copy per mode, so a copy this
+ *   mode held before was replaced when the new one opened back and can't be put back: the new copy goes all the same,
+ *   since it holds keys whose certificate the record doesn't keep.
+ * - `settle`: the join is kept, so the copies the new one replaces go (a phone-lock copy stands alone, and a device
+ *   keeps one flavour of copy).
+ */
+export interface JoinEnrolment {
+  enrol(secret: JoinSecret): Promise<boolean>;
+  undo(): Promise<void>;
+  settle(): Promise<void>;
+}
+
+export function joinEnrolment(plugin: VaultPlugin, mode: DeviceMode, code?: string): JoinEnrolment {
+  let made: CopyFlavour | undefined;
+  return {
+    async enrol(secret) {
+      made = undefined;
+      const flavour: CopyFlavour = secret.kind === 'full' ? 'master' : 'data';
+      const r = secret.kind === 'full'
+        ? await enrolMaster(plugin, mode, secret.master, code, false)
+        : await enrolData(plugin, mode, secret.copy, code, false);
+      if (r.kind !== 'Enrolled') return false;
+      made = flavour;
+      return true;
+    },
+    async undo() {
+      if (made === undefined) return;
+      made = undefined;
+      await plugin.remove(mode);
+      if (mode === 'own-code') await plugin.remove('fingerprint');
+    },
+    async settle() {
+      if (made === undefined) return;
+      await removeReplaced(plugin, await plugin.status(), mode, made);
+    },
+  };
+}
+
+/**
+ * A copy of the master key for a mode from its raw bytes (a full device's join, design §3.4: the answer carries M),
+ * opened back and compared; `replace` removes the copies it replaces once it opened back. The bytes are zero-filled.
+ */
+async function enrolMaster(plugin: VaultPlugin, mode: DeviceMode, raw: Uint8Array<ArrayBuffer>, code: string | undefined, replace: boolean): Promise<DataEnrolResult> {
+  try {
+    if (mode === 'own-code' && !codeOk(code)) return { kind: 'CodeTooShort' };
+    const status = await plugin.status();
+    if (mode === 'fingerprint' && !(status.modes.includes('own-code') && flavourOf(status, 'own-code') === 'master')) return { kind: 'NeedsOwnCode' };
+    const again = status.modes.includes(mode) && flavourOf(status, mode) === 'master';
+    return await masterInto(plugin, status, mode, raw, code, again, replace);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+/** Makes a mode's master copy from `raw`, opens it back and compares (enrolMode and a join share it). */
+async function masterInto(plugin: VaultPlugin, status: PluginStatus, mode: DeviceMode, raw: Uint8Array, code: string | undefined, again: boolean, replace: boolean): Promise<DataEnrolResult> {
+  await plugin.enrol(mode, toBase64url(raw), mode === 'own-code' ? code : undefined);
+  const back = mode === 'own-code' ? await plugin.verifyCode(code ?? '') : await plugin.unwrap(mode);
+  if (back.kind !== 'Key') {
+    // backed out of, or the new copy never took: the phone dropped it, and a mode set up again still opens as before
+    if (!again) await plugin.remove(mode);
+    return { kind: 'NotVerified' };
+  }
+  const bytes = masterBytes(back.masterKey);
+  const same = bytes !== undefined && sameBytes(bytes, raw);
+  bytes?.fill(0);
+  if (!same) {
+    // a copy that opens to some other key is never kept, and the fingerprint can't stay without its code
+    await plugin.remove(mode);
+    if (mode === 'own-code') await plugin.remove('fingerprint');
+    return { kind: 'NotVerified' };
+  }
+  if (replace) await removeReplaced(plugin, status, mode, 'master');
+  return { kind: 'Enrolled' };
 }
 
 export type DeviceUnlock =
@@ -165,7 +232,7 @@ export async function forgetDevice(plugin: VaultPlugin): Promise<void> {
 }
 
 /** Opens the vault with a device copy. */
-export async function unlockWithDevice(rows: VaultRowsIn, plugin: VaultPlugin, auth: DeviceAuth): Promise<DeviceUnlock> {
+export async function unlockWithDevice(rows: Pick<VaultRowsIn, 'vault'>, plugin: VaultPlugin, auth: DeviceAuth): Promise<DeviceUnlock> {
   const back = auth.mode === 'own-code' ? await plugin.verifyCode(auth.code) : await plugin.unwrap(auth.mode);
   if (back.kind === 'Cancelled') return back;
   if (back.kind === 'WrongCode' && back.triesLeft > 0) return back;
