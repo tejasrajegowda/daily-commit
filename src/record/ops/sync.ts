@@ -6,12 +6,13 @@ import type { StoredVault, StoredWrap } from '../../vault/stored.ts';
 import { isFileNumber, isNameId, vaultTag } from '../../sync/format/names.ts';
 import { isRemovedEntry, mergeRemoved, type OriginLine, type RemovedEntry } from '../../sync/format/removed.ts';
 import type { SegmentKind } from '../../sync/format/segment.ts';
+import type { SkeyInfo } from '../../sync/format/skey.ts';
 import { LineError, stampOf } from '../../sync/merge/lineV2.ts';
 import type { ApplyOptions, ApplyOutcome } from '../apply.ts';
-import { LOG_BASELINE, openLine, runBaseline } from '../changes.ts';
+import { LOG_BASELINE, openLine, runBaseline, WIPE_MARK } from '../changes.ts';
 import type { Put, RecordCore } from '../core.ts';
 import type { RecordDb } from '../db.ts';
-import { invalid, type Result } from '../results.ts';
+import { invalid, saved, type Result } from '../results.ts';
 import { REFUSED_AFTER_UPDATE, waitingCount } from '../waiting.ts';
 import type { ChangeRow, DeviceRow } from '../rows.ts';
 
@@ -303,6 +304,26 @@ export interface SyncStoreImpl {
   /** how far publishing this device's certificate or vault file went */
   published(kind: PublishedKind): Promise<Published | undefined>;
   keepPublished(kind: PublishedKind, p: Published): Promise<void>;
+  /** what each skey file read here said (who was given each S version, and after which removals): currentS needs it */
+  skeys(): Promise<SkeyInfo[]>;
+  /** adds skey files' information, already checked (openSkey); only grows */
+  keepSkeys(infos: readonly SkeyInfo[]): Promise<void>;
+  /** the VK-signed removed lists held, as signed: every vault file this device writes carries them (K10) */
+  removedBlobs(): Promise<KeptBlob[]>;
+  /** adds signed removed lists (each already checked against VK); only grows */
+  keepRemovedBlobs(blobs: readonly KeptBlob[]): Promise<void>;
+  /** the VK-signed certificates of removed devices, as signed: their lines travel in relays, judged by them */
+  removedCerts(): Promise<KeptBlob[]>;
+  keepRemovedCerts(blobs: readonly KeptBlob[]): Promise<void>;
+  /** the seen vector a join by approval was answered with (R2-19): no manifest below it is taken, in step only once reached */
+  joinSeen(): Promise<Readonly<Record<string, number>>>;
+  /** the wipe mark (record/changes.ts WIPE_MARK): it moves on in the write of every wipe */
+  wipeMark(): Promise<number>;
+  /** the mark this device's own files were last rewritten at (design §5.6) */
+  wipeDone(): Promise<number>;
+  keepWipeDone(mark: number): Promise<void>;
+  /** of these line ids, the ones the log no longer holds */
+  missing(ids: readonly string[]): Promise<Set<string>>;
 }
 
 const NAME_ID = 'name_id';
@@ -436,8 +457,11 @@ export function syncStore(core: RecordCore): SyncStoreImpl {
     async copies() {
       const [vault, passphrase, recovery, at] = await db.transaction('r', db.vault, db.wrappers, db.device, () =>
         Promise.all([db.vault.get('main'), db.wrappers.get('passphrase'), db.wrappers.get('recovery'), heldAt(db)]));
-      if (!vault || !passphrase || !recovery) throw new Error('the vault is incomplete');
-      return { row: vault, held: { wraps: [passphrase, recovery], ...(at !== undefined ? { at } : {}) } };
+      if (!vault) throw new Error('no vault');
+      // a full device joined by approval holds no copy of M until it adopts them from a vault file (ledger 286 (d))
+      if ((passphrase === undefined) !== (recovery === undefined)) throw new Error('the vault is incomplete');
+      const wraps = passphrase && recovery ? [passphrase, recovery] : [];
+      return { row: vault, held: { wraps, ...(at !== undefined ? { at } : {}) } };
     },
     keepCopies: (next, from) => core.write({
       tables: ['wrappers', 'vault', 'device'],
@@ -469,7 +493,267 @@ export function syncStore(core: RecordCore): SyncStoreImpl {
     setup: () => readSetup(db),
     published: kind => readPublished(db, kind),
     keepPublished: (kind, p) => keepPublished(db, kind, p),
+    skeys: () => readSkeys(db),
+    keepSkeys: infos => keepList(db, SKEYS, isSkeyInfo, infos, skeyKey),
+    removedBlobs: () => readList(db, REMOVED_BLOBS, isBlob),
+    keepRemovedBlobs: blobs => keepList(db, REMOVED_BLOBS, isBlob, blobs, blobKey),
+    removedCerts: () => readList(db, REMOVED_CERTS, isBlob),
+    keepRemovedCerts: blobs => keepList(db, REMOVED_CERTS, isBlob, blobs, blobKey),
+    joinSeen: () => readJoinSeen(db),
+    wipeMark: () => wipeMarkOf(db),
+    async wipeDone() {
+      const v = await readSync(db, WIPE_DONE);
+      return typeof v === 'number' ? v : 0;
+    },
+    keepWipeDone: mark => writeSync(db, WIPE_DONE, mark),
+    async missing(ids) {
+      const held = await db.changes.bulkGet([...ids]);
+      return new Set(ids.filter((_, i) => held[i] === undefined));
+    },
   };
+}
+
+// ---- kept lists: skey information, signed removed lists, removed devices' certificates (plan Task 5.4) ----
+// Each is a JSON array in one bound sync row that only grows (an item already kept is kept once). One that won't read
+// throws: it is never taken as empty.
+
+const SKEYS = 'skeys';
+const REMOVED_BLOBS = 'removed_blobs';
+const REMOVED_CERTS = 'removed_certs';
+const JOIN_SEEN = 'join_seen';
+const WIPE_DONE = 'wipe_done';
+const WORDS_OFF_ROW = 'words_off';
+
+const isHolder = (v: unknown): boolean => isObj(v) && Object.keys(v).length === 2 && typeof v.device === 'string' && v.device !== '' && isNameId(v.nameId);
+
+/** Whether a value is an skey file's information as openSkey gives it. */
+export function isSkeyInfo(v: unknown): v is SkeyInfo {
+  return isObj(v) && Object.keys(v).length === 5 && typeof v.sId === 'string' && v.sId !== '' && Number.isSafeInteger(v.madeAt)
+    && isHolder(v.writer) && Array.isArray(v.recipients) && v.recipients.every(isHolder)
+    && Array.isArray(v.after) && v.after.every(d => typeof d === 'string' && d !== '');
+}
+
+const skeyKey = (i: SkeyInfo): string => `${i.sId}|${i.writer.nameId}`;
+const blobKey = (b: KeptBlob): string => `${b.body}.${b.sig}`;
+
+async function readList<T>(db: RecordDb, name: string, check: (v: unknown) => v is T): Promise<T[]> {
+  const list = await readJson(db, name, (v: unknown): v is T[] => Array.isArray(v) && v.every(check));
+  return list ?? [];
+}
+
+function keepList<T>(db: RecordDb, name: string, check: (v: unknown) => v is T, items: readonly T[], key: (t: T) => string): Promise<void> {
+  if (!items.every(check)) return Promise.reject(new TypeError(`not what ${name} keeps`));
+  return db.transaction('rw', db.vault, db.device, async () => {
+    const vault = await db.vault.get('main');
+    if (!vault) throw new Error('no vault to bind a sync row to');
+    const held = await readList(db, name, check);
+    const seen = new Set(held.map(key));
+    const added: T[] = [];
+    for (const i of items) {
+      if (seen.has(key(i))) continue;
+      seen.add(key(i));
+      added.push(i);
+    }
+    if (added.length === 0) return;
+    await db.device.put(syncRow(vault.vault_id, name, JSON.stringify([...held, ...added])));
+  });
+}
+
+/** The skey files' information kept on this device. */
+export function readSkeys(db: RecordDb): Promise<SkeyInfo[]> {
+  return readList(db, SKEYS, isSkeyInfo);
+}
+
+const isSeen = (v: unknown): v is Record<string, number> => isObj(v) && Object.entries(v).every(([k, n]) => isNameId(k) && isCountValue(n));
+
+async function readJoinSeen(db: RecordDb): Promise<Readonly<Record<string, number>>> {
+  return (await readJson(db, JOIN_SEEN, isSeen)) ?? {};
+}
+
+/** The wipe mark: moved on (record/changes.ts WIPE_MARK) in the write of every wipe. */
+async function wipeMarkOf(db: RecordDb): Promise<number> {
+  const v = Number((await db.device.get(WIPE_MARK))?.value ?? 0);
+  return Number.isSafeInteger(v) && v > 0 ? v : 0;
+}
+
+/** Whether this device joined without the words (design §3.3): it never offers the passphrase, and holds no copy of M. */
+async function isWordsOff(db: RecordDb): Promise<boolean> {
+  return (await readSync(db, WORDS_OFF_ROW)) === true;
+}
+
+/** This device's id (the device row the core reads at unlock), or undefined before one was made. */
+export async function readDeviceId(db: RecordDb): Promise<string | undefined> {
+  const v = (await db.device.get('device_id'))?.value;
+  return typeof v === 'string' && v !== '' ? v : undefined;
+}
+
+/** The vault row as stored, or undefined before first run (or a join) made one. Reads nothing else. */
+export function readVaultRow(db: RecordDb): Promise<StoredVault | undefined> {
+  return db.vault.get('main');
+}
+
+// ---- storing a join (design §3.4, §6.3; plan Task 5.4; ledger notes 164, 197, K8) ----
+// What a finished join leaves, kept in one transaction while the record is locked (the joining device has no open
+// record yet: a new device has none at all, a re-joining one lost its own unlock):
+// - a new device: the vault row and its device id, then the sync rows below;
+// - a record of another vault: the caller saved its locked export first (replaceAfterExport); every table is cleared,
+//   then as a new device;
+// - a record of this vault that isn't a re-join (a restore took a new device id, design §5.7): the record is kept;
+//   the vault row is taken when it is newer;
+// - a re-join (same vault, device id and name id, R2-9): the record, the name id, the cursors, the counters and the
+//   upload state are kept; the device keys and the certificate are replaced; the vault row is taken when newer.
+// Always: the name id, the certificate as VK signed it, the removed list (checked entries and the signed lists), the
+// removed devices' certificates, the seen vector of an approval. A full device keeps its device keys sealed under M; one
+// joined by passphrase keeps the copies of M with when they changed (held_at). A words-off device keeps a row saying
+// so and NO copy of M: any `wrappers` row is removed, so the passphrase door can't be reached on it (K8).
+
+/** What a finished join keeps. */
+export interface JoinRows {
+  readonly vault: StoredVault;
+  readonly deviceId: string;
+  readonly nameId: string;
+  readonly cert: KeptBlob;
+  readonly wordsOff: boolean;
+  /** a full device's device keys sealed under M */
+  readonly devkeys?: Envelope;
+  /** a passphrase join: the passphrase copy then the recovery copy of M, and when they changed */
+  readonly wraps?: readonly StoredWrap[];
+  readonly heldAt?: Hlc;
+  readonly removed: readonly RemovedEntry[];
+  readonly removedBlobs: readonly KeptBlob[];
+  readonly removedCerts: readonly KeptBlob[];
+  readonly seen: Readonly<Record<string, number>>;
+}
+
+export type JoinMode = 'new' | 'replace' | 'same-vault' | 'rejoin';
+
+export const NOT_LOCKED = 'the record must be locked to take in a join';
+
+/** Keeps a finished join (see above). Refused while the record is open, and for a mode the record doesn't fit. */
+export function keepJoin(core: RecordCore, rows: JoinRows, mode: JoinMode): Promise<Result<void>> {
+  const db = core.db;
+  return core.serial(async (): Promise<Result<void>> => {
+    if (core.session) return invalid(NOT_LOCKED);
+    if (!isNameId(rows.nameId) || !isBlob(rows.cert) || (rows.devkeys !== undefined && !isEnvelopeValue(rows.devkeys))) return invalid('not what a join makes');
+    if (rows.wordsOff === (rows.devkeys !== undefined)) return invalid('a full device keeps its device keys, a words-off one does not');
+    if (rows.wordsOff && rows.wraps !== undefined) return invalid('a words-off device holds no copy of M');
+    if (!rows.removed.every(isRemovedEntry) || !isSeen(rows.seen)) return invalid('not what a join makes');
+    const tables = db.tables.map(t => t.name);
+    return db.transaction('rw', tables, async (): Promise<Result<void>> => {
+      const held = await db.vault.get('main');
+      const deviceId = await readDeviceId(db);
+      if (mode === 'new' && held !== undefined) return invalid('this record is not empty');
+      if (mode === 'replace' && (held === undefined || held.vault_id === rows.vault.vault_id)) return invalid('not a record of another vault');
+      if ((mode === 'same-vault' || mode === 'rejoin') && (held === undefined || held.vault_id !== rows.vault.vault_id || held.kid !== rows.vault.kid)) return invalid('not a record of this vault');
+      if ((mode === 'same-vault' || mode === 'rejoin') && deviceId !== rows.deviceId) return invalid('the join is for another device id');
+      if (mode === 'rejoin' && (await readSync(db, NAME_ID)) !== rows.nameId) return invalid('a re-join keeps its name id');
+      if (mode === 'same-vault' && (await readSync(db, NAME_ID)) !== undefined) return invalid('this device syncs already');
+      if (mode === 'replace') for (const t of tables) await db.table(t).clear();
+      const id = rows.vault.vault_id;
+      if (held === undefined || mode === 'replace' || rows.vault.generation > held.generation) await db.vault.put(rows.vault);
+      if (mode === 'new' || mode === 'replace') await db.device.put({ key: 'device_id', value: rows.deviceId });
+      if (rows.wordsOff) {
+        await db.wrappers.clear();
+        await db.device.put(syncRow(id, WORDS_OFF_ROW, true));
+        await db.device.delete(keyOf(DEVKEYS));
+      } else {
+        await db.device.put(syncRow(id, DEVKEYS, JSON.stringify(rows.devkeys)));
+        await db.device.delete(keyOf(WORDS_OFF_ROW));
+      }
+      if (rows.wraps !== undefined) {
+        const [p, r] = rows.wraps;
+        if (rows.wraps.length !== 2 || p?.method !== 'passphrase' || r?.method !== 'recovery' || p.kid !== rows.vault.kid || r.kid !== rows.vault.kid) throw new TypeError('not the passphrase copy then the recovery copy of this vault\'s master key');
+        await db.wrappers.bulkPut([p, r]);
+        if (rows.heldAt !== undefined) await db.device.put(heldAtRow(id, rows.heldAt));
+      }
+      await db.device.put(syncRow(id, NAME_ID, rows.nameId));
+      await db.device.put(syncRow(id, CERT, JSON.stringify(rows.cert)));
+      if (Object.keys(rows.seen).length > 0) await db.device.put(syncRow(id, JOIN_SEEN, JSON.stringify(rows.seen)));
+      return saved(undefined);
+    }).then(async r => {
+      if (r.kind !== 'Saved') return r;
+      // the lists only grow: added after the rows they are bound to are in place
+      await keepRemoved(db, rows.removed);
+      await keepList(db, REMOVED_BLOBS, isBlob, rows.removedBlobs, blobKey);
+      await keepList(db, REMOVED_CERTS, isBlob, rows.removedCerts, blobKey);
+      return r;
+    });
+  });
+}
+
+/**
+ * Keeps a new S made on this full device without a removal (planRekey: after a Drive loss took the skey files, so a
+ * device joining afterwards learns which version is safe), in one write: the vault row holding it. Then its skey
+ * information is added to what is kept.
+ */
+export async function keepRekey(core: RecordCore, rows: { readonly vault: StoredVault; readonly from: number; readonly skey: SkeyInfo }): Promise<Result<void>> {
+  const db = core.db;
+  const kept = await core.write({
+    tables: ['vault'],
+    async prepare() {
+      const vault = await db.vault.get('main');
+      if (!vault) return invalid('no vault');
+      if (vault.generation !== rows.from) return invalid('the vault changed meanwhile');
+      if (rows.vault.vault_id !== vault.vault_id || rows.vault.kid !== vault.kid || rows.vault.generation <= rows.from) return invalid('not this vault\'s next row');
+      if (!isSkeyInfo(rows.skey)) return invalid('not what a new sync key makes');
+      return {
+        puts: [{ table: 'vault', row: rows.vault }],
+        check: async () => ((await db.vault.get('main'))?.generation === rows.from ? undefined : invalid('the vault changed meanwhile')),
+        apply: () => {},
+        value: undefined,
+      };
+    },
+  });
+  if (kept.kind !== 'Saved') return kept;
+  await keepList(db, SKEYS, isSkeyInfo, [rows.skey], skeyKey);
+  return kept;
+}
+
+// ---- keeping a removal (design §3.5; plan Task 5.4, removeDevice) ----
+
+/** What a removal keeps on the remover before anything goes to Drive (removal.ts step 1). */
+export interface RemovalRows {
+  /** the vault row holding S′ (generation moved on) */
+  readonly vault: StoredVault;
+  /** the generation the row had when the removal was planned: refused if it moved meanwhile */
+  readonly from: number;
+  readonly entries: readonly RemovedEntry[];
+  readonly removedBlob: KeptBlob;
+  readonly removedCerts: readonly KeptBlob[];
+  readonly skey: SkeyInfo;
+}
+
+/**
+ * Keeps a removal planned on this full device, in one write: the vault row with S′ and the removed list (which only
+ * grows). Then the signed list, the removed devices' certificates and S′'s skey information are added to what is kept.
+ */
+export async function keepRemoval(core: RecordCore, rows: RemovalRows): Promise<Result<void>> {
+  const db = core.db;
+  const kept = await core.write({
+    tables: ['vault', 'device'],
+    async prepare() {
+      const vault = await db.vault.get('main');
+      if (!vault) return invalid('no vault');
+      if (vault.generation !== rows.from) return invalid('the vault changed meanwhile');
+      if (rows.vault.vault_id !== vault.vault_id || rows.vault.kid !== vault.kid || rows.vault.generation <= rows.from) return invalid('not this vault\'s next row');
+      if (!rows.entries.every(isRemovedEntry) || !isSkeyInfo(rows.skey) || !isBlob(rows.removedBlob)) return invalid('not what a removal makes');
+      const all = mergeRemoved(await readRemoved(db), rows.entries);
+      return {
+        puts: [
+          { table: 'vault', row: rows.vault },
+          { table: 'device', row: syncRow(vault.vault_id, REMOVED, JSON.stringify(all)) },
+        ],
+        check: async () => ((await db.vault.get('main'))?.generation === rows.from ? undefined : invalid('the vault changed meanwhile')),
+        apply: () => {},
+        value: undefined,
+      };
+    },
+  });
+  if (kept.kind !== 'Saved') return kept;
+  await keepList(db, REMOVED_BLOBS, isBlob, [rows.removedBlob], blobKey);
+  await keepList(db, REMOVED_CERTS, isBlob, rows.removedCerts, blobKey);
+  await keepList(db, SKEYS, isSkeyInfo, [rows.skey], skeyKey);
+  return kept;
 }
 
 // ---- turning sync on, and what this device publishes (design §3.6, §4.2, §6.3; plan Task 5.3) ----
@@ -487,11 +771,14 @@ export interface KeptBlob {
   readonly sig: string;
 }
 
-/** What turning sync on made on this device: its name id, its device keys sealed under M, its certificate. */
+/** What turning sync on (or a join) made on this device: its name id, its device keys sealed under M, its certificate. */
 export interface SyncSetup {
   readonly nameId: string;
-  readonly devkeys: Envelope;
+  /** a full device's device keys sealed under M; a words-off device keeps them inside its device copy instead */
+  readonly devkeys?: Envelope;
   readonly cert: KeptBlob;
+  /** a device joined without the words (design §3.3) */
+  readonly wordsOff: boolean;
 }
 
 /** A file this device publishes, by Drive id: `done` once created (or updated) and its answer heard. */
@@ -548,9 +835,9 @@ export async function readSetup(db: RecordDb): Promise<SyncSetup | undefined> {
   const nameId = await readSync(db, NAME_ID);
   if (nameId === undefined) return undefined;
   if (!isNameId(nameId)) throw new Error('the sync name id kept on this device won\'t read');
-  const [devkeys, cert] = await Promise.all([readJson(db, DEVKEYS, isEnvelopeValue), readJson(db, CERT, isBlob)]);
-  if (devkeys === undefined || cert === undefined) return undefined;
-  return { nameId, devkeys, cert };
+  const [devkeys, cert, wordsOff] = await Promise.all([readJson(db, DEVKEYS, isEnvelopeValue), readJson(db, CERT, isBlob), isWordsOff(db)]);
+  if (cert === undefined || (devkeys === undefined && !wordsOff)) return undefined;
+  return { nameId, cert, wordsOff, ...(devkeys !== undefined ? { devkeys } : {}) };
 }
 
 /** The file of this kind this device publishes, as far as it went; undefined when it never started. */

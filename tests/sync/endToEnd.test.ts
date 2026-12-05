@@ -1,0 +1,631 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { appSync, joinDeps, type AppSync } from '../../src/app/sync.ts';
+import { openRecord, type RecordCore } from '../../src/record/core.ts';
+import type { RecordDb } from '../../src/record/db.ts';
+import { exportBackup } from '../../src/record/backup/export.ts';
+import { restore } from '../../src/record/backup/restore.ts';
+import { firstRun } from '../../src/record/ops/firstRun.ts';
+import { createHabit } from '../../src/record/ops/habits.ts';
+import { openSession } from '../../src/record/ops/session.ts';
+import { keepJoin, NOT_LOCKED, readDeviceId, readSetup, syncStore } from '../../src/record/ops/sync.ts';
+import { vaultRows } from '../../src/record/ops/vault.ts';
+import { saveEntry, sweepTrash, trashEntry, TRASH_MS } from '../../src/record/ops/words.ts';
+import { uuidv7 } from '../../src/record/ids.ts';
+import { finishJoin, folderView, localIdentity, vaultTagsIn, driveChannel, cleanJoins } from '../../src/sync/engine/joinOverDrive.ts';
+import { parseName, type ParsedName } from '../../src/sync/format/names.ts';
+import { openFile } from '../../src/sync/format/sealed.ts';
+import { Joiner, type Approver, type JoinResult, type KeysAtRest, type LocalIdentity } from '../../src/sync/keys/joinFlow.ts';
+import { passphraseJoin } from '../../src/sync/keys/passphraseJoin.ts';
+import { openSyncKeys, type SyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { backupCipher } from '../../src/vault/backupCipher.ts';
+import type { Secret } from '../../src/vault/cipher.ts';
+import { encodeDataCopy, openDataCopy } from '../../src/vault/dataCopy.ts';
+import { createVault, importMaster, openKeys } from '../../src/vault/keys.ts';
+import { systemRandom } from '../../src/vault/random.ts';
+import { sessionCiphers, withRawMasterKey } from '../../src/vault/vault.ts';
+import { freshDb } from '../record/helpers.ts';
+import { memoryFiles } from '../record/memoryFiles.ts';
+import { SETTINGS, testClock } from '../record/fixtures.ts';
+import { guarded, guardedBackup } from '../record/txGuard.ts';
+import { FakeDrive } from './fakeDrive.ts';
+import { comparable, wordsOffView } from './sim.ts';
+
+// End to end over a stand-in Drive (design §3.4, §3.5, §5.6, §5.7, §6; plan Task 5.4): several simulated devices,
+// each its own record behind the app's sync wiring (app/sync.ts), share one fake Drive folder. A device is opened as
+// the app opens it (the record's session, then sync told of the keys) and closed as the app closes it (the lock's push,
+// then the keys dropped). Whatever happens — joining by approval or by passphrase, a re-join, a removal, the folder
+// lost, a restore, a wipe — every device ends with the same record once each has been opened. Invented data only.
+
+const PASSPHRASE = 'CANARY passphrase';
+const PASS: Secret = { method: 'passphrase', text: PASSPHRASE };
+const never = { set: () => 0, clear: () => {} };
+
+type Kind = 'full' | 'words-off';
+
+interface Dev {
+  readonly name: string;
+  kind: Kind;
+  readonly db: RecordDb;
+  readonly core: RecordCore;
+  readonly sync: AppSync;
+  /** the stand-in for its own device unlock: a full device's M, a words-off device's copy */
+  secret?: Uint8Array<ArrayBuffer>;
+}
+
+function world() {
+  const clock = testClock('2026-01-05T09:00:00Z');
+  const drive = new FakeDrive();
+  const device = (name: string, kind: Kind = 'full', db: RecordDb = freshDb()): Dev => {
+    const core = openRecord({ db, now: clock.now });
+    return { name, kind, db, core, sync: appSync({ core, drive: async () => drive, random: systemRandom, timers: never }) };
+  };
+  return { clock, drive, device };
+}
+
+type World = ReturnType<typeof world>;
+
+/** The first device: a vault made by first run, then sync turned on with the passphrase. Left closed. */
+async function first(w: World, name = 'A'): Promise<Dev> {
+  const d = w.device(name);
+  const made = await createVault(PASSPHRASE, systemRandom, w.clock.now());
+  const { cipher, backup } = sessionCiphers(made.keys);
+  const r = await firstRun(d.core, { cipher: guarded(cipher), backup: guardedBackup(backup), vault: made.vault, wrappers: made.wrappers, settings: SETTINGS });
+  assert.equal(r.kind, 'Saved');
+  const raw = await withRawMasterKey((await vaultRows(d.core))!, PASS, async m => m.slice());
+  assert.equal(raw.kind, 'Done');
+  if (raw.kind === 'Done') d.secret = raw.value;
+  assert.equal((await d.sync.turnOn(PASS)).kind, 'On');
+  await d.sync.settled();
+  assert.equal(d.sync.view().status, 'in-step');
+  await close(d);
+  return d;
+}
+
+/** Opens the record as the app does, and lets sync's unlock run finish. */
+async function open(d: Dev): Promise<void> {
+  const row = (await d.db.vault.get('main'))!;
+  if (d.kind === 'full') {
+    const keys = await openKeys(d.secret!.slice(), row);
+    const { cipher, backup } = sessionCiphers(keys);
+    await openSession(d.core, guarded(cipher), guardedBackup(backup));
+    d.sync.unlocked({ sync: keys.sync });
+  } else {
+    const keys = await openDataCopy(d.secret!.slice(), row);
+    await openSession(d.core, { ...guarded(sessionCiphers(keys).cipher), wordsOff: true });
+    d.sync.unlocked(keys);
+  }
+  await d.sync.settled();
+}
+
+/** Closes it as the app does: the lock's push inside its budget, then the keys dropped. */
+async function close(d: Dev): Promise<void> {
+  let end!: () => void;
+  d.sync.locking(new Promise<void>(res => { end = res; }));
+  await d.sync.settled();
+  end();
+  await d.core.lock();
+}
+
+/** Opens, lets it sync, closes. */
+async function visit(d: Dev): Promise<void> {
+  await open(d);
+  await close(d);
+}
+
+async function habit(w: World, d: Dev, id: string): Promise<void> {
+  w.clock.advance(60_000);
+  const r = await createHabit(d.core, { id, name: `CANARY-TEST ${id}`, kind: 'tri', days: [0, 1, 2, 3, 4, 5, 6], asked: 'evening', target: {}, tier: 'focus', startedOn: '2026-01-05' });
+  assert.equal(r.kind, 'Saved', `${d.name} writes ${id}`);
+  d.sync.wrote();
+}
+
+const deviceId = async (d: Dev): Promise<string> => (await readDeviceId(d.db))!;
+const habits = (d: Dev): string[] => [...d.core.session!.model.habits.keys()].sort();
+const lineIds = async (d: Dev): Promise<string[]> => (await d.db.changes.toCollection().primaryKeys()).map(String).sort();
+const files = (w: World, kind?: ParsedName['kind']) => [...w.drive.files()].map(([id, f]) => ({ id, ...parseName(f.name)!, bytes: f.bytes })).filter(f => kind === undefined || f.kind === kind);
+
+/** What the join gave, kept as the device's own unlock (the stand-in for enrolling the phone's copy). */
+const enrolInto = (d: Dev) => async (atRest: KeysAtRest): Promise<boolean> => {
+  if (atRest.kind === 'full') {
+    d.secret = atRest.master.slice();
+    d.kind = 'full';
+  } else {
+    d.secret = encodeDataCopy(atRest.copy);
+    d.kind = 'words-off';
+  }
+  return true;
+};
+
+/** A join by approval over the Drive folder: the approver is opened for it; both tap that the codes match. */
+async function approveJoin(w: World, approver: Dev, joiner: Dev, wordsOn: boolean, local?: LocalIdentity): Promise<{ result: JoinResult; ap: Approver }> {
+  await open(approver);
+  const ap = await approver.sync.approval(async job => ({ kind: 'Done', value: await job(approver.secret!.slice()) }));
+  assert.ok(ap, 'the approver can approve');
+  const [tag] = await vaultTagsIn(w.drive);
+  const j = new Joiner({ channel: driveChannel(w.drive), clock: w.clock.now, newDeviceId: () => uuidv7(w.clock.now()), ...(local !== undefined ? { local } : {}) });
+  await j.start(tag!);
+  await ap.step();
+  await j.step();
+  await ap.step();
+  assert.ok(j.code());
+  assert.equal(ap.code(), j.code(), 'the same code on both');
+  await j.confirm();
+  assert.equal((await ap.approve({ wordsOn })).kind, 'approved');
+  await j.step();
+  const result = j.result();
+  assert.ok(result, `the joiner ended ${JSON.stringify(j.state())}`);
+  const kept = await finishJoin(await joinDeps(joiner.core, w.drive, enrolInto(joiner)), result);
+  assert.equal(kept.kind, 'Joined');
+  await close(approver);
+  return { result, ap };
+}
+
+/** Every full device holds the same lines and opens to the same record; a words-off one to its words-off view. All must be open. */
+async function assertSame(full: readonly Dev[], wordsOff: readonly Dev[] = []): Promise<void> {
+  const [a, ...rest] = full;
+  const model = comparable(a!.core.session!.model);
+  const ids = await lineIds(a!);
+  for (const d of rest) {
+    assert.deepEqual(await lineIds(d), ids, `${d.name} holds the lines ${a!.name} holds`);
+    assert.deepEqual(comparable(d.core.session!.model), model, `${d.name} opens to ${a!.name}'s record`);
+  }
+  const rLines = (await a!.db.changes.toArray()).filter(r => r.w === undefined).map(r => r.id).sort();
+  for (const d of wordsOff) {
+    assert.deepEqual(await lineIds(d), rLines, `${d.name} holds every record-key line and no words line`);
+    assert.deepEqual(comparable(d.core.session!.model), wordsOffView(model), `${d.name} opens to the record-key part of the record`);
+  }
+}
+
+/** Nothing of the words on a device: no copy of M, no words line, no words slot in any row. */
+async function assertNoWords(d: Dev): Promise<void> {
+  assert.equal(await d.db.wrappers.count(), 0, `${d.name} holds no copy of M`);
+  for (const t of d.db.tables) {
+    if (t.name === 'vault' || t.name === 'device' || t.name === 'wrappers') continue;
+    for (const row of await t.toArray() as Record<string, unknown>[]) assert.equal(row.w, undefined, `${d.name} holds words in ${t.name}`);
+  }
+  assert.equal((await readSetup(d.db))?.wordsOff, true);
+}
+
+/** The keys a full device holds, to read what the folder holds as any device of the vault would. */
+async function keysOf(d: Dev): Promise<SyncKeys> {
+  const row = (await d.db.vault.get('main'))!;
+  return openSyncKeys((await importMaster(d.secret!.slice())).master, row);
+}
+
+/** Every line in every segment and relay file in the folder. */
+async function linesInDrive(w: World, keys: SyncKeys): Promise<{ id: string; ref?: string; w?: unknown }[]> {
+  const out: { id: string; ref?: string; w?: unknown }[] = [];
+  for (const f of files(w).filter(x => x.kind === 'seg' || x.kind === 'relay')) {
+    const { content } = await openFile(f.bytes, { s: id => keys.s.get(id) });
+    out.push(...(content as { lines: { id: string; ref?: string; w?: unknown }[] }).lines);
+  }
+  return out;
+}
+
+// ---- joining ----
+
+test('approval joins over Drive, words on and words off: both end with the record; the words-off device holds no words anywhere and no passphrase door', async () => {
+  const w = world();
+  const a = await first(w);
+  await open(a);
+  await habit(w, a, 'h-a1');
+  await close(a);
+
+  const c = w.device('C');
+  await approveJoin(w, a, c, true);
+  const b = w.device('B');
+  await approveJoin(w, a, b, false);
+  assert.equal(c.kind, 'full');
+  assert.equal(b.kind, 'words-off');
+
+  await open(c);                                    // its first run: everything in, its certificate and manifest up, A's copies of M adopted
+  assert.deepEqual(c.sync.view().notes, [], 'learning the copies of M at its first run is no passphrase change');
+  await close(c);
+  await open(b);
+  await habit(w, b, 'h-b1');                        // a words-off device writes what holds no words
+  await close(b);
+  await open(c);
+  await habit(w, c, 'h-c1');
+  await close(c);
+  for (const d of [a, b, c]) await open(d);
+  await assertSame([a, c], [b]);
+  assert.deepEqual(habits(a), ['h-a1', 'h-b1', 'h-c1']);
+  for (const d of [a, b, c]) assert.equal(d.sync.view().status, 'in-step', `${d.name} in step`);
+
+  // the words-off device: no copy of M, no words line, no words slot, so the passphrase door can't even be reached
+  await assertNoWords(b);
+  await assert.rejects(vaultRows(b.core), /incomplete/);
+  // the full device joined by approval adopted the copies of M from A's vault file: the passphrase opens it now
+  assert.equal(await c.db.wrappers.count(), 2);
+  const opened = await withRawMasterKey((await vaultRows(c.core))!, PASS, async raw => raw.length);
+  assert.equal(opened.kind, 'Done');
+  // each joined device put up its certificate and manifest; only the full ones a vault file
+  assert.equal(files(w, 'cert').length, 3);
+  assert.equal(files(w, 'manifest').length, 3);
+  assert.equal(files(w, 'vault').length, 2);
+  // the approver removes the join files once the new devices' manifests are up
+  const ap = await a.sync.approval(async job => ({ kind: 'Done', value: await job(a.secret!.slice()) }));
+  assert.ok(ap);
+  assert.ok((await cleanJoins(ap, w.drive, files(w, 'manifest')[0]!.tag, w.clock.now())) > 0);
+  assert.equal(files(w, 'join').length, 0);
+});
+
+test('passphrase join from Drive alone, with no other device online: the whole record comes back', async () => {
+  const w = world();
+  const a = await first(w);
+  await open(a);
+  await habit(w, a, 'h-a1');
+  await habit(w, a, 'h-a2');
+  await close(a);                                    // A is off from here on
+
+  const d = w.device('D');
+  const joined = await passphraseJoin(folderView(w.drive), PASS, systemRandom, { newDeviceId: () => uuidv7(w.clock.now()) });
+  assert.equal(joined.kind, 'Saved');
+  if (joined.kind !== 'Saved') return;
+  assert.equal((await finishJoin(await joinDeps(d.core, w.drive, enrolInto(d)), joined.value)).kind, 'Joined');
+  await open(d);
+  assert.deepEqual(habits(d), ['h-a1', 'h-a2']);
+  assert.equal(d.sync.view().status, 'in-step');
+  assert.equal(await d.db.wrappers.count(), 2, 'the copies of M from the vault file');
+  await habit(w, d, 'h-d1');
+  await close(d);
+  await open(a);
+  await open(d);
+  await assertSame([a, d]);
+});
+
+test('a re-join of a known device keeps its record, its name id and its unsent lines, which then reach the others', async () => {
+  const w = world();
+  const a = await first(w);
+  const c = w.device('C');
+  await approveJoin(w, a, c, true);
+  await visit(c);
+  const nameBefore = (await syncStore(c.core).state())!.nameId;
+
+  // C writes while sync can't run (its session never told sync), then loses its own unlock
+  const row = (await c.db.vault.get('main'))!;
+  const keys = await openKeys(c.secret!.slice(), row);
+  await openSession(c.core, guarded(sessionCiphers(keys).cipher), guardedBackup(sessionCiphers(keys).backup));
+  await habit(w, c, 'h-unsent');
+  const local = await localIdentity(syncStore(c.core), await deviceId(c), row);
+  await c.core.lock();
+  assert.ok(local);
+  assert.equal(local.wordsOn, true);
+  c.secret = undefined;
+
+  const { result } = await approveJoin(w, a, c, true, local);
+  assert.equal(result.rejoin, true);
+  assert.equal(result.cert.serial, 2, 'a certificate one serial up');
+  await open(c);
+  assert.equal((await syncStore(c.core).state())!.nameId, nameBefore, 'the same name id');
+  assert.ok(habits(c).includes('h-unsent'), 'its record kept');
+  await close(c);
+  await open(a);
+  assert.ok(habits(a).includes('h-unsent'), 'its unsent line reached A');
+  await open(c);
+  await assertSame([a, c]);
+  assert.equal(files(w, 'cert').length, 2, 'the certificate file replaced in place');
+});
+
+test('a device joined by approval takes no manifest older than its approver had read: a folder rolled back is waited for', async () => {
+  const w = world();
+  const a = await first(w);
+  const [man] = files(w, 'manifest');
+  const old = man!.bytes;
+  await open(a);
+  await habit(w, a, 'h-a1');
+  await close(a);
+  const c = w.device('C');
+  await approveJoin(w, a, c, true);
+  const now = w.drive.files().get(man!.id)!.bytes;
+  w.drive.overwrite(man!.id, old);                  // whoever controls the folder puts A's older manifest back
+  await open(c);
+  assert.equal(c.sync.view().status, 'catching-up');
+  assert.deepEqual(c.sync.view().notes, [], 'waited for, not reported');
+  assert.ok(!habits(c).includes('h-a1'));
+  await close(c);
+  w.drive.overwrite(man!.id, now);
+  await open(c);
+  assert.ok(habits(c).includes('h-a1'));
+  assert.equal(c.sync.view().status, 'in-step');
+  await open(a);
+  await assertSame([a, c]);
+});
+
+test('joining with a record of another vault: replaced only once its locked export is saved', async () => {
+  const w = world();
+  const a = await first(w);
+  const other = world();
+  const elsewhere = await first(other, 'E');       // a record of its own vault, synced to another folder
+  await open(elsewhere);
+  await habit(other, elsewhere, 'h-elsewhere');
+  await close(elsewhere);
+  // the same device, now signed in to this folder
+  const e: Dev = { ...w.device('E', 'full', elsewhere.db), secret: elsewhere.secret! };
+  const ap = async (exportLocked: () => Promise<'Saved' | 'Cancelled'>) => {
+    await open(a);
+    const approver = await a.sync.approval(async job => ({ kind: 'Done', value: await job(a.secret!.slice()) }));
+    const [tag] = await vaultTagsIn(w.drive);
+    const j = new Joiner({ channel: driveChannel(w.drive), clock: w.clock.now, newDeviceId: () => uuidv7(w.clock.now()) });
+    await j.start(tag!);
+    await approver!.step(); await j.step(); await approver!.step();
+    await j.confirm();
+    await approver!.approve({ wordsOn: true });
+    await j.step();
+    await close(a);
+    const eRaw = e.secret;
+    const r = await finishJoin(await joinDeps(e.core, w.drive, enrolInto(e), exportLocked), j.result()!);
+    if (r.kind !== 'Joined') e.secret = eRaw;
+    return r;
+  };
+  assert.deepEqual(await ap(async () => 'Cancelled'), { kind: 'NotExported', outcome: 'Cancelled' });
+  await open(e);
+  assert.deepEqual(habits(e), ['h-elsewhere'], 'nothing replaced');
+  await close(e);
+  const exported: string[] = [];
+  assert.deepEqual(await ap(async () => { exported.push('saved'); return 'Saved'; }), { kind: 'Joined', mode: 'replace' });
+  assert.deepEqual(exported, ['saved']);
+  await open(e);
+  await open(a);
+  await assertSame([a, e]);
+  assert.ok(!habits(e).includes('h-elsewhere'));
+});
+
+test('a words-off join kept on a record that holds copies of M removes them, so the passphrase door is gone (K8)', async () => {
+  const w = world();
+  const d = w.device('D');
+  const made = await createVault(PASSPHRASE, systemRandom, w.clock.now());
+  const { cipher, backup } = sessionCiphers(made.keys);
+  assert.equal((await firstRun(d.core, { cipher: guarded(cipher), backup: guardedBackup(backup), vault: made.vault, wrappers: made.wrappers, settings: SETTINGS })).kind, 'Saved');
+  const row = (await d.db.vault.get('main'))!;
+  assert.equal(await d.db.wrappers.count(), 2);
+  const rows = { vault: row, deviceId: await deviceId(d), nameId: 'c'.repeat(32), cert: { body: 'CANARY', sig: 'TEST' }, wordsOff: true, removed: [], removedBlobs: [], removedCerts: [], seen: {} };
+  assert.deepEqual(await keepJoin(d.core, rows, 'same-vault'), { kind: 'Invalid', reason: NOT_LOCKED }, 'never while the record is open');
+  await d.core.lock();
+  assert.deepEqual(await keepJoin(d.core, rows, 'same-vault'), { kind: 'Saved', value: undefined });
+  assert.equal(await d.db.wrappers.count(), 0, 'no copy of M left');
+  await assert.rejects(vaultRows(d.core), /incomplete/);
+  assert.equal((await readSetup(d.db))?.wordsOff, true);
+  assert.equal((await readSetup(d.db))?.devkeys, undefined);
+});
+
+// ---- removing ----
+
+test('removing the words-off device: a new S, it reads nothing new, its lines still reach a device that joins afterwards; no revoke, and the others still sync', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, false);
+  const c = w.device('C');
+  await approveJoin(w, a, c, true);
+  await open(b);
+  await habit(w, b, 'h-b1');
+  await close(b);
+  await visit(c);
+  await open(a);
+  assert.ok(habits(a).includes('h-b1'));
+  const bId = await deviceId(b);
+  const sBefore = (await a.db.vault.get('main'))!.keys.s!.length;
+
+  const removed = await a.sync.remove(bId);
+  assert.equal(removed.kind, 'Removed');
+  assert.equal((await a.db.vault.get('main'))!.keys.s!.length, sBefore + 1, 'S′ in the row');
+  assert.equal(files(w, 'removed').length, 1);
+  assert.equal(files(w, 'skey').length, 1);
+  assert.ok(files(w, 'relay').length >= 1, 'B\'s lines relayed under A');
+  await habit(w, a, 'h-after');
+  await close(a);
+
+  // B finds itself removed: sync stops there, and nothing new reaches it
+  await open(b);
+  assert.equal(b.sync.view().status, 'off');
+  assert.ok(b.sync.view().notes.some(n => n.kind === 'removed-here'));
+  assert.ok(!habits(b).includes('h-after'));
+  await close(b);
+  // its own files are gone from the folder, its certificate stays (its relayed lines are judged by it)
+  const bCert = (await readSetup(b.db))!;
+  assert.ok(files(w, 'cert').some(f => f.nameId === bCert.nameId));
+  assert.ok(!files(w).some(f => f.nameId === bCert.nameId && f.kind !== 'cert'));
+
+  // C takes S′ from the skey file, reads A's new lines and writes under S′
+  const segsBefore = new Set(files(w).map(f => f.id));
+  await open(c);
+  assert.ok(habits(c).includes('h-after'));
+  assert.equal((await c.db.vault.get('main'))!.keys.s!.length, sBefore + 1);
+  await habit(w, c, 'h-c-after');
+  await close(c);
+  // nothing written since the removal opens with what B holds
+  const bKeys = await openDataCopy(b.secret!.slice(), (await b.db.vault.get('main'))!);
+  const fresh = files(w).filter(f => !segsBefore.has(f.id) && (f.kind === 'seg' || f.kind === 'manifest'));
+  assert.ok(fresh.length >= 2, 'C wrote a segment and its manifest');
+  for (const f of fresh) await assert.rejects(openFile(f.bytes, { s: id => bKeys.s.get(id) }), `B can't open C's new ${f.kind}`);
+  // a device joining afterwards gets B's lines through A's relays
+  const e = w.device('E');
+  await approveJoin(w, a, e, true);
+  await open(e);
+  assert.ok(habits(e).includes('h-b1'), 'B\'s line reached the device that joined afterwards');
+  assert.ok(habits(e).includes('h-c-after'));
+  await close(e);
+  for (const d of [a, c, e]) await open(d);
+  await assertSame([a, c, e]);
+  for (const d of [a, c, e]) assert.equal(d.sync.view().status, 'in-step', `${d.name} in step`);
+  // ruling T0-6: nobody revoked Google's grant
+  assert.ok(!w.drive.calls.includes('forget'));
+});
+
+// ---- losing the folder ----
+
+test('the whole folder deleted: every device uploads its own lines again, numbering goes on, and all converge', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, false);
+  const c = w.device('C');
+  await approveJoin(w, a, c, true);
+  for (const d of [b, c]) {
+    await open(d);
+    await habit(w, d, `h-${d.name}`);
+    await close(d);
+  }
+  await visit(a);
+  const highest = (name: string | undefined) => Math.max(0, ...files(w, 'seg').filter(f => f.nameId === name).map(f => f.n!));
+  const names = new Map<Dev, string>();
+  for (const d of [a, b, c]) names.set(d, (await readSetup(d.db))!.nameId);
+  const before = new Map([...names].map(([d, n]) => [d, highest(n)] as const));
+
+  for (const id of w.drive.files().keys()) await w.drive.remove(id);
+  assert.equal(w.drive.files().size, 0);
+
+  for (const d of [a, b, c]) await visit(d);
+  for (const d of [a, b, c]) {
+    const segs = files(w, 'seg').filter(f => f.nameId === names.get(d));
+    assert.ok(segs.length > 0, `${d.name} uploaded its lines again`);
+    assert.ok(segs.every(f => f.n! > before.get(d)!), `${d.name}'s numbers go on from its counter`);
+  }
+  assert.equal(files(w, 'manifest').length, 3);
+  assert.equal(files(w, 'cert').length, 3);
+  assert.equal(files(w, 'vault').length, 2);
+  await open(a);
+  await habit(w, a, 'h-after-loss');
+  await close(a);
+  for (const d of [a, b, c]) await open(d);
+  await assertSame([a, c], [b]);
+  assert.ok(habits(c).includes('h-after-loss'));
+  for (const d of [a, b, c]) assert.equal(d.sync.view().status, 'in-step', `${d.name} in step`);
+});
+
+test('a removed device\'s lines survive a lost folder: a full device relays them again, with its certificate', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, false);
+  await open(b);
+  await habit(w, b, 'h-b1');
+  await close(b);
+  await open(a);
+  const bId = await deviceId(b);
+  assert.equal((await a.sync.remove(bId)).kind, 'Removed');
+  await close(a);
+  for (const id of w.drive.files().keys()) await w.drive.remove(id);
+  await visit(a);
+  const e = w.device('E');
+  const joined = await passphraseJoin(folderView(w.drive), PASS, systemRandom, { newDeviceId: () => uuidv7(w.clock.now()) });
+  assert.equal(joined.kind, 'Saved');
+  if (joined.kind !== 'Saved') return;
+  assert.equal((await finishJoin(await joinDeps(e.core, w.drive, enrolInto(e)), joined.value)).kind, 'Joined');
+  await open(e);
+  assert.ok(habits(e).includes('h-b1'));
+  assert.ok((await syncStore(e.core).removed()).some(r => r.device === bId), 'the removal learnt from A\'s vault file');
+  await habit(w, e, 'h-e1');                        // and it can write: a version of S it knows no removed device holds
+  await close(e);
+  await open(a);
+  assert.ok(habits(a).includes('h-e1'));
+  await open(e);
+  await assertSame([a, e]);
+  assert.equal(e.sync.view().status, 'in-step');
+});
+
+// ---- a restore on a synced device ----
+
+test('an in-app restore on a synced device: new ids, certified again by passphrase, and its lost lines come back', async () => {
+  const w = world();
+  const a = await first(w);
+  await open(a);
+  await habit(w, a, 'h-kept');
+  const backup = await exportBackup(a.core, { appVersion: '0.2.0-test' });
+  assert.equal(backup.kind, 'Saved');
+  await habit(w, a, 'h-lost');                        // after the backup: only Drive holds it
+  await close(a);
+  const oldId = await deviceId(a);
+  const oldName = (await readSetup(a.db))!.nameId;
+
+  await open(a);
+  a.sync.locking(Promise.resolve());
+  await a.sync.settled();
+  if (backup.kind !== 'Saved') return;
+  const restored = await restore(a.core, { file: backup.value.bytes, secret: PASS, backupCipher: backupCipher(), replace: { files: memoryFiles().files, appVersion: '0.2.0-test' } });
+  assert.deepEqual(restored, { kind: 'Restored' });
+  const newId = await deviceId(a);
+  assert.notEqual(newId, oldId);
+  assert.equal(await readSetup(a.db), undefined, 'every sync row cleared');
+
+  const joined = await passphraseJoin(folderView(w.drive), PASS, systemRandom, { newDeviceId: () => newId });
+  assert.equal(joined.kind, 'Saved');
+  if (joined.kind !== 'Saved') return;
+  assert.deepEqual(await finishJoin(await joinDeps(a.core, w.drive, enrolInto(a)), joined.value), { kind: 'Joined', mode: 'same-vault' });
+  await open(a);
+  assert.notEqual((await readSetup(a.db))!.nameId, oldName, 'a new name id');
+  assert.ok(habits(a).includes('h-kept'));
+  assert.ok(habits(a).includes('h-lost'), 'its lost line came back through the merge');
+  assert.equal(a.sync.view().status, 'in-step');
+  await close(a);
+});
+
+test('a restore of a backup made before sync was on, onto a synced device: the folder\'s newer vault row brings the sync keys back (K9)', async () => {
+  const w = world();
+  const d = w.device('A');
+  const made = await createVault(PASSPHRASE, systemRandom, w.clock.now());
+  const { cipher, backup } = sessionCiphers(made.keys);
+  assert.equal((await firstRun(d.core, { cipher: guarded(cipher), backup: guardedBackup(backup), vault: made.vault, wrappers: made.wrappers, settings: SETTINGS })).kind, 'Saved');
+  await habit(w, d, 'h-before-sync');
+  const early = await exportBackup(d.core, { appVersion: '0.2.0-test' });
+  assert.equal(early.kind, 'Saved');
+  const raw = await withRawMasterKey((await vaultRows(d.core))!, PASS, async m => m.slice());
+  if (raw.kind === 'Done') d.secret = raw.value;
+  assert.equal((await d.sync.turnOn(PASS)).kind, 'On');
+  await d.sync.settled();
+  await habit(w, d, 'h-synced');
+  await close(d);
+
+  await open(d);
+  d.sync.locking(Promise.resolve());
+  await d.sync.settled();
+  if (early.kind !== 'Saved') return;
+  assert.deepEqual(await restore(d.core, { file: early.value.bytes, secret: PASS, backupCipher: backupCipher(), replace: { files: memoryFiles().files, appVersion: '0.2.0-test' } }), { kind: 'Restored' });
+  assert.equal((await d.db.vault.get('main'))!.keys.s, undefined, 'the backup\'s row holds no sync keys');
+  const newId = await deviceId(d);
+  const joined = await passphraseJoin(folderView(w.drive), PASS, systemRandom, { newDeviceId: () => newId });
+  assert.equal(joined.kind, 'Saved');
+  if (joined.kind !== 'Saved') return;
+  assert.deepEqual(await finishJoin(await joinDeps(d.core, w.drive, enrolInto(d)), joined.value), { kind: 'Joined', mode: 'same-vault' });
+  assert.ok((await d.db.vault.get('main'))!.keys.s !== undefined, 'the folder\'s row, with S and VK, taken');
+  await open(d);
+  assert.deepEqual(habits(d), ['h-before-sync', 'h-synced']);
+  assert.equal(d.sync.view().status, 'in-step');
+  await close(d);
+});
+
+// ---- a wipe ----
+
+test('a wipe on one device: once each device has been opened, no file in Drive holds the wiped words', async () => {
+  const w = world();
+  const a = await first(w);
+  const c = w.device('C');
+  await approveJoin(w, a, c, true);
+  await open(a);
+  w.clock.advance(60_000);
+  assert.equal((await saveEntry(a.core, { id: 'p-wipe', body: 'CANARY-TEST words' })).kind, 'Saved');
+  assert.equal((await saveEntry(a.core, { id: 'p-keep', body: 'CANARY-TEST kept' })).kind, 'Saved');
+  await close(a);
+  await open(c);
+  w.clock.advance(60_000);
+  assert.equal((await saveEntry(c.core, { id: 'p-wipe', body: 'CANARY-TEST words, edited' })).kind, 'Saved');
+  await close(c);
+  await open(a);
+  const refOf = async (d: Dev, id: string) => (await d.db.changes.toArray()).find(l => l.w !== undefined && l.ref?.endsWith(id))!.ref!;
+  const ref = await refOf(a, 'p-wipe');
+  const keepRef = await refOf(a, 'p-keep');
+  assert.equal((await trashEntry(a.core, { id: 'p-wipe' })).kind, 'Saved');
+  w.clock.advance(TRASH_MS + 86_400_000);
+  assert.equal((await sweepTrash(a.core)).kind, 'Saved');
+  await close(a);
+  const keys = await keysOf(a);
+  const wordsOf = async (r: string) => (await linesInDrive(w, keys)).filter(l => l.ref === r && l.w !== undefined);
+  assert.ok((await wordsOf(ref)).length > 0, 'C has not been opened: its own file still holds its words');
+  await visit(c);
+  assert.deepEqual(await wordsOf(ref), [], 'no file holds the wiped words');
+  assert.ok((await wordsOf(keepRef)).length > 0, 'other words are kept');
+  for (const d of [a, c]) await open(d);
+  await assertSame([a, c]);
+});

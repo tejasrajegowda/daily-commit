@@ -1,13 +1,19 @@
 import type { RecordCore } from '../record/core.ts';
-import { keepTurnOn, keepVaultRow, logReady, syncStore, vaultOrigin } from '../record/ops/sync.ts';
+import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readVaultRow, syncStore, vaultOrigin } from '../record/ops/sync.ts';
+import { tick } from '../sync/merge/hlc.ts';
+import { Approver, type MasterDoor } from '../sync/keys/joinFlow.ts';
+import { approverVault, driveChannel, type FinishJoinDeps } from '../sync/engine/joinOverDrive.ts';
+import { rekeyAfterLoss, removeDevice, type RemoveResult } from '../sync/engine/removeDevice.ts';
 import { vaultRows } from '../record/ops/vault.ts';
 import { verifyCert, type Certificate } from '../sync/keys/cert.ts';
 import { openDeviceKeys } from '../sync/keys/deviceKeys.ts';
-import { currentS } from '../sync/keys/removal.ts';
-import { addReceivedSyncKey, openSyncKeys, sealingKeys, syncIsOn, type SyncKeys } from '../sync/keys/syncKeys.ts';
+import { addReceivedSyncKey, openSyncKeys, syncIsOn, type SyncKeys } from '../sync/keys/syncKeys.ts';
 import { startSync, type RunContext, type SyncView, type Timers } from '../sync/engine/lifecycle.ts';
 import type { DriveTransport } from '../sync/engine/transport.ts';
-import { blobOf, publishOwn, sealingFor, turnOn as turnOnWith, type TurnOnDeps, type TurnOnResult } from '../sync/engine/turnOn.ts';
+import { blobOf, publishOwn, sealingFor, turnOn as turnOnWith, type OwnCtx, type TurnOnDeps, type TurnOnResult } from '../sync/engine/turnOn.ts';
+import { recover, rewriteWiped, tidy, type KeepCtx } from '../sync/engine/recover.ts';
+import type { RunEnd } from '../sync/engine/status.ts';
+import type { EngineCtx } from '../sync/engine/state.ts';
 import type { SyncKeyVersion } from '../sync/format/skey.ts';
 import type { Secret } from '../vault/cipher.ts';
 import type { WordsOffKeys } from '../vault/dataCopy.ts';
@@ -47,6 +53,28 @@ export interface AppSync {
   settled(): Promise<void>;
   /** whether anything of an unlocked session is held */
   holding(): boolean;
+  /**
+   * An approving full device's side of a join (design §3.4), over the Drive folder: undefined while sync isn't on here,
+   * the record is locked, or this device holds no words. `door` opens M for the one approval (the device's own unlock,
+   * or the passphrase asked again).
+   */
+  approval(door: MasterDoor): Promise<Approver | undefined>;
+  /** Removes another device (design §3.5); this device must be a full one with sync on and unlocked. */
+  remove(target: string): Promise<RemoveResult | { readonly kind: 'Off' }>;
+}
+
+/**
+ * What keeping a finished join needs from this record (design §3.4, §6.3): the record must be locked (a new device has
+ * none open; a re-joining one lost its own unlock). `enrol` sets up the device's own unlock with what the join gave;
+ * `exportLocked` saves a locked export of a record of another vault before it is replaced.
+ */
+export async function joinDeps(core: RecordCore, drive: DriveTransport, enrol: FinishJoinDeps['enrol'], exportLocked?: FinishJoinDeps['exportLocked']): Promise<FinishJoinDeps> {
+  const held = await readVaultRow(core.db);
+  return {
+    drive, now: core.now, heldVaultId: held?.vault_id, enrol,
+    keep: (rows, mode) => keepJoin(core, rows, mode),
+    ...(exportLocked !== undefined ? { exportLocked } : {}),
+  };
 }
 
 /** Why sync waits: the log doesn't yet hold every row (the baseline at unlock was cut off; the next unlock finishes it). */
@@ -92,8 +120,10 @@ export function appSync(deps: AppSyncDeps): AppSync {
     if (setup === undefined) return undefined;
     // the log must hold every row before anything goes up or comes in (ledger N2/N3): waited for, calmly
     if (!(await logReady(core))) throw new NotReady();
-    const rows = await vaultRows(core);
-    if (!rows || !syncIsOn(rows.vault)) return undefined;
+    // the vault row alone: a device joined by approval holds no copy of M until it adopts them, and a words-off one never
+    const row = await readVaultRow(core.db);
+    if (!row || !syncIsOn(row)) return undefined;
+    const rows = { vault: row };
     const origin = rows.vault.sync_origin;
     if (origin === undefined) throw new Error('a vault with sync on names no origin');
     const transport = await drive();
@@ -105,32 +135,56 @@ export function appSync(deps: AppSyncDeps): AppSync {
       return c;
     };
     const common = { drive: transport, store, now: core.now, originDevice: origin };
+    /** what every run does beside pull and push: recover after a Drive loss, rewrite after a wipe, then its own files */
+    const publishWith = (own: Omit<OwnCtx & KeepCtx, keyof EngineCtx>) => async (ctx: EngineCtx): Promise<RunEnd> => {
+      const full: OwnCtx & KeepCtx = { ...ctx, ...own };
+      for (const stepOf of [recover, rewriteWiped]) {
+        const end = await stepOf(full);
+        if (end !== 'done') return end;
+      }
+      return publishOwn(full);
+    };
     if ('wordsOff' in keys) {
-      // a device without the words: S and VK's public half from its copy, no vault file of its own
+      // a device without the words: S and VK's public half from its copy, no vault file of its own, and no relays
       const read: SyncKeys = { s: keys.s, vkPub: keys.vkPub };
       return {
-        ...common, keys: sealingKeys(read, currentS(keys.versions, [], await store.removed())), me: keys.device, cert: await certOf(keys.vkPub),
-        publish: ctx => publishOwn({ ...ctx, certBlob: blob }),
+        ...common, keys: await sealingFor(read, keys.versions, store), me: keys.device, cert: await certOf(keys.vkPub),
+        refresh: () => sealingFor(read, keys.versions, store),
+        publish: publishWith({ certBlob: blob }), after: tidy,
       };
     }
     const m = keys.sync;
     if (m === undefined) return undefined;   // opened before sync was on, and not turned on in this session
     const sync = await openSyncKeys(m.master, rows.vault);
+    if (setup.devkeys === undefined) throw new Error('this device keeps no device keys under M');
     const me = await openDeviceKeys(setup.devkeys, m.base);
     /** a version of S another full device boxed to this one: wrapped under M into the vault row, kept, and in use at once */
     const receiveKey = async (version: SyncKeyVersion): Promise<SyncKeys> => {
-      const now = await vaultRows(core);
+      const now = await readVaultRow(core.db);
       if (!now) throw new Error('no vault');
-      const next = await addReceivedSyncKey(m.master, now.vault, version, deps.random, core.now());
-      if (next !== now.vault) {
-        const kept = await keepVaultRow(core, next, now.vault.generation);
+      const next = await addReceivedSyncKey(m.master, now, version, deps.random, core.now());
+      if (next !== now) {
+        const kept = await keepVaultRow(core, next, now.generation);
         if (kept.kind !== 'Saved') throw new Error(`the new sync key was not kept: ${kept.kind}`);
       }
-      return sealingFor(await openSyncKeys(m.master, next), next, store);
+      return sealingFor(await openSyncKeys(m.master, next), next.keys.s ?? [], store);
+    };
+    /** the keys as the record holds them now: a new S kept (received, or made by a removal here) is sealed under at once */
+    const refresh = async (): Promise<SyncKeys> => {
+      const now = await readVaultRow(core.db);
+      if (!now) throw new Error('no vault');
+      return sealingFor(await openSyncKeys(m.master, now), now.keys.s ?? [], store);
     };
     return {
-      ...common, keys: await sealingFor(sync, rows.vault, store), me, cert: await certOf(sync.vkPub), master: m.base, receiveKey,
-      publish: ctx => publishOwn({ ...ctx, certBlob: blob, base: m.base }),
+      ...common, keys: await sealingFor(sync, rows.vault.keys.s ?? [], store), me, cert: await certOf(sync.vkPub), master: m.base, receiveKey,
+      refresh, after: tidy,
+      publish: ctx => publishWith({
+        certBlob: blob, base: m.base, relayLines: devices => originLines(core, devices),
+        rekey: () => rekeyAfterLoss({
+          ...ctx, certBlob: blob, base: m.base, master: m.master, random: deps.random,
+          keepRekey: rows => keepRekey(core, rows), clock: () => tick(core.session?.hlc, core.now()),
+        }),
+      })(ctx),
     };
   }
 
@@ -166,5 +220,33 @@ export function appSync(deps: AppSyncDeps): AppSync {
     },
     settled: () => handle.settled(),
     holding: () => handle.holding(),
+    async approval(door) {
+      const keys = held;
+      if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return undefined;
+      const ctx = await begin();
+      const state = await syncStore(core).state();
+      const row = await readVaultRow(core.db);
+      if (ctx === undefined || state === undefined || row === undefined) return undefined;
+      if ((await ctx.drive.authorize(false)) !== 'ready') return undefined;
+      return new Approver({ channel: driveChannel(ctx.drive), clock: core.now, random: deps.random, nameId: state.nameId, vault: await approverVault(ctx, row), openMaster: door });
+    },
+    async remove(target) {
+      const keys = held;
+      if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return { kind: 'Off' };
+      const m = keys.sync;
+      const ctx = await begin();
+      const setup = await syncStore(core).setup();
+      if (ctx === undefined || setup === undefined) return { kind: 'Off' };
+      const auth = await ctx.drive.authorize(false);
+      if (auth !== 'ready') return { kind: 'Unfinished', reason: auth, keys: ctx.keys };
+      const r = await removeDevice({
+        ...ctx, certBlob: blobOf(setup.cert), base: m.base, master: m.master, random: deps.random,
+        lines: devices => originLines(core, devices),
+        keep: rows => keepRemoval(core, rows),
+        clock: () => tick(core.session?.hlc, core.now()),
+      }, target);
+      changed();
+      return r;
+    },
   };
 }

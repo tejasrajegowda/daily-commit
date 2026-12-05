@@ -329,7 +329,15 @@ export async function wipeLines(db: RecordDb, wipes: readonly Wipe[]): Promise<v
     await takeOut(db, wipe.ids);
   }
   await markRewrite(db, wipes.flatMap(w => w.seqs));
+  // sync rewrites this device's own files in Drive without those words at its next run (design §5.6)
+  if (wipes.length > 0) {
+    const mark = Number((await db.device.get(WIPE_MARK))?.value ?? 0);
+    await db.device.put({ key: WIPE_MARK, value: (Number.isSafeInteger(mark) && mark > 0 ? mark : 0) + 1 });
+  }
 }
+
+/** The device row a wipe moves on, in its own write: sync compares it with where it last rewrote its files. */
+export const WIPE_MARK = 'wipe_mark';
 
 /**
  * Inside a transaction over the log and the device rows, the log's other delete (0.3.0 ask A3): waiting lines that an

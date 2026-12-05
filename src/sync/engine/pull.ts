@@ -1,4 +1,5 @@
 import { sortedJson } from '../../vault/aad.ts';
+import { toBase64url } from '../../vault/encoding.ts';
 import { readCertFile } from '../format/certFile.ts';
 import { readManifest, type Manifest, type ManifestRefusal } from '../format/manifest.ts';
 import { parseName, type ParsedName } from '../format/names.ts';
@@ -126,14 +127,17 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
 
   // 2. certificates, each checked against VK; a file sealed under an S not yet held is read again once one arrives
   const certs: Certificate[] = [ctx.cert];
+  const certBlobs = new Map<Certificate, SignedBlob>();
   const notYet: Listed[] = [];
   const readCerts = async (from: readonly Listed[]): Promise<void> => {
     for (const f of from) {
       const bytes = await read(f.id);
       if (bytes === undefined) continue;
       const r = await readCertFile(bytes, { tag, nameIdFromFile: f.p.nameId!, s: keys, vkPub: keys.vkPub, vaultId });
-      if (!('refused' in r)) certs.push(r.cert);
-      else if (r.refused === 'key') notYet.push(f);
+      if (!('refused' in r)) {
+        certs.push(r.cert);
+        certBlobs.set(r.cert, r.blob);
+      } else if (r.refused === 'key') notYet.push(f);
     }
   };
   await readCerts(ofKind('cert'));
@@ -162,22 +166,35 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     live();
     removed = await store.keepRemoved(removed);
   }
+  // the lists as signed, for this device's vault file (K10), and the removed devices' certificates as signed: their
+  // lines travel on in relays, judged by them, and a full device puts them up again after a Drive loss (recover.ts)
+  if (blobs.length > 0) await store.keepRemovedBlobs(blobs.map(kept));
+  const removedCerts = [...certBlobs].filter(([c]) => isRemoved(removed, { device: c.device })).map(([, b]) => kept(b));
+  if (removedCerts.length > 0) await store.keepRemovedCerts(removedCerts);
   if (isRemoved(removed, { device: ctx.cert.device }) || isRemoved(removed, { nameId })) {
     notes.once({ kind: 'removed-here' });
     seen.off = true;
     return 'done';
   }
 
-  // 4. a new S boxed to this device
+  // 4. a new S boxed to this device; and what every skey file says (who holds each version), which currentS needs
+  const infos = new Set((await store.skeys()).map(i => `${i.sId}|${i.writer.nameId}`));
   for (const f of ofKind('skey')) {
     const sId = f.p.sId!;
-    if (keys.s.has(sId)) continue;
+    if (keys.s.has(sId) && infos.has(`${sId}|${f.p.nameId!}`)) continue;
     const bytes = await read(f.id);
     if (bytes === undefined) continue;
     const r = await openSkey(bytes, { tag, nameIdFromFile: f.p.nameId!, sIdFromFile: sId, s: keys, certByName, removed, now: ctx.now() },
       { device: ctx.cert.device, nameId, keys: ctx.me });
-    // refused, or given to other devices only: nothing to keep ('time' and 'key' are read again next time)
-    if ('refused' in r || r.key === undefined) continue;
+    if ('refused' in r) continue;   // 'time' and 'key' are read again next time
+    live();
+    await store.keepSkeys([r.info]);
+    infos.add(`${sId}|${f.p.nameId!}`);
+    // given to other devices only, or held already: nothing to keep
+    if (r.key === undefined || keys.s.has(sId)) {
+      r.key?.key.fill(0);
+      continue;
+    }
     if (ctx.receiveKey === undefined || ctx.signal?.aborted === true) {
       r.key.key.fill(0);
       live();
@@ -199,15 +216,19 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     state = next;
   };
 
+  const joinSeen = await store.joinSeen();
   const pullPeer = async (peerName: string, cert: Certificate): Promise<void> => {
     const peer = state.peers[peerName];
+    // the seen vector a join by approval was answered with: no manifest below it, in step only once it is reached (R2-19)
+    const floor = joinSeen[peerName];
     let best: { readonly m: Manifest; readonly id: string } | undefined;
     const refusals: ManifestRefusal[] = [];
     /** reads one file as this device's manifest; false when Drive no longer has it */
     const tryRead = async (id: string): Promise<boolean> => {
       const bytes = await read(id);
       if (bytes === undefined) return false;
-      const m = await readManifest(bytes, { tag, nameIdFromFile: peerName, certByName, s: keys, lastSeq: peer?.seq });
+      const lastSeq = peer?.seq ?? floor;
+      const m = await readManifest(bytes, { tag, nameIdFromFile: peerName, certByName, s: keys, lastSeq: lastSeq === undefined ? undefined : Math.max(lastSeq, floor ?? 0) });
       if ('refused' in m) refusals.push(m.refused);
       else if (best === undefined || m.seq > best.m.seq || (m.seq === best.m.seq && id > best.id)) best = { m, id };
       return true;
@@ -219,7 +240,9 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     if (best === undefined) {
       if (refusals.length === 0) return;   // no manifest yet
       const rejoining = peer !== undefined && cert.serial > peer.serial && refusals.every(r => r === 'signature' || r === 'cert');
-      if (refusals.includes('key') || rejoining) {
+      // below the seen vector this device joined with: the folder hasn't caught up with what its approver had read
+      const belowJoin = peer === undefined && floor !== undefined && refusals.every(r => r === 'rollback');
+      if (refusals.includes('key') || rejoining || belowJoin) {
         seen.behind = true;   // under an S not held yet, or signed with the keys it had before a re-join: waited for
         return;
       }
@@ -312,7 +335,7 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
       }
       ({ row, held: copies } = await store.copies());
       if (r.changed) {
-        notes.once({ kind: 'passphrase-changed' });
+        if (r.first !== true) notes.once({ kind: 'passphrase-changed' });
         seen.vaultChanged = true;
       }
     }
@@ -323,6 +346,8 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
   if (await store.takeRefusedAfterUpdate()) notes.once({ kind: 'refused-after-update' });
   return 'done';
 }
+
+const kept = (b: SignedBlob) => ({ body: toBase64url(b.body), sig: toBase64url(b.sig) });
 
 /** This device's own storage is full: the pull stops where it is, everything applied so far kept. */
 class LocalFull extends Error {}

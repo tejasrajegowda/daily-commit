@@ -325,6 +325,11 @@ export type AdoptResult =
     readonly generation: number;
     /** the copies changed: say once "your passphrase was changed on the other device; use the new one here too" */
     readonly changed: boolean;
+    /**
+     * the first copies this device holds (it joined by approval, which hands no copy of M on): taken at the writer's
+     * generation, never one above it, and nothing to say: the passphrase did not change, this device only learnt it
+     */
+    readonly first?: true;
   }
   /**
    * not-our-master: the file isn't one this device's own M opens, of its own vault and master key; version: a newer
@@ -374,6 +379,7 @@ export async function adoptWraps(mine: StoredVault, master: CryptoKey, theirs: U
   if (body.at.t > ctx.now + DRIFT_MS) return { refused: 'ahead' };
   const kept = { wraps: held.wraps, at: held.at, generation: mine.generation, changed: false };
   const theirText = sortedJson(body.wraps), heldText = sortedJson(held.wraps.map(pickWrap));
+  if (held.wraps.length === 0) return { wraps: body.wraps, at: body.at, generation: Math.max(mine.generation, row.generation), changed: true, first: true };
   const later = held.at === undefined || laterCopies(body, { wraps: held.wraps, at: held.at });
   if (!later) return kept;
   if (theirText === heldText) return { ...kept, at: body.at };

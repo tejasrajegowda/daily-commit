@@ -79,9 +79,18 @@ export interface OwnCtx extends EngineCtx {
 export const keptBlob = (b: SignedBlob) => ({ body: toBase64url(b.body), sig: toBase64url(b.sig) });
 export const blobOf = (k: SyncSetup['cert']): SignedBlob => ({ body: fromBase64url(k.body), sig: fromBase64url(k.sig) });
 
-/** The keys a device seals under: the version no removed device can hold (currentS), among the row's versions. */
-export async function sealingFor(keys: SyncKeys, row: StoredVault, store: SyncStore): Promise<SyncKeys & { readonly current: string }> {
-  return sealingKeys(keys, currentS(row.keys.s ?? [], [], await store.removed()));
+/**
+ * The keys a device seals under: the version no removed device can hold (currentS), among `versions` (the row's, or a
+ * words-off device's own), judged with every skey file's information kept here. When none is safe yet (a removal known,
+ * the skey file that hands on the new version not read yet) the keys only read: the next pull reads that file.
+ */
+export async function sealingFor<K extends SyncKeys>(keys: K, versions: readonly { readonly id: string; readonly made_at: number }[], store: SyncStore): Promise<K> {
+  const sId = currentS(versions, await store.skeys(), await store.removed());
+  if (sId === undefined) {
+    const { current: _none, ...reading } = keys;
+    return reading as K;
+  }
+  return sealingKeys(keys, sId);
 }
 
 /** Turns sync on (see the top of this file). Throws only for a fault that is no Drive answer. */
@@ -132,6 +141,7 @@ export async function turnOn(deps: TurnOnDeps, secret: Secret): Promise<TurnOnRe
   const opened = await withRawMasterKey(rows, secret, async raw => {
     const held = await importMaster(raw.slice());
     const sync = await openSyncKeys(held.master, rows.vault);
+    if (setup!.devkeys === undefined) throw new Error('this device keeps no device keys under M');
     const me = await openDeviceKeys(setup!.devkeys, held.base);
     const blob = blobOf(setup!.cert);
     const cert = await verifyCert(blob, sync.vkPub, rows.vault.vault_id);
@@ -155,7 +165,7 @@ interface Opened {
 /** Step 4: the whole log, the manifest, the certificate file, the vault file. */
 async function finish(deps: TurnOnDeps, o: Opened): Promise<TurnOnResult> {
   const ctx: OwnCtx = {
-    drive: deps.drive, store: deps.store, keys: await sealingFor(o.sync, o.vault, deps.store), me: o.me, cert: o.cert, now: deps.now,
+    drive: deps.drive, store: deps.store, keys: await sealingFor(o.sync, o.vault.keys.s ?? [], deps.store), me: o.me, cert: o.cert, now: deps.now,
     certBlob: o.blob, base: o.held.base, announce: true,
     ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
     ...(deps.split !== undefined ? { split: deps.split } : {}),
@@ -257,9 +267,10 @@ async function publishVault(ctx: OwnCtx): Promise<void> {
     ? { ...p, generation: row.generation, at }
     : { id: await newId(ctx), done: false, generation: row.generation, at, ...(p !== undefined ? { old: p.id } : {}) };
   await keepFile(ctx, 'vault', pending);
-  // the removed lists go into the vault file as VK signed them; this device keeps checked entries, not the signed
-  // lists, so it carries none yet (each list is also its own file in the folder)
-  const bytes = await writeVaultFile(row, held.wraps, state.nameId, state.tag, ctx.base, held.at, []);
+  // every VK-signed removed list held goes into the vault file, so a passphrase joiner learns each removal even when
+  // the removed-list files are gone from the folder (K10, R3-6)
+  const removed = (await ctx.store.removedBlobs()).map(blobOf);
+  const bytes = await writeVaultFile(row, held.wraps, state.nameId, state.tag, ctx.base, held.at, removed);
   await put(ctx, pending.id, fileName({ tag: state.tag, kind: 'vault', nameId: state.nameId }), bytes);
   const up: Published = { ...pending, done: true };
   await keepFile(ctx, 'vault', up);

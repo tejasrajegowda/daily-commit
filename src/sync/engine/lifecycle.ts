@@ -1,3 +1,4 @@
+import type { SyncKeys } from '../keys/syncKeys.ts';
 import { pull as pullOnce, type PullCtx, type PullResult } from './pull.ts';
 import { push as pushOnce, type PushResult } from './push.ts';
 import type { EngineCtx } from './state.ts';
@@ -27,6 +28,13 @@ export interface Timers {
 export type RunContext = Omit<PullCtx, 'notes' | 'signal'> & {
   /** brings this device's certificate and vault files up to date (turnOn.ts publishOwn); none on a device that publishes neither */
   readonly publish?: (ctx: EngineCtx) => Promise<RunEnd>;
+  /** after a push that went through: this device's files the manifest no longer names are deleted (recover.ts tidy) */
+  readonly after?: (ctx: EngineCtx) => Promise<RunEnd>;
+  /**
+   * the keys as the record holds them now: asked at the start of every run and after every pull, so a new S kept
+   * (received, or made by a removal here) and a removal learnt are sealed under at once, never only from the next unlock
+   */
+  readonly refresh?: () => Promise<SyncKeys>;
 };
 
 export interface LifecycleDeps {
@@ -63,7 +71,7 @@ export interface SyncHandle {
 const realTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: h => clearTimeout(h as ReturnType<typeof setTimeout>) };
 
 interface Session {
-  readonly ctx: RunContext;
+  ctx: RunContext;
   readonly controller: AbortController;
   readonly notes: SyncNotes;
   authorized: boolean;
@@ -82,6 +90,8 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   let timer: unknown;
   let chain: Promise<void> = Promise.resolve();
   let running = 0;
+  /** an unlock still working out what it syncs with: a run is about to be queued, so settled() waits for it too */
+  let opening: Promise<void> = Promise.resolve();
   let view: SyncView = { status: 'off', notes: [] };
 
   const show = (next: Partial<SyncView>): void => {
@@ -124,11 +134,20 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   async function run(s: Session, withPull: boolean): Promise<void> {
     const signal = s.controller.signal;
     if (signal.aborted) return;
+    const refresh = async (): Promise<void> => {
+      if (s.ctx.refresh === undefined) return;
+      const keys = await s.ctx.refresh();
+      if (!signal.aborted) s.ctx = { ...s.ctx, keys };
+    };
     try {
       if (!(await authorized(s))) return;
+      await refresh();
+      if (signal.aborted) return;
       let status: SyncStatus | undefined;
       if (withPull || !s.pulled) {
         const r = await pull(ctxOf(s));
+        if (signal.aborted) return;
+        await refresh();
         if (signal.aborted) return;
         s.pulled = r.end === 'done';
         show({ notes: [...view.notes, ...r.notes] });
@@ -150,6 +169,14 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       }
       const pushed = await push(ctxOf(s));
       if (signal.aborted) return;
+      if ((pushed === 'done' || pushed === 'nothing') && s.ctx.after !== undefined) {
+        const tidied = await s.ctx.after(ctxOf(s));
+        if (signal.aborted) return;
+        if (tidied !== 'done') {
+          show({ status: statusOf(tidied) });
+          return;
+        }
+      }
       if (pushed === 'done' || pushed === 'nothing') {
         // what the pull said stands (update the app, catching up); a push alone after a full read is in step
         const before = status ?? view.status;
@@ -163,8 +190,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
     }
   }
 
-  return {
-    async onUnlock() {
+  async function unlock(): Promise<void> {
       stopTimer();
       session?.controller.abort();
       session = undefined;
@@ -186,6 +212,13 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       session = s;
       show({ status: 'catching-up', notes: [] });
       void enqueue(() => run(s, true));
+  }
+
+  return {
+    onUnlock() {
+      const next = unlock();
+      opening = next.catch(() => {});
+      return next;
     },
 
     onWrite() {
@@ -215,9 +248,11 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
 
     async settled() {
       for (;;) {
+        const seenOpening = opening;
+        await seenOpening;
         const seen = chain;
         await seen;
-        if (seen === chain && running === 0) return;
+        if (seen === chain && seenOpening === opening && running === 0) return;
       }
     },
   };

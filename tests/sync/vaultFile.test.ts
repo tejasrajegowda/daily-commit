@@ -494,6 +494,23 @@ test('a passphrase change on device A: device B adopts the new copies once, says
   assert.deepEqual(back.wraps, wrapsA);
 });
 
+test('a device holding no copy of M yet (joined by approval) takes the first copies at the writer\'s generation, never one above it, with nothing to say', async () => {
+  const h = await realHome();
+  const rowA: StoredVault = { ...h.row, generation: h.row.generation + 2 };
+  const fileA = await writeVaultFile(rowA, h.wraps, NAME_A, h.tag, h.base, { t: T0 + 5000, c: 0 }, []);
+  const first = await adoptWraps(h.row, h.base, fileA, { wraps: [] }, NO_CTX);
+  assert.ok(!('refused' in first));
+  assert.equal(first.first, true, 'the first copies: no passphrase change to say');
+  assert.equal(first.changed, true, 'kept, and its own vault file goes up');
+  assert.deepEqual(first.wraps, h.wraps);
+  assert.deepEqual(first.at, { t: T0 + 5000, c: 0 });
+  assert.equal(first.generation, rowA.generation, 'the writer\'s generation, not one above it');
+  // a row already ahead of the writer's keeps its own
+  const ahead = await adoptWraps({ ...h.row, generation: rowA.generation + 3 }, h.base, fileA, { wraps: [] }, NO_CTX);
+  assert.ok(!('refused' in ahead));
+  assert.equal(ahead.generation, rowA.generation + 3);
+});
+
 test('two passphrase changes made apart: every device ends with the later one, whatever order the files are read in', async () => {
   const h = await realHome();
   const rows: VaultRowsIn = { vault: h.row, passphrase: h.wraps[0], recovery: h.wraps[1] };
