@@ -1,13 +1,17 @@
 import type { ManifestEntry } from '../../sync/format/manifest.ts';
+import type { HeldWraps } from '../../sync/format/vaultFile.ts';
+import { isHlc, type Hlc } from '../../sync/merge/hlc.ts';
+import type { StoredVault, StoredWrap } from '../../vault/stored.ts';
 import { isFileNumber, isNameId, vaultTag } from '../../sync/format/names.ts';
 import { isRemovedEntry, mergeRemoved, type OriginLine, type RemovedEntry } from '../../sync/format/removed.ts';
 import type { SegmentKind } from '../../sync/format/segment.ts';
 import { LineError, stampOf } from '../../sync/merge/lineV2.ts';
 import type { ApplyOptions, ApplyOutcome } from '../apply.ts';
 import { openLine } from '../changes.ts';
-import type { RecordCore } from '../core.ts';
+import type { Put, RecordCore } from '../core.ts';
 import type { RecordDb } from '../db.ts';
-import type { Result } from '../results.ts';
+import { invalid, type Result } from '../results.ts';
+import { REFUSED_AFTER_UPDATE, waitingCount } from '../waiting.ts';
 import type { ChangeRow, DeviceRow } from '../rows.ts';
 
 // The device rows sync keeps (design §5.5 step 4, §5.7): this device's name id in Drive, how far it has applied
@@ -222,11 +226,18 @@ export interface PendingFile {
   readonly tries: readonly { readonly digest: string; readonly lines: number }[];
 }
 
-/** How far this device has read another device's files: its manifest's Drive id, the sequence read, the segments applied. */
+/**
+ * How far this device has read another device's files (design §4.1 R2-13, §5.5 step 4): its manifest's Drive id, the
+ * highest manifest sequence accepted from it (a lower one is a rollback, F20; it is also what this device's manifest
+ * says it has seen), the certificate serial that manifest was signed under (a refusal once the serial has risen is a
+ * re-join in progress, not a fault), and, by kind, the highest file number applied or passed, in order: numbers never
+ * restart, so "applied up to n" never skips a file not yet had.
+ */
 export interface PeerState {
   readonly manifestId: string;
   readonly seq: number;
-  readonly applied: readonly number[];
+  readonly serial: number;
+  readonly applied: { readonly seg: number; readonly relay: number };
 }
 
 /** Where sync stands on this device, for this vault and this device's name id. */
@@ -269,10 +280,29 @@ export interface SyncStoreImpl {
   takeNumbers(kind: FileCounter, count: number): Promise<number>;
   /** takes the sequence for this device's next manifest (takeManifestSeq) */
   takeManifestSeq(): Promise<number>;
+  /** the removed list kept on this device (readRemoved) */
+  removed(): Promise<RemovedEntry[]>;
+  /** adds entries already checked against VK to it, and returns the whole list (keepRemoved) */
+  keepRemoved(entries: readonly RemovedEntry[]): Promise<RemovedEntry[]>;
+  /** how many lines wait for a newer app (record/waiting.ts) */
+  waiting(): Promise<number>;
+  /** whether an update refused waiting lines not yet told; the mark goes as it is read (told once, ask A3) */
+  takeRefusedAfterUpdate(): Promise<boolean>;
+  /** the vault row and the copies of M this device holds, with when they last changed (undefined: never known) */
+  copies(): Promise<{ readonly row: StoredVault; readonly held: HeldWraps }>;
+  /**
+   * Keeps copies of M adopted from another device's vault file (adoptWraps), in one write: both copies, the vault row
+   * moved to the generation given (never below a copy's own), and when they changed. Refused when the vault row is no
+   * longer at generation `from` (it changed meanwhile), and for copies that aren't the passphrase then the recovery
+   * copy of this vault's master key.
+   */
+  keepCopies(next: { readonly wraps: readonly StoredWrap[]; readonly at: Hlc | undefined; readonly generation: number }, from: number): Promise<Result<void>>;
 }
 
 const NAME_ID = 'name_id';
 const STATE = 'state';
+/** when the copies of M this device holds last changed (design §4.2; ledger 3.4 note (b)), as JSON `[t, c]` */
+const HELD_AT = 'held_at';
 const DIGEST = /^[0-9a-f]{64}$/;
 const FILE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const STATE_KEYS = new Set(['manifestId', 'seq', 'listed', 'uploadedTo', 'entries', 'pending', 'peers']);
@@ -295,8 +325,24 @@ function isPending(v: unknown): v is PendingFile {
 }
 
 function isPeer(v: unknown): v is PeerState {
-  return isObj(v) && Object.keys(v).length === 3 && isFileId(v.manifestId) && isCountValue(v.seq)
-    && Array.isArray(v.applied) && v.applied.every(isFileNumber);
+  return isObj(v) && Object.keys(v).length === 4 && isFileId(v.manifestId) && isCountValue(v.seq)
+    && Number.isSafeInteger(v.serial) && (v.serial as number) >= 1
+    && isObj(v.applied) && Object.keys(v.applied).length === 2 && isCountValue(v.applied.seg) && isCountValue(v.applied.relay);
+}
+
+/** When the held copies of M last changed, or undefined when never known; throws when the row won't read. */
+async function heldAt(db: RecordDb): Promise<Hlc | undefined> {
+  const text = await readSync(db, HELD_AT);
+  if (text === undefined) return undefined;
+  let v: unknown;
+  try {
+    v = typeof text === 'string' ? JSON.parse(text) : undefined;
+  } catch {
+    v = undefined;
+  }
+  const at = Array.isArray(v) && v.length === 2 ? { t: v[0] as unknown, c: v[1] as unknown } : undefined;
+  if (!isHlc(at)) throw new Error('when the copies of M last changed won\'t read');
+  return at;
 }
 
 type Kept = Omit<SyncState, 'vaultId' | 'tag' | 'nameId'>;
@@ -372,5 +418,47 @@ export function syncStore(core: RecordCore): SyncStoreImpl {
     apply: (rows, opts) => core.apply(rows, opts),
     takeNumbers: (kind, count) => takeFileNumbers(db, kind, count),
     takeManifestSeq: () => takeManifestSeq(db),
+    removed: () => readRemoved(db),
+    keepRemoved: entries => keepRemoved(db, entries),
+    waiting: () => waitingCount(db),
+    takeRefusedAfterUpdate: () => db.transaction('rw', db.device, async () => {
+      const row = await db.device.get(REFUSED_AFTER_UPDATE);
+      if (row === undefined) return false;
+      await db.device.delete(REFUSED_AFTER_UPDATE);
+      return Number(row.value) > 0;
+    }),
+    async copies() {
+      const [vault, passphrase, recovery, at] = await db.transaction('r', db.vault, db.wrappers, db.device, () =>
+        Promise.all([db.vault.get('main'), db.wrappers.get('passphrase'), db.wrappers.get('recovery'), heldAt(db)]));
+      if (!vault || !passphrase || !recovery) throw new Error('the vault is incomplete');
+      return { row: vault, held: { wraps: [passphrase, recovery], ...(at !== undefined ? { at } : {}) } };
+    },
+    keepCopies: (next, from) => core.write({
+      tables: ['wrappers', 'vault', 'device'],
+      async prepare(_session, stamp) {
+        const vault = await db.vault.get('main');
+        if (!vault) return invalid('no vault');
+        if (vault.generation !== from) return invalid('the vault changed meanwhile');
+        const [p, r] = next.wraps;
+        if (next.wraps.length !== 2 || p?.method !== 'passphrase' || r?.method !== 'recovery' || p.kid !== vault.kid || r.kid !== vault.kid) {
+          return invalid('not the passphrase copy then the recovery copy of this vault\'s master key');
+        }
+        if (next.at !== undefined && !isHlc(next.at)) return invalid('not a clock reading');
+        // a copy made on a device whose row had moved further keeps its own generation; the row is never behind it,
+        // so this device's vault file (copies made at or before its generation) can always be written
+        const generation = Math.max(next.generation, vault.generation, p.generation, r.generation);
+        const puts: Put[] = [
+          { table: 'wrappers', row: p }, { table: 'wrappers', row: r },
+          { table: 'vault', row: { ...vault, generation, updated_at: stamp.updated_at } },
+        ];
+        if (next.at !== undefined) puts.push({ table: 'device', row: syncRow(vault.vault_id, HELD_AT, JSON.stringify([next.at.t, next.at.c])) });
+        return {
+          puts,
+          check: async () => ((await db.vault.get('main'))?.generation === from ? undefined : invalid('the vault changed meanwhile')),
+          apply: () => {},
+          value: undefined,
+        };
+      },
+    }),
   };
 }

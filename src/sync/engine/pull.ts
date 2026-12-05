@@ -1,0 +1,328 @@
+import { sortedJson } from '../../vault/aad.ts';
+import { readCertFile } from '../format/certFile.ts';
+import { readManifest, type Manifest, type ManifestRefusal } from '../format/manifest.ts';
+import { parseName, type ParsedName } from '../format/names.ts';
+import { isRemoved, lineWatermarks, readRemovedFile, unionRemoved, type RemovedEntry } from '../format/removed.ts';
+import { readSegment, segmentAuthority, type HeldAuthority, type SegmentKind } from '../format/segment.ts';
+import { openSkey, type SyncKeyVersion } from '../format/skey.ts';
+import { adoptWraps } from '../format/vaultFile.ts';
+import { certDisputes, currentCerts, type Certificate, type SignedBlob } from '../keys/cert.ts';
+import type { SyncKeys } from '../keys/syncKeys.ts';
+import type { EngineCtx, PeerState, SyncState } from './state.ts';
+import { statusOf, type RunEnd, type SyncNote, type SyncNotes, type SyncStatus } from './status.ts';
+import { driveErrorOf, type DriveFile } from './transport.ts';
+
+// Pull (design §3.6, §4.2, §5.5, §6.1, §6.2; plan Task 5.2): what the other devices put in Drive, read only as far as
+// it is trusted, and applied once. In order, each step kept on the device as it finishes:
+// 1. the whole folder is listed and only this vault's names are kept (parseName, by tag; R2-20);
+// 2. certificates: each file's certificate checked against VK (readCertFile), the highest serial per device counting
+//    (currentCerts); two approvals of one device that disagree are said once (K6);
+// 3. removed lists: every file named `removed` (two removers may each have written one), each checked against VK,
+//    joined with the list kept here, which only grows (unionRemoved, keepRemoved). A removed device's files are not
+//    read at all; a device that finds itself on the list stops and says so once;
+// 4. skey files: a new S boxed to this device is opened and handed to the app to keep (`receiveKey`);
+// 5. each other device's manifest: by the Drive id kept once it was found, by name the first time (or when that file
+//    is gone), and among files of one name the highest validly signed sequence. A sequence below the one held is a
+//    rollback (F20): refused, nothing in it applied, said once. A refusal from a device whose certificate serial rose
+//    since its last manifest read is a re-join in progress: waited for, not reported;
+// 6. its files not yet applied, in number order per kind: each digest checked against the signed manifest before the
+//    file is opened (readSegment), then applied with what the segment may hold (segmentAuthority: an own segment only
+//    its writer's lines, a relay only certified origins', each judged by its own certificate) and the vault's origin
+//    for version-1 lines. The cursor moves past a file only once it is applied, or refused whole (said once: it can
+//    never become readable); a file not there, or under an S not held yet, is read again next time. Lines a newer app
+//    wrote stop that device only (`update-app`), keeping what came before; lines about a table with no rules here wait
+//    (0.3.0 ask A1), never pausing sync;
+// 7. on a full device, the other devices' vault files: newer copies of M adopted (adoptWraps), said once.
+// A lock aborts the run between steps: nothing new starts, and every finished step is already kept.
+
+/** What one pull is handed, beyond what every run of the engine is. */
+export interface PullCtx extends EngineCtx {
+  /** the vault's origin device (the vault row's `sync_origin`): the only device whose version-1 lines are accepted */
+  readonly originDevice: string;
+  /** what this unlock has said already: each note at most once */
+  readonly notes: SyncNotes;
+  /** full devices only: M's HKDF import, held while unlocked, to adopt copies of M from another device's vault file */
+  readonly master?: CryptoKey;
+  /**
+   * Keeps a version of S another device boxed to this one (a full device under M, a words-off one in its copy), fills
+   * the raw bytes with zeros, and gives back the keys held now. Without it a boxed version is left for later.
+   */
+  readonly receiveKey?: (version: SyncKeyVersion) => Promise<SyncKeys>;
+}
+
+export interface PullResult {
+  /** read through, stopped by a lock, or the Drive failure that stopped it */
+  readonly end: RunEnd;
+  /** the calm status after it */
+  readonly status: SyncStatus;
+  /** what this pull said, each note once per unlock */
+  readonly notes: readonly SyncNote[];
+  /** this device's keys or vault row changed (a new S, adopted copies of M): a full device's vault file goes up again */
+  readonly vaultChanged: boolean;
+}
+
+/** Thrown between steps once the run is aborted (or the record locked under it). */
+class Stopped extends Error {}
+
+interface Seen {
+  updateApp: boolean;
+  behind: boolean;
+  vaultChanged: boolean;
+  off: boolean;
+}
+
+/** Pulls what the other devices published. Throws only for a fault that is no Drive answer. */
+export async function pull(ctx: PullCtx): Promise<PullResult> {
+  const seen: Seen = { updateApp: false, behind: false, vaultChanged: false, off: false };
+  let end: RunEnd;
+  try {
+    end = await run(ctx, seen);
+  } catch (e) {
+    if (e instanceof Stopped || ctx.signal?.aborted === true) {
+      end = 'stopped';
+    } else {
+      const kind = driveErrorOf(e);
+      if (kind === undefined) throw e;
+      end = kind;
+    }
+  }
+  return { end, status: seen.off ? 'off' : statusOf(end, seen), notes: ctx.notes.take(), vaultChanged: seen.vaultChanged };
+}
+
+type Listed = DriveFile & { readonly p: ParsedName };
+
+const KINDS: readonly SegmentKind[] = ['seg', 'relay'];
+
+async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
+  const { drive, store, notes } = ctx;
+  const live = (): void => {
+    if (ctx.signal?.aborted === true) throw new Stopped();
+  };
+  live();
+  const found = await store.state();
+  if (found === undefined) {
+    seen.off = true;
+    return 'done';
+  }
+  if (ctx.cert.nameId !== found.nameId) throw new TypeError('the certificate is for another name id');
+  let state: SyncState = found;
+  const { tag, nameId, vaultId } = state;
+  const read = async (id: string): Promise<Uint8Array | undefined> => {
+    live();
+    const bytes = await drive.read(id);
+    live();
+    return bytes;
+  };
+
+  // 1. the folder, this vault's names only, in one order every run
+  const listed = await drive.list();
+  live();
+  const files: Listed[] = listed.flatMap(f => {
+    const p = parseName(f.name);
+    return p !== undefined && p.tag === tag ? [{ ...f, p }] : [];
+  }).sort((a, b) => (a.name !== b.name ? (a.name < b.name ? -1 : 1) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const ofKind = (kind: ParsedName['kind']): Listed[] => files.filter(f => f.p.kind === kind);
+  let keys = ctx.keys;
+
+  // 2. certificates, each checked against VK; a file sealed under an S not yet held is read again once one arrives
+  const certs: Certificate[] = [ctx.cert];
+  const notYet: Listed[] = [];
+  const readCerts = async (from: readonly Listed[]): Promise<void> => {
+    for (const f of from) {
+      const bytes = await read(f.id);
+      if (bytes === undefined) continue;
+      const r = await readCertFile(bytes, { tag, nameIdFromFile: f.p.nameId!, s: keys, vkPub: keys.vkPub, vaultId });
+      if (!('refused' in r)) certs.push(r.cert);
+      else if (r.refused === 'key') notYet.push(f);
+    }
+  };
+  await readCerts(ofKind('cert'));
+  /** the current certificate holding each name id; none for a name id two devices claim */
+  const certByName = (n: string): Certificate | undefined => {
+    let out: Certificate | undefined;
+    for (const c of currentCerts(certs).values()) {
+      if (c.nameId !== n) continue;
+      if (out !== undefined) return undefined;
+      out = c;
+    }
+    return out;
+  };
+
+  // 3. removed lists: VK-signed only, joined with the one kept here, which only grows
+  const blobs: SignedBlob[] = [];
+  for (const f of ofKind('removed')) {
+    const bytes = await read(f.id);
+    if (bytes === undefined) continue;
+    const r = await readRemovedFile(bytes, { tag, s: keys, vkPub: keys.vkPub });
+    if (!('refused' in r)) blobs.push(r.blob);
+  }
+  const local = await store.removed();
+  let removed: RemovedEntry[] = await unionRemoved(blobs, keys.vkPub, local);
+  if (sortedJson(removed) !== sortedJson(local)) {
+    live();
+    removed = await store.keepRemoved(removed);
+  }
+  if (isRemoved(removed, { device: ctx.cert.device }) || isRemoved(removed, { nameId })) {
+    notes.once({ kind: 'removed-here' });
+    seen.off = true;
+    return 'done';
+  }
+
+  // 4. a new S boxed to this device
+  for (const f of ofKind('skey')) {
+    const sId = f.p.sId!;
+    if (keys.s.has(sId)) continue;
+    const bytes = await read(f.id);
+    if (bytes === undefined) continue;
+    const r = await openSkey(bytes, { tag, nameIdFromFile: f.p.nameId!, sIdFromFile: sId, s: keys, certByName, removed, now: ctx.now() },
+      { device: ctx.cert.device, nameId, keys: ctx.me });
+    // refused, or given to other devices only: nothing to keep ('time' and 'key' are read again next time)
+    if ('refused' in r || r.key === undefined) continue;
+    if (ctx.receiveKey === undefined || ctx.signal?.aborted === true) {
+      r.key.key.fill(0);
+      live();
+      continue;
+    }
+    keys = await ctx.receiveKey(r.key);
+    seen.vaultChanged = true;
+  }
+  if (notYet.length > 0 && keys !== ctx.keys) await readCerts(notYet.splice(0));
+  for (const device of certDisputes(certs)) notes.once({ kind: 'disputed', device });
+
+  // 5–6. every other device's manifest, then its files not yet applied
+  const held: HeldAuthority = { certs, watermarks: lineWatermarks(removed) };
+  const keepPeer = async (peerName: string, p: PeerState): Promise<void> => {
+    live();
+    const before = state.peers[peerName];
+    const next: SyncState = { ...state, peers: { ...state.peers, [peerName]: p }, listed: before?.seq === p.seq ? state.listed : false };
+    await store.save(next);
+    state = next;
+  };
+
+  const pullPeer = async (peerName: string, cert: Certificate): Promise<void> => {
+    const peer = state.peers[peerName];
+    let best: { readonly m: Manifest; readonly id: string } | undefined;
+    const refusals: ManifestRefusal[] = [];
+    /** reads one file as this device's manifest; false when Drive no longer has it */
+    const tryRead = async (id: string): Promise<boolean> => {
+      const bytes = await read(id);
+      if (bytes === undefined) return false;
+      const m = await readManifest(bytes, { tag, nameIdFromFile: peerName, certByName, s: keys, lastSeq: peer?.seq });
+      if ('refused' in m) refusals.push(m.refused);
+      else if (best === undefined || m.seq > best.m.seq || (m.seq === best.m.seq && id > best.id)) best = { m, id };
+      return true;
+    };
+    // by the id kept once found (a fresh listing may lag); by name the first time, or when that file is gone
+    if (peer === undefined || !(await tryRead(peer.manifestId))) {
+      for (const f of ofKind('manifest').filter(f => f.p.nameId === peerName)) await tryRead(f.id);
+    }
+    if (best === undefined) {
+      if (refusals.length === 0) return;   // no manifest yet
+      const rejoining = peer !== undefined && cert.serial > peer.serial && refusals.every(r => r === 'signature' || r === 'cert');
+      if (refusals.includes('key') || rejoining) {
+        seen.behind = true;   // under an S not held yet, or signed with the keys it had before a re-join: waited for
+        return;
+      }
+      notes.refusedOnce({ device: cert.device });
+      return;
+    }
+    const { m, id } = best;
+    let p: PeerState = { manifestId: id, seq: Math.max(m.seq, peer?.seq ?? 0), serial: m.serial, applied: peer?.applied ?? { seg: 0, relay: 0 } };
+    if (peer === undefined || peer.manifestId !== p.manifestId || peer.seq !== p.seq || peer.serial !== p.serial) await keepPeer(peerName, p);
+    for (const kind of KINDS) {
+      const authority = segmentAuthority(kind, m.device, held);
+      const due = m.entries.filter(e => e.kind === kind && e.n > p.applied[kind]).sort((a, b) => a.n - b.n);
+      for (const entry of due) {
+        const passed = (): PeerState => ({ ...p, applied: { ...p.applied, [kind]: entry.n } });
+        if ('refused' in authority) {
+          // refused whole: its writer's kind never changes, so it never becomes readable; said once, passed
+          notes.refusedOnce({ device: m.device });
+          await keepPeer(peerName, (p = passed()));
+          continue;
+        }
+        const bytes = await read(entry.fileId);
+        if (bytes === undefined) {
+          seen.behind = true;   // not there (replaced by a rewrite since that manifest): its newer manifest comes next time
+          return;
+        }
+        const rows = await readSegment(bytes, entry, keys, { tag, nameId: peerName });
+        if ('refused' in rows) {
+          if (rows.refused === 'key') {
+            seen.behind = true;   // under an S this device doesn't hold yet
+            return;
+          }
+          notes.refusedOnce({ device: m.device });
+          await keepPeer(peerName, (p = passed()));
+          continue;
+        }
+        live();
+        const r = await store.apply(rows, { ...authority, originDevice: ctx.originDevice });
+        if (r.kind === 'Locked') throw new Stopped();
+        if (r.kind === 'QuotaFull') {
+          seen.behind = true;   // this device's storage is full: nothing more is applied now
+          throw new LocalFull();
+        }
+        if (r.kind !== 'Saved') throw new Error(`received lines were not applied: ${r.kind}`);
+        const out = r.value;
+        if (out.refused > 0) notes.refusedOnce({ device: m.device });
+        if (out.kind === 'stopped') {
+          // a newer app wrote it: what came before is kept, the cursor stays here, this device's other files wait
+          seen.updateApp = true;
+          return;
+        }
+        await keepPeer(peerName, (p = passed()));
+      }
+    }
+  };
+
+  const peerNames = new Set([...ofKind('manifest').map(f => f.p.nameId!), ...Object.keys(state.peers)]);
+  try {
+    for (const peerName of [...peerNames].sort()) {
+      if (peerName === nameId || isRemoved(removed, { nameId: peerName })) continue;
+      const cert = certByName(peerName);
+      if (cert === undefined) {
+        seen.behind = true;   // its certificate isn't there yet (listed late, or mid-join)
+        continue;
+      }
+      if (held.watermarks.has(cert.device)) continue;   // removed: its own files are never read
+      await pullPeer(peerName, cert);
+    }
+  } catch (e) {
+    if (!(e instanceof LocalFull)) throw e;
+    return 'done';
+  }
+
+  // 7. a full device adopts newer copies of M from the other devices' vault files
+  if (ctx.master !== undefined) {
+    let { row, held: copies } = await store.copies();
+    for (const f of ofKind('vault')) {
+      if (f.p.nameId === nameId) continue;
+      const bytes = await read(f.id);
+      if (bytes === undefined) continue;
+      const r = await adoptWraps(row, ctx.master, bytes, copies, { removed, now: ctx.now() });
+      if ('refused' in r) continue;   // not of this master key, a removed writer, a newer app, or ahead of this clock
+      const sameAt = r.at === undefined ? copies.at === undefined : copies.at !== undefined && r.at.t === copies.at.t && r.at.c === copies.at.c;
+      if (!r.changed && sameAt) continue;
+      live();
+      const kept = await store.keepCopies({ wraps: r.wraps, at: r.at, generation: r.generation }, row.generation);
+      if (kept.kind === 'Locked') throw new Stopped();
+      if (kept.kind !== 'Saved') {
+        seen.behind = true;   // the row changed meanwhile: read again next time
+        break;
+      }
+      ({ row, held: copies } = await store.copies());
+      if (r.changed) {
+        notes.once({ kind: 'passphrase-changed' });
+        seen.vaultChanged = true;
+      }
+    }
+  }
+
+  // what waits for an update: one calm note, never a pause (0.3.0 asks A1, A3)
+  if ((await store.waiting()) > 0) notes.once({ kind: 'waiting-for-update' });
+  if (await store.takeRefusedAfterUpdate()) notes.once({ kind: 'refused-after-update' });
+  return 'done';
+}
+
+/** This device's own storage is full: the pull stops where it is, everything applied so far kept. */
+class LocalFull extends Error {}

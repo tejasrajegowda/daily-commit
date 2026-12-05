@@ -206,7 +206,7 @@ test('the store: no state before sync has a name id; a state kept and read back 
     ...first!, manifestId: 'fakeDriveFile000009', seq: 3, listed: true, uploadedTo: 40,
     entries: [{ n: 1, kind: 'seg', fileId: 'fakeDriveFile000001', digest: 'ab'.repeat(32), lines: 12 }],
     pending: [{ kind: 'seg', n: 2, fileId: 'fakeDriveFile000002', from: 40, to: 52, tries: [{ digest: 'cd'.repeat(32), lines: 3 }] }],
-    peers: { ['b2'.repeat(16)]: { manifestId: 'fakeDriveFile000007', seq: 4, applied: [1, 2] } },
+    peers: { ['b2'.repeat(16)]: { manifestId: 'fakeDriveFile000007', seq: 4, serial: 2, applied: { seg: 2, relay: 1 } } },
   };
   await store.save(next);
   assert.deepEqual(await store.state(), next);
