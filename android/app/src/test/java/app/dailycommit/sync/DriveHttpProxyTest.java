@@ -238,11 +238,11 @@ public class DriveHttpProxyTest {
     }
 
     @Test
-    public void aProxyThatAsksForCredentialsGetsNoneAndSyncWaits() throws Exception {
+    public void aProxyThatAsksForCredentialsGetsNoneAndSyncWaitsWithItsOwnKind() throws Exception {
         String ask = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"office\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         try (FakeProxy proxy = new FakeProxy(ask)) {
             DriveCore core = new DriveCore(new DriveHttp.Https(through(proxy.port())), new OneToken(), ms -> { }, new SecureRandom());
-            assertEquals(DriveCore.Kind.OFFLINE, kindOf(core));
+            assertEquals(DriveCore.Kind.PROXY_PASSWORD, kindOf(core));
             assertFalse(proxy.heads.isEmpty());
             for (String head : proxy.heads) {
                 assertNothingOfTheRequest(head);
@@ -262,6 +262,22 @@ public class DriveHttpProxyTest {
         assertSame(Proxy.NO_PROXY, DriveHttp.Https.route(Collections.emptyList()));
         assertSame(Proxy.NO_PROXY, DriveHttp.Https.route(null));
         assertThrows(IOException.class, () -> DriveHttp.Https.route(Arrays.asList(socks)));
+    }
+
+    @Test
+    public void onlyAProxyAskingForAPasswordCountsAsOne() {
+        // the desktop JDK's words, and Android's (its okhttp-based connection, when no authenticator answers)
+        assertTrue(DriveHttp.Https.proxyWantsPassword(new IOException("Unable to tunnel through proxy. Proxy returns \"HTTP/1.1 407 Proxy Authentication Required\"")));
+        assertTrue(DriveHttp.Https.proxyWantsPassword(new IOException("Failed to authenticate with proxy")));
+        IOException wrapped = new IOException("connect");
+        wrapped.initCause(new IOException("Failed to authenticate with proxy"));
+        assertTrue("found in the causes", DriveHttp.Https.proxyWantsPassword(wrapped));
+        // any other failure to tunnel, or a number that merely contains 407, is not one
+        assertFalse(DriveHttp.Https.proxyWantsPassword(new IOException("Unable to tunnel through proxy. Proxy returns \"HTTP/1.1 502 Bad Gateway\"")));
+        assertFalse(DriveHttp.Https.proxyWantsPassword(new IOException("Unexpected response code for CONNECT: 403")));
+        assertFalse(DriveHttp.Https.proxyWantsPassword(new IOException("read 14072 bytes")));
+        assertFalse(DriveHttp.Https.proxyWantsPassword(new IOException((String) null)));
+        assertNull(new DriveHttp.ProxyWantsPassword().getCause());
     }
 
     @Test

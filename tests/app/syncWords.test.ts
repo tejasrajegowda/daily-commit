@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { INSPECTED_NOTICE, LOST_DEVICE_STEPS, NOTE_WORDS, REMOVE_FULL_EXPLAIN, REMOVE_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_WORDS_OFF_EXPLAIN, STATUS_WORDS, SYNC_NOTICE_ID } from '../../src/app/syncWords.ts';
+import { INSPECTED_NOTICE, PROXY_PASSWORD_WORDS, LOST_DEVICE_STEPS, NOTE_WORDS, REMOVE_FULL_EXPLAIN, REMOVE_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_WORDS_OFF_EXPLAIN, STATUS_WORDS, SYNC_NOTICE_ID } from '../../src/app/syncWords.ts';
 import { alarmId } from '../../src/app/reminders.ts';
 
 // What sync says (design §6.2, §8): calm words, never a count, never alarm. D-52a: a network that inspects secure
@@ -59,4 +59,11 @@ test('the sync notice has an id no reminder can have', () => {
     for (const at of [0, 1439]) assert.notEqual(alarmId(date as never, at as never), SYNC_NOTICE_ID);
   }
   assert.ok(alarmId('2000-01-01' as never, 0 as never) > 1440);
+});
+
+test('a proxy that asks for a password has its own calm status in the agreed words (Ruling 5 Dec): never offline, never inspected', () => {
+  assert.equal(PROXY_PASSWORD_WORDS, "This network's proxy needs a password, so sync is waiting. Switch network and it syncs by itself.");
+  assert.equal(STATUS_WORDS['proxy-password'], PROXY_PASSWORD_WORDS);
+  assert.notEqual(STATUS_WORDS['proxy-password'], STATUS_WORDS.offline);
+  assert.notEqual(STATUS_WORDS['proxy-password'], STATUS_WORDS.inspected);
 });

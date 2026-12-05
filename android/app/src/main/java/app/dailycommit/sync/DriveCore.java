@@ -62,11 +62,13 @@ public final class DriveCore {
     /**
      * What the page is told when a call fails. INSPECTED: the network showed a certificate that isn't Google's (it
      * inspects secure traffic, D-52 REVISED); nothing of the request was sent, and it is not tried again.
+     * PROXY_PASSWORD: the network's proxy asked for a password, which is never given (Ruling 5 Dec 2026); likewise
+     * nothing was sent and it is not tried again. The page's name is the enum's in lower case, with a hyphen.
      */
     public enum Kind {
-        OFFLINE, AUTH, QUOTA, EXISTS, MISSING, SERVER, REFUSED, INSPECTED;
+        OFFLINE, AUTH, QUOTA, EXISTS, MISSING, SERVER, REFUSED, INSPECTED, PROXY_PASSWORD;
 
-        public String id() { return name().toLowerCase(Locale.ROOT); }
+        public String id() { return name().toLowerCase(Locale.ROOT).replace('_', '-'); }
     }
 
     public static final class Failed extends Exception {
@@ -354,7 +356,8 @@ public final class DriveCore {
      * Sends a request of the route table with the held token. A 401: the token is forgotten, a fresh one
      * asked silently, and the request sent once more; a second 401 is AUTH. A server error, 429 or a
      * rate-limit 403: up to TRIES sends with a growing pause between; then SERVER. No connection: OFFLINE. A
-     * certificate that isn't Google's: INSPECTED, at once (the network won't change between tries).
+     * certificate that isn't Google's: INSPECTED, and a proxy wanting a password: PROXY_PASSWORD, each at once (the
+     * network won't change between tries).
      */
     Response send(Request request) throws Failed {
         if (route(request) == null) throw new Failed(Kind.REFUSED);
@@ -366,6 +369,8 @@ public final class DriveCore {
                 r = http.send(request.withToken(token));
             } catch (DriveHttp.NotGoogle e) {
                 throw new Failed(Kind.INSPECTED);
+            } catch (DriveHttp.ProxyWantsPassword e) {
+                throw new Failed(Kind.PROXY_PASSWORD);
             } catch (IOException e) {
                 throw new Failed(Kind.OFFLINE);
             } catch (RuntimeException e) {

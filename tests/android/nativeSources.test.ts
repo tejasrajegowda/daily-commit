@@ -492,12 +492,21 @@ test('DriveHttp follows the system proxy at each request, through an HTTP proxy 
 
 test('a certificate that is not Google\'s ends the call as its own kind, before anything of the request is sent, and is not tried again', () => {
   const http = liveLines(read('sync/DriveHttp.java'));
-  assert.match(http, /\} catch \(IOException e\) \{\s*if \(notGoogle\(e\)\) throw new NotGoogle\(\);\s*throw e;\s*\}/);
+  assert.match(http, /\} catch \(IOException e\) \{\s*if \(notGoogle\(e\)\) throw new NotGoogle\(\);\s*if \(proxyWantsPassword\(e\)\) throw new ProxyWantsPassword\(\);\s*throw e;\s*\}/);
   const core = liveLines(read('sync/DriveCore.java'));
   const notGoogle = core.indexOf('} catch (DriveHttp.NotGoogle e) {');
   assert.ok(notGoogle > 0 && notGoogle < core.indexOf('} catch (IOException e) {', notGoogle), 'NotGoogle is caught before any IOException');
   assert.match(core.slice(notGoogle, notGoogle + 120), /throw new Failed\(Kind\.INSPECTED\);/);
-  assert.match(core, /OFFLINE, AUTH, QUOTA, EXISTS, MISSING, SERVER, REFUSED, INSPECTED;/);
+  assert.match(core, /OFFLINE, AUTH, QUOTA, EXISTS, MISSING, SERVER, REFUSED, INSPECTED, PROXY_PASSWORD;/);
+});
+
+test('a proxy that asks for a password ends the call as its own kind (Ruling 5 Dec 2026): never answered, never tried again', () => {
+  const core = liveLines(read('sync/DriveCore.java'));
+  const asked = core.indexOf('} catch (DriveHttp.ProxyWantsPassword e) {');
+  assert.ok(asked > 0 && asked < core.indexOf('} catch (IOException e) {', asked), 'caught before any IOException');
+  assert.match(core.slice(asked, asked + 130), /throw new Failed\(Kind\.PROXY_PASSWORD\);/);
+  // the page's name for it: the enum's name in lower case, with a hyphen
+  assert.match(core, /public String id\(\) \{ return name\(\)\.toLowerCase\(Locale\.ROOT\)\.replace\('_', '-'\); \}/);
 });
 
 test('the network watch hears only the default network, only while the page asks (unlocked), and changes nothing about routing', () => {
@@ -511,4 +520,10 @@ test('the network watch hears only the default network, only while the page asks
   assert.match(body, /network\.stop\(\);/);
   assert.equal([...liveLines(sync).matchAll(/notifyListeners\(/g)].length, 1);
   assert.match(liveLines(sync), /notifyListeners\("network", /);
+});
+
+test('authorize also names the scopes Google says the grant holds (0.3.0 ask A8, read by the emulator check): names only, never the token', () => {
+  const ready = methodBody(read('sync/DriveSync.java'), 'private void ready(');
+  assert.match(ready, /JSArray granted = new JSArray\(\);\s*for \(String s : result\.getGrantedScopes\(\)\) granted\.put\(s\);\s*out\.put\("granted", granted\);/);
+  assert.doesNotMatch(ready, /out\.put\("[a-z]*", token\)|getAccessToken\(\)\)/);
 });

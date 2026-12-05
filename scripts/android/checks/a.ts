@@ -353,7 +353,7 @@ export function openFoundCopy(phone: Emu, ctx: RunCtx): void {
   unlock(phone, ctx.seed.passphrase);
 }
 
-function openSettings(phone: Emu, ctx: RunCtx): void {
+export function openSettings(phone: Emu, ctx: RunCtx): void {
   ensureOpen(phone, ctx);
   if (showing(phone, words('Privacy')) && showing(phone, words('Settings'))) return;
   if (!showing(phone, words('Settings'))) phone.tap(words('Plan'), 20_000);

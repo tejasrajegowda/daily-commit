@@ -24,6 +24,7 @@ import {
   COUNTER_CONTROL, PROXY_SETTINGS, SAMPLER_SCRIPT, counterAdd, counterRead, counterStart, counterStop, judgeCounters, judgeSockets, parseCounters, parseSamples,
   proxyAddresses, proxyFrom, resolveCommand, resolvedFrom, startSampler, stopSampler, uidOf, type Expect, type Proxied, type Verdict,
 } from './sockets.ts';
+import { relayVerdict, RELAY_PORT, startRelay, type Relay, type RelayMode } from './proxyRelay.ts';
 
 export type FlowMode = 'off' | 'dry' | 'live';
 
@@ -358,6 +359,19 @@ export function keptAccount(text: string | undefined): string | undefined {
   }
 }
 
+/**
+ * What the consent step ends with, from authorize's answer once Google's screen was answered. `ready` is consent
+ * given: a success whether or not Google named the account (Task 6.1 fix: it used to exit 1 without one). A named
+ * account that the file can hold is kept for run c; without one, run c names none and Google picks. Anything other
+ * than `ready` fails. The account is never printed.
+ */
+export function consentOutcome(kind: string, account: string | null): { readonly code: 0 | 1; readonly keep?: string; readonly line: string } {
+  if (kind !== 'ready') return { code: 1, line: `consent: FAIL authorize answered ${kind}` };
+  const keep = account === null ? undefined : keptAccount(JSON.stringify({ account }));
+  if (keep !== undefined) return { code: 0, keep, line: 'consent: ready; the account Google gave is kept for run c (not shown)' };
+  return { code: 0, line: 'consent: ready; Google named no account to keep, so run c lets Google pick (the emulator holds one account)' };
+}
+
 /** What is wrong with a page flow's result: the fetch must fail and every other way out be closed; dry and live must get a token and finish every call. */
 export function flowProblems(mode: FlowMode, r: FlowResult): string[] {
   const problems: string[] = [];
@@ -473,13 +487,52 @@ const uidNow = (): number | undefined => uidOf(sh(`pm list packages -U ${APP_ID}
 
 const waysLine = (r: FlowResult) => Object.entries(r.ways).map(([k, v]) => `${k} ${v}`).join('; ') || 'none tried';
 
+/** What `sockets` was asked for: the three runs, the owner's consent step, or one proxy run through a relay (6.1). */
+export type SocketsArgs = { readonly kind: 'runs' } | { readonly kind: 'consent' } | { readonly kind: 'proxy'; readonly mode: RelayMode };
+
+export function socketsArgs(rest: readonly string[]): SocketsArgs | undefined {
+  if (rest.length === 0) return { kind: 'runs' };
+  if (rest.length === 1 && rest[0] === '--consent') return { kind: 'consent' };
+  if (rest.length === 2 && rest[0] === '--proxy' && (rest[1] === 'plain' || rest[1] === 'inspect' || rest[1] === 'password')) return { kind: 'proxy', mode: rest[1] };
+  return undefined;
+}
+
+/** The emulator reaches this PC's loopback as 10.0.2.2: its global proxy points there, at the relay's port. */
+export function proxySetCommand(port: number): string {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('port');
+  return `settings put global http_proxy 10.0.2.2:${port}`;
+}
+
+/** Clears the global proxy again (the ledger's note: `:0` is Android's "none"). */
+export const PROXY_CLEAR = 'settings put global http_proxy :0';
+
+/**
+ * What the page flow must show through an inspecting or a password-asking relay: the token came from Play services
+ * (authorize ready), and the first Drive call stopped at once with the calm kind of its own, `inspected` or
+ * `proxy-password`; never a call that went through, never `offline`. The page's own fetch still fails.
+ */
+export function proxyFlowProblems(mode: 'inspect' | 'password', r: FlowResult): string[] {
+  const problems: string[] = [];
+  const want = mode === 'inspect' ? 'inspected' : 'proxy-password';
+  if (!r.fetch.startsWith('failed')) problems.push(`the page's fetch of https://example.com ${r.fetch || 'gave nothing'}`);
+  if (r.authorize !== 'ready') {
+    problems.push(`authorize answered ${r.authorize || 'nothing'} (the owner's consent step first)`);
+    return problems;
+  }
+  if (r.ok || r.steps.some(s => s !== 'dry' && s !== 'authorize')) problems.push(`a Drive call went through the ${mode} relay (${r.steps.join(', ')})`);
+  if (r.problem !== `rejected ${want}`) problems.push(`the first Drive call ended ${r.problem || 'without a failure'}, not ${want}`);
+  return problems;
+}
+
 /** node scripts/android/checks/run.ts sockets (DC_TESTS_BUILD=1): the three runs; exit 0 only when all three pass. */
 export async function runSockets(rest: readonly string[]): Promise<number> {
-  const consent = rest.length === 1 && rest[0] === '--consent';
-  if (rest.length > 0 && !consent) {
-    console.log('usage: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts sockets [--consent]');
+  const args = socketsArgs(rest);
+  if (args === undefined) {
+    console.log('usage: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts sockets [--consent | --proxy plain|inspect|password]');
     return 2;
   }
+  const consent = args.kind === 'consent';
+  const proxyMode = args.kind === 'proxy' ? args.mode : undefined;
   if (APP_ID !== TESTS_ID) {
     console.log('the socket checks run the tests app only (its dry switch and the tests project): set DC_TESTS_BUILD=1');
     return 2;
@@ -564,6 +617,8 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
     if (all.length) failed = true;
   };
 
+  let relay: Relay | undefined;
+  let proxySet = false;
   try {
     say(`free memory before the emulator: ${(freemem() / GB).toFixed(1)} GB`);
     booted = await startEmulator();
@@ -573,6 +628,44 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
     const image = sh('getprop ro.build.type').trim();
     if (image !== 'userdebug') throw new Error(`the page is driven through devtools, which needs a userdebug image (this one: ${image || 'unknown'})`);
 
+    if (proxyMode !== undefined) {
+      // 6.1 / D-52: one run through a relay on this PC. The token is taken first with no proxy (a direct live flow),
+      // so Play services' own hosts never decide the run; then the emulator's global proxy points at the relay.
+      const before = proxyFrom(sh(PROXY_SETTINGS));
+      if (before.kind === 'fixed' && before.host === '10.0.2.2' && before.port === RELAY_PORT) sh(PROXY_CLEAR);
+      else if (before.kind !== 'none') throw new Error(`a system proxy is already set on the emulator (${before.kind}); clear it first`);
+      await launchFresh();
+      const account = keptAccount(existsSync(ACCOUNT_FILE) ? readFileSync(ACCOUNT_FILE, 'utf8') : undefined);
+      const warm = await flow('live', runId, account);
+      say(`  before the relay (no proxy): authorize ${warm.authorize || 'nothing'}; steps: ${warm.steps.join(', ') || 'none'}`);
+      const warmProblems = flowProblems('live', warm);
+      if (warm.authorize === 'auth') ownerNeeded = true;
+      if (warmProblems.length > 0) throw new Error(`the direct live flow did not pass first (${warmProblems.join('; ')})`);
+      relay = await startRelay(proxyMode, { port: RELAY_PORT });
+      sh(proxySetCommand(RELAY_PORT));
+      proxySet = true;
+      say(`  relay (${proxyMode}) listening on this PC's loopback; the emulator's global proxy points at it`);
+    }
+
+    if (proxyMode === 'inspect' || proxyMode === 'password') {
+      const mode = proxyMode;
+      const t0 = Date.now();
+      await launchFresh();
+      const account = keptAccount(existsSync(ACCOUNT_FILE) ? readFileSync(ACCOUNT_FILE, 'utf8') : undefined);
+      const r = await flow('live', runId, account);
+      say(`  through the ${mode} relay: page fetch ${r.fetch}; authorize ${r.authorize || 'nothing'}; steps: ${r.steps.join(', ') || 'none'}; ended ${r.problem || 'without a failure'}`);
+      pause(2_000);
+      const seen = relayVerdict(mode, relay?.tunnels() ?? []);
+      for (const line of seen.lines) say(`  ${line}`);
+      const all = [...proxyFlowProblems(mode, r), ...seen.problems];
+      for (const p of all) say(`  problem: ${p}`);
+      say(`${all.length ? 'FAIL' : 'PASS'} proxy ${mode} (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
+      if (all.length) failed = true;
+    }
+
+    if (proxyMode === undefined || proxyMode === 'plain') {
+
+    if (proxyMode === undefined) {
     await oneRun('a (sync off, the smoke)', () => ({ kind: 'none' }), false, async follow => {
       const problems: string[] = [];
       await smokeSteps({ releaseApk: TESTS_APK, releaseSigned: true, checkEdge: false }, (step, ok, detail) => {
@@ -595,6 +688,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       say(`  ways out: ${waysLine(r)}`);
       return flowProblems('dry', r);
     });
+    }
 
     // D-52 REVISED: with a system proxy set, DriveSync tunnels through it; its address and port are then the one other
     // peer allowed. A PAC file can't be followed here, and a setting that doesn't read fails closed.
@@ -623,10 +717,32 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       }
       return flowProblems('live', r);
     }, proxied?.port);
+    if (proxyMode === 'plain') {
+      const seen = relayVerdict('plain', relay?.tunnels() ?? []);
+      for (const line of seen.lines) say(`  ${line}`);
+      for (const p of seen.problems) say(`  problem: ${p}`);
+      if (proxied === undefined) { say('  problem: run c did not see the relay as the system proxy'); failed = true; }
+      say(`${seen.problems.length ? 'FAIL' : 'PASS'} proxy plain (the relay's side)`);
+      if (seen.problems.length) failed = true;
+    }
+    }
   } catch (err) {
     say(`FAIL setup (${err instanceof Error ? err.message : 'failed'})`);
     failed = true;
   } finally {
+    if (proxySet) {
+      // the emulator's proxy is cleared before anything else, and checked
+      try {
+        sh(PROXY_CLEAR);
+        const after = proxyFrom(sh(PROXY_SETTINGS));
+        say(after.kind === 'none' ? '  the emulator global proxy is cleared' : `FAIL the emulator's global proxy is still set (${after.kind})`);
+        if (after.kind !== 'none') failed = true;
+      } catch {
+        say('FAIL the emulator global proxy could not be cleared');
+        failed = true;
+      }
+    }
+    await relay?.close();
     if (booted) {
       try { sh(`am force-stop ${APP_ID}`); } catch { /* the emulator may already be gone */ }
       const stopped = await stopEmulator();
@@ -635,7 +751,8 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
     }
   }
   const wall = ((Date.now() - started) / 60_000).toFixed(1);
-  say(failed ? `socket checks: FAIL${ownerNeeded ? ' (owner step needed: consent on the emulator)' : ''} (${wall} min)` : `socket checks: every run PASS (${wall} min)`);
+  const what = proxyMode === undefined ? 'socket checks' : `proxy run (${proxyMode})`;
+  say(failed ? `${what}: FAIL${ownerNeeded ? ' (owner step needed: consent on the emulator)' : ''} (${wall} min)` : `${what}: ${proxyMode === undefined ? 'every run PASS' : 'PASS'} (${wall} min)`);
   return failed ? (ownerNeeded ? 3 : 1) : 0;
 }
 
@@ -728,15 +845,13 @@ async function consentStep(): Promise<number> {
     sh('am wait-for-broadcast-idle', 180_000);
     const r = await followConsent();
     if (r.action === 'fail') throw new Error(r.why);
-    const account = r.account === null ? undefined : keptAccount(JSON.stringify({ account: r.account }));
-    if (r.kind === 'ready' && account !== undefined) {
+    const outcome = consentOutcome(r.kind, r.account);
+    if (outcome.keep !== undefined) {
       mkdirSync(join('.local', 'android'), { recursive: true });
-      writeFileSync(ACCOUNT_FILE, `${JSON.stringify({ account })}\n`, { mode: 0o600 });
-      console.log('consent: ready; the account Google gave is kept for run c (not shown)');
-      code = 0;
-    } else {
-      console.log(`consent: authorize answered ${r.kind}${r.kind === 'ready' ? ', with no account to keep' : ''}`);
+      writeFileSync(ACCOUNT_FILE, `${JSON.stringify({ account: outcome.keep })}\n`, { mode: 0o600 });
     }
+    console.log(outcome.line);
+    code = outcome.code;
     if (!leaveReport(r.leftAfter)) code = 1;
   } catch (err) {
     console.log(`consent: FAIL (${err instanceof Error ? err.message : 'failed'})`);

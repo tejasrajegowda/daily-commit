@@ -328,3 +328,36 @@ test('D-52a in the app: one notification per network, in the owner\'s words, nev
   await a.sync.settled();
   assert.equal(a.watch.on, false);
 });
+
+// Ruling 5 Dec (~20:05 IST): a proxy that asks for a password (a 407 to the CONNECT) is its own calm status. Like an
+// inspecting network, nothing reaches Google on it, so automatic runs wait for another network; it is never retried in
+// a loop, and no notification is shown for it (the status alone says it).
+test('a proxy that wants a password is a Drive failure of its own with its own calm status: never offline', () => {
+  assert.equal(driveErrorOf(new DriveFailed('proxy-password')), 'proxy-password');
+  assert.equal(statusOf('proxy-password'), 'proxy-password');
+  assert.equal(statusOf('proxy-password', { updateApp: true }), 'proxy-password', 'nothing moves on this network');
+  assert.equal(statusOf('auth'), 'needs-account', 'the account still comes first');
+});
+
+test('proxy-password: not tried again by itself on that network, no inspected word told; a new network clears the wait and runs again', async () => {
+  let pushAnswer: PushResult = 'proxy-password';
+  const { t, ran, watch, inspected, handle } = stubbed({ push: async () => pushAnswer });
+  await handle.onUnlock();
+  watch.move('net-office');
+  await handle.settled();
+  assert.equal(handle.status().status, 'proxy-password');
+  assert.deepEqual(handle.status().notes, []);
+  assert.deepEqual(inspected, [], 'not an inspecting network: no inspected notification');
+  handle.onWrite();
+  t.advance(QUIET_MS);
+  await handle.settled();
+  t.advance(BACKOFF_MS[0]! - QUIET_MS - 1);
+  await handle.settled();
+  assert.deepEqual(ran, ['pull@0', 'push@0'], 'the write waits for the backoff: no loop of refused tunnels');
+  pushAnswer = 'done';
+  watch.move('net-home');
+  t.advance(NETWORK_SETTLE_MS);
+  await handle.settled();
+  assert.deepEqual(ran.slice(2), [`pull@${BACKOFF_MS[0]! - 1 + NETWORK_SETTLE_MS}`, `push@${BACKOFF_MS[0]! - 1 + NETWORK_SETTLE_MS}`], 'a new network runs at once, whatever the wait');
+  assert.equal(handle.status().status, 'in-step');
+});

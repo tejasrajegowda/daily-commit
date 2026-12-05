@@ -60,11 +60,25 @@ function must(what: string, result: Result<unknown>): void {
   throw new Error(`${what}: ${result.kind}${reason}`);
 }
 
+/** Extra invented pages, for a large first upload (Task 6.1): `bulk` pages of `bytesEach` characters each. */
+export interface SeedBulk {
+  readonly bulk: number;
+  readonly bytesEach: number;
+}
+
+/** Invented text that compresses poorly (hex of random bytes), so the pages stay large in the sync log's segments. */
+function bulkText(i: number, chars: number): string {
+  const head = `CANARY-BULK-${i} `;
+  const hex = Array.from(systemRandom(Math.ceil(Math.max(0, chars - head.length) / 2)), b => b.toString(16).padStart(2, '0')).join('');
+  return (head + hex).slice(0, Math.max(chars, head.length));
+}
+
 /**
  * An invented record in fake-indexeddb, exported. Its timezone is UTC. Its two reminders are at
  * the given minutes today. Waking at 00:00 and lights-out at 23:59 are accepted; only 23:59 is quiet.
+ * Each call makes a vault of its own. With `extra`, it also holds that many invented diary pages.
  */
-export async function seed(nowMs: number, cueMinutes: { readonly shown: number; readonly private: number }): Promise<Seed> {
+export async function seed(nowMs: number, cueMinutes: { readonly shown: number; readonly private: number }, extra?: SeedBulk): Promise<Seed> {
   const tz = 'UTC';
   const boundary = 240;
   const journeyStart = localDateOf(nowMs, tz, boundary);
@@ -91,6 +105,7 @@ export async function seed(nowMs: number, cueMinutes: { readonly shown: number; 
     must('diary', await saveEntry(core, { id: 'e-diary', body: SEED_CANARIES.diary }));
     must('not yet', await saveNotYet(core, { id: 'n-later', text: SEED_CANARIES.notYet }));
     must('day words', await saveDayWords(core, { date: journeyStart, intent: SEED_CANARIES.intent, remark: SEED_CANARIES.remark }));
+    for (let i = 0; i < (extra?.bulk ?? 0); i++) must('bulk page', await saveEntry(core, { id: `e-bulk-${i}`, body: bulkText(i, extra?.bytesEach ?? 0) }));
     const exported = await exportBackup(core, { appVersion: appVersion() });
     if (exported.kind !== 'Saved') must('export', exported);
     return {

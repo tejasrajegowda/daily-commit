@@ -11,9 +11,10 @@ export interface DriveFile { readonly id: string; readonly name: string; readonl
 
 /**
  * Why a Drive call failed: no connection, the grant is gone, Drive is full, no such file, Google's side, anything
- * else, or the network showed a certificate that isn't Google's (it inspects secure traffic: nothing was sent, D-52a).
+ * else, the network showed a certificate that isn't Google's (it inspects secure traffic: nothing was sent, D-52a), or
+ * the network's proxy asked for a password, which the app never gives (nothing was sent; Ruling 5 Dec 2026).
  */
-export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused' | 'inspected';
+export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused' | 'inspected' | 'proxy-password';
 
 export interface DriveTransport {
   /** Gets a token for the app folder. Interactive may show Google's consent screen; otherwise it never does. */
@@ -97,9 +98,9 @@ export interface DriveOptions {
   readonly onAccount?: (account: string) => void;
 }
 
-const KINDS: ReadonlySet<string> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected']);
+const KINDS: ReadonlySet<string> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected', 'proxy-password']);
 
-/** The kind a rejection carries; a code outside the seven (or none) is refused. */
+/** The kind a rejection carries; a code outside the eight (or none) is refused. */
 function kindOf(e: unknown): DriveError {
   const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
   return typeof code === 'string' && KINDS.has(code) ? (code as DriveError) : 'refused';

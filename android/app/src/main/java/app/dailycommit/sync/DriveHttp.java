@@ -38,6 +38,17 @@ public interface DriveHttp {
     }
 
     /**
+     * The network's proxy answered the tunnel with 407: it wants a password. The app never asks for or keeps proxy
+     * credentials, so none is given and nothing of the request was sent; sync waits for another network (Ruling
+     * 5 Dec 2026, its own calm status).
+     */
+    final class ProxyWantsPassword extends IOException {
+        public ProxyWantsPassword() {
+            super("proxy wants a password");
+        }
+    }
+
+    /**
      * HttpsURLConnection to the fixed host: no cookies (no process cookie handler may be set, and no
      * Cookie header goes out), no redirect followed (a 3xx comes back as it is and DriveCore refuses
      * it), nothing cached, 20 s to connect and 20 s between reads, answers at most 16 MiB. Every
@@ -48,7 +59,7 @@ public interface DriveHttp {
      * tunnelled, so the proxy relays the encrypted connection and sees the host name and the sizes, nothing inside.
      * The pins and the one-host route table are as strict through a proxy as without one. A SOCKS proxy is never
      * used, and proxy credentials are never asked for or stored (no authenticator is set, so a proxy asking for them
-     * gets none and the call fails as having no connection).
+     * gets none and the call fails as ProxyWantsPassword).
      */
     final class Https implements DriveHttp {
         static final int TIMEOUT_MS = 20_000;
@@ -96,6 +107,7 @@ public interface DriveHttp {
                 return new DriveCore.Response(code, in == null ? new byte[0] : readAll(in));
             } catch (IOException e) {
                 if (notGoogle(e)) throw new NotGoogle();
+                if (proxyWantsPassword(e)) throw new ProxyWantsPassword();
                 throw e;
             } finally {
                 c.disconnect();
@@ -122,6 +134,23 @@ public interface DriveHttp {
             Throwable t = e;
             for (int depth = 0; t != null && depth < 16; depth++, t = t.getCause()) {
                 if (t instanceof CertificateException || t instanceof CertPathValidatorException || t instanceof SSLPeerUnverifiedException) return true;
+            }
+            return false;
+        }
+
+        /**
+         * Whether a failure is the proxy refusing the tunnel with 407 (in its causes, a few deep). HttpsURLConnection
+         * gives no status for a refused CONNECT, only its words: the desktop JDK names the proxy's answer line, and
+         * Android's connection says it could not authenticate with the proxy once no authenticator answers (none is
+         * ever set). Any other refused tunnel stays a lost connection.
+         */
+        static boolean proxyWantsPassword(Throwable e) {
+            Throwable t = e;
+            for (int depth = 0; t != null && depth < 16; depth++, t = t.getCause()) {
+                String m = t.getMessage();
+                if (m == null) continue;
+                if (m.contains("Failed to authenticate with proxy")) return true;
+                if (m.contains("Unable to tunnel through proxy") && m.contains(" 407 ")) return true;
             }
             return false;
         }

@@ -7,7 +7,7 @@ import { driveTransport } from '../../src/device/index.ts';
 // The DriveSync plugin as the bridge carries it (Task 4.2's shapes), stood in by a plain object.
 // A failed call rejects with the kind as its code, as Capacitor does with call.reject(message, code).
 const rejectWith = (code: string) => Promise.reject(Object.assign(new Error(`Drive: ${code}`), { code }));
-const KINDS: readonly DriveError[] = ['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected'];
+const KINDS: readonly DriveError[] = ['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected', 'proxy-password'];
 
 interface Calls { readonly log: [string, unknown][] }
 function fakePlugin(over: Partial<DriveSyncPlugin> = {}): DriveSyncPlugin & Calls {

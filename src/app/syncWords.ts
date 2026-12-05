@@ -15,7 +15,14 @@ export const STATUS_WORDS: Readonly<Record<SyncStatus, string>> = {
   'update-app': 'Update the app to keep syncing',
   off: 'Off',
   inspected: 'Sync is waiting: this network inspects secure traffic',
+  'proxy-password': "This network's proxy needs a password, so sync is waiting. Switch network and it syncs by itself.",
 };
+
+/**
+ * A network whose proxy asks for a password (Ruling 5 Dec 2026): the app never asks for or keeps proxy credentials, so
+ * sync waits there and runs by itself on another network. The status alone says it (no notification).
+ */
+export const PROXY_PASSWORD_WORDS = STATUS_WORDS['proxy-password'];
 
 /** D-52a: the one notification, once per network, never repeated (the owner's words). */
 export const INSPECTED_NOTICE = 'Sync is waiting: this network inspects secure traffic. Switch to another network and it will sync by itself.';

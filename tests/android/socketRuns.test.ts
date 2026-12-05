@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import {
-  consentMarkOf, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, topActivity, type FlowResult,
+  consentMarkOf, consentOutcome, proxyFlowProblems, socketsArgs, PROXY_CLEAR, proxySetCommand, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, topActivity, type FlowResult,
 } from '../../scripts/android/checks/socketRuns.ts';
 
 /**
@@ -329,4 +329,50 @@ test('topActivity: the top resumed component, for the log when Google\'s screen 
   assert.equal(topActivity('  topResumedActivity=ActivityRecord{1a2b u0 com.google.android.gms/.auth.api.identity.ui.AuthorizationActivity t12}'),
     'com.google.android.gms/.auth.api.identity.ui.AuthorizationActivity');
   assert.equal(topActivity('nothing'), undefined);
+});
+
+test('consentOutcome: consent given is a success whether or not Google names the account; anything else fails (6.1 fix)', () => {
+  const kept = consentOutcome('ready', 'someone@example.com');
+  assert.equal(kept.code, 0);
+  assert.equal(kept.keep, 'someone@example.com');
+  assert.doesNotMatch(kept.line, /someone/, 'the account is never printed');
+  const unnamed = consentOutcome('ready', null);
+  assert.equal(unnamed.code, 0, 'ready with no account to keep: consent was given');
+  assert.equal(unnamed.keep, undefined);
+  assert.match(unnamed.line, /run c lets Google pick/);
+  const odd = consentOutcome('ready', 'a b');
+  assert.equal(odd.code, 0, 'an account the file cannot hold is not kept, and consent still counts');
+  assert.equal(odd.keep, undefined);
+  for (const kind of ['auth', 'offline', 'refused', 'nothing']) {
+    const r = consentOutcome(kind, null);
+    assert.equal(r.code, 1, kind);
+    assert.equal(r.keep, undefined, kind);
+    assert.match(r.line, new RegExp(`answered ${kind}`), kind);
+  }
+});
+
+test('socketsArgs: the three runs, the consent step, or one proxy run (6.1); anything else is a usage error', () => {
+  assert.deepEqual(socketsArgs([]), { kind: 'runs' });
+  assert.deepEqual(socketsArgs(['--consent']), { kind: 'consent' });
+  for (const mode of ['plain', 'inspect', 'password'] as const) assert.deepEqual(socketsArgs(['--proxy', mode]), { kind: 'proxy', mode });
+  for (const bad of [['--proxy'], ['--proxy', 'socks'], ['--consent', '--proxy', 'plain'], ['x']]) assert.equal(socketsArgs(bad), undefined, bad.join(' '));
+});
+
+test('the emulator global proxy points at the relay through the host alias, and is cleared after', () => {
+  assert.equal(proxySetCommand(18780), 'settings put global http_proxy 10.0.2.2:18780');
+  assert.throws(() => proxySetCommand(0));
+  assert.throws(() => proxySetCommand(70000));
+  assert.match(PROXY_CLEAR, /settings put global http_proxy :0/);
+});
+
+const flowOf = (over: Partial<FlowResult>): FlowResult => ({ ok: false, fetch: 'failed TypeError', authorize: 'ready', steps: ['dry', 'authorize'], problem: '', ways: {}, ...over });
+
+test('proxyFlowProblems: an inspecting relay must stop the first Drive call as inspected, a password relay as proxy-password', () => {
+  assert.deepEqual(proxyFlowProblems('inspect', flowOf({ problem: 'rejected inspected' })), []);
+  assert.deepEqual(proxyFlowProblems('password', flowOf({ problem: 'rejected proxy-password' })), []);
+  assert.ok(proxyFlowProblems('inspect', flowOf({ problem: 'rejected offline' })).some(p => /inspected/.test(p)), 'offline is not the calm inspected status');
+  assert.ok(proxyFlowProblems('password', flowOf({ problem: 'rejected offline' })).some(p => /proxy-password/.test(p)));
+  assert.ok(proxyFlowProblems('inspect', flowOf({ ok: true, problem: '', steps: ['dry', 'authorize', 'generateIds'] })).length > 0, 'a call that went through is a fail');
+  assert.ok(proxyFlowProblems('inspect', flowOf({ authorize: 'auth', steps: ['dry'] })).some(p => /authorize/.test(p)), 'no token: the owner consent step first');
+  assert.ok(proxyFlowProblems('inspect', flowOf({ fetch: 'answered 200', problem: 'rejected inspected' })).some(p => /fetch/.test(p)), 'the page own fetch must still fail');
 });

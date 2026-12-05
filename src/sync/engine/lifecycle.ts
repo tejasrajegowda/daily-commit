@@ -22,8 +22,8 @@ import { statusOf, SyncNotes, type RunEnd, type SyncNote, type SyncStatus } from
 //   session and stops with it.
 // Runs never overlap: each waits for the one before. A run that fails says a calm status and nothing else; the next
 // unlock, write or network move tries again. The automatic ones (after writes, after a move) back off after Google's
-// side failed (`server`, R4-10/11) or the network inspected secure traffic (`inspected`, D-52a: then only a new network
-// runs again at once), so no failure is ever retried in a loop; the unlock's run and the lock's push are the person's
+// side failed (`server`, R4-10/11), the network inspected secure traffic (`inspected`, D-52a) or its proxy asked for a
+// password (`proxy-password`; for both of these only a new network runs again at once), so no failure is ever retried in a loop; the unlock's run and the lock's push are the person's
 // and never held. The notes (design §6.2) are collected afresh at every unlock, each said once.
 
 /** How long writes must stop before their push (P12). */
@@ -109,6 +109,12 @@ export interface SyncHandle {
 
 const realTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: h => clearTimeout(h as ReturnType<typeof setTimeout>) };
 
+/** The ends automatic runs back off after: Google's side, and the two networks nothing reaches Google through. */
+type Waited = 'server' | 'inspected' | 'proxy-password';
+
+/** The ends a new network clears at once: they belong to the network, not to Google. */
+const NETWORK_ENDS: ReadonlySet<string> = new Set<Waited>(['inspected', 'proxy-password']);
+
 interface Session {
   ctx: RunContext;
   readonly controller: AbortController;
@@ -125,7 +131,7 @@ interface Session {
   /** how the last finished run ended */
   lastEnd?: RunEnd | undefined;
   /** automatic runs wait until `until` after `tries` failures of `kind` in a row */
-  backoff?: { readonly kind: 'server' | 'inspected'; readonly tries: number; readonly until: number } | undefined;
+  backoff?: { readonly kind: Waited; readonly tries: number; readonly until: number } | undefined;
 }
 
 export function startSync(deps: LifecycleDeps): SyncHandle {
@@ -205,7 +211,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
    */
   function settle(s: Session, end: RunEnd): void {
     s.lastEnd = end;
-    if (end === 'server' || end === 'inspected') {
+    if (end === 'server' || end === 'inspected' || end === 'proxy-password') {
       const tries = s.backoff?.kind === end ? s.backoff.tries + 1 : 1;
       s.backoff = { kind: end, tries, until: now() + backoffMs(tries) };
     } else if (end === 'done') {
@@ -336,8 +342,8 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       }
       return;
     }
-    // another network may not inspect: its run goes at once; Google's own pacing (server) still holds
-    if (s.backoff?.kind === 'inspected') s.backoff = undefined;
+    // another network may not inspect or want a password: its run goes at once; Google's own pacing (server) still holds
+    if (s.backoff !== undefined && NETWORK_ENDS.has(s.backoff.kind)) s.backoff = undefined;
     autoRun(s, NETWORK_SETTLE_MS, true);
   }
 

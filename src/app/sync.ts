@@ -10,7 +10,7 @@ import { verifyCert, type Certificate } from '../sync/keys/cert.ts';
 import { openDeviceKeys } from '../sync/keys/deviceKeys.ts';
 import { addReceivedSyncKey, openSyncKeys, syncIsOn, type SyncKeys } from '../sync/keys/syncKeys.ts';
 import { startSync, type RunContext, type SyncView, type Timers } from '../sync/engine/lifecycle.ts';
-import { lockGated, type DriveTransport } from '../sync/engine/transport.ts';
+import { driveErrorOf, lockGated, type DriveError, type DriveTransport } from '../sync/engine/transport.ts';
 import { isRemoved } from '../sync/format/removed.ts';
 import { blobOf, publishOwn, sealingFor, turnOn as turnOnWith, type OwnCtx, type TurnOnDeps, type TurnOnResult } from '../sync/engine/turnOn.ts';
 import { finishOwed, recover, rewriteWiped, settleOwed, tidy, type KeepCtx } from '../sync/engine/recover.ts';
@@ -95,6 +95,12 @@ export interface AppSync {
   approval(door: MasterDoor): Promise<Approver | undefined>;
   /** Removes another device (design §3.5); this device must be a full one with sync on and unlocked. */
   remove(target: string): Promise<RemoveResult | { readonly kind: 'Off' }>;
+  /**
+   * Runs `job` with the way to Drive as one job between runs (never beside a run), authorized without a screen and
+   * closed by the next lock: 'Off' while sync isn't on here or the record is locked, a Drive failure as its kind.
+   * The tests panel's Drive actions use it (count, delete); nothing in the release app calls it.
+   */
+  withDrive<T>(job: (drive: DriveTransport, signal: AbortSignal) => Promise<T>): Promise<T | 'Off' | DriveError>;
 }
 
 /**
@@ -363,6 +369,24 @@ export function appSync(deps: AppSyncDeps): AppSync {
       });
       changed();
       return r;
+    },
+    async withDrive(job) {
+      if (held === undefined || !core.session) return 'Off';
+      return handle.exclusive(async signal => {
+        const ctx = await context();
+        if (ctx === undefined || signal.aborted) return 'Off' as const;
+        const gated = lockGated(ctx.drive, signal);
+        try {
+          const auth = await gated.authorize(false);
+          if (auth !== 'ready') return auth;
+          return await job(gated, signal);
+        } catch (e) {
+          if (signal.aborted) return 'Off' as const;   // the record locked under the job: nothing more reached Drive
+          const kind = driveErrorOf(e);
+          if (kind !== undefined) return kind;
+          throw e;
+        }
+      });
     },
   };
   // every way of locking the record (a restore, a failed unlock) locks sync with it, at once (R5-1)

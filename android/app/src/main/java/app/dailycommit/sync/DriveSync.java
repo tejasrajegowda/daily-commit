@@ -337,6 +337,11 @@ public class DriveSync extends Plugin {
         GoogleSignInAccount account = result.toGoogleSignInAccount();
         JSObject out = kind("ready");
         out.put("account", account == null || account.getEmail() == null ? JSObject.NULL : account.getEmail());
+        // the scopes Google says this grant holds (names only): the emulator check reads them to see that only
+        // drive.appdata came with the token and no earlier grant rode along (0.3.0 ask A8); the app ignores them
+        JSArray granted = new JSArray();
+        for (String s : result.getGrantedScopes()) granted.put(s);
+        out.put("granted", granted);
         call.resolve(out);
     }
 

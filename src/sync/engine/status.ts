@@ -8,9 +8,10 @@ import type { DriveError } from './transport.ts';
 
 /**
  * The status line: in step, catching up, offline, needs the Google account again, Drive full, update the app, off, or
- * waiting because this network inspects secure traffic (D-52a: it syncs by itself on another network).
+ * waiting because this network inspects secure traffic (D-52a: it syncs by itself on another network), or waiting
+ * because this network's proxy asks for a password, which the app never gives (it syncs by itself on another network).
  */
-export type SyncStatus = 'in-step' | 'catching-up' | 'offline' | 'needs-account' | 'quota-full' | 'update-app' | 'off' | 'inspected';
+export type SyncStatus = 'in-step' | 'catching-up' | 'offline' | 'needs-account' | 'quota-full' | 'update-app' | 'off' | 'inspected' | 'proxy-password';
 
 /** A calm note, said once. None carries a count. */
 export type SyncNote =
@@ -69,7 +70,8 @@ export type RunEnd = 'done' | 'stopped' | DriveError;
 
 /**
  * The status after a run. Needing the account and a full Drive come first (nothing moves until the person acts); then
- * a network that inspects secure traffic (nothing reaches Google on it, D-52a); then a device running a newer app
+ * a network that inspects secure traffic (nothing reaches Google on it, D-52a), or whose proxy wants a password (the
+ * same: nothing goes through it); then a device running a newer app
  * (another device's lines stopped here until this app is updated, §5.5 step 5); then offline; anything else unfinished
  * (Google's side, a lock, a file not there yet, a device waited for) is catching up.
  */
@@ -77,6 +79,7 @@ export function statusOf(end: RunEnd, seen: { readonly updateApp?: boolean; read
   if (end === 'auth') return 'needs-account';
   if (end === 'quota') return 'quota-full';
   if (end === 'inspected') return 'inspected';
+  if (end === 'proxy-password') return 'proxy-password';
   if (seen.updateApp === true) return 'update-app';
   if (end === 'offline') return 'offline';
   if (end !== 'done' || seen.behind === true) return 'catching-up';

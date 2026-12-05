@@ -1,0 +1,90 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { lockMachine } from '../../src/app/lockMachine.ts';
+import { appSync, type AppSync } from '../../src/app/sync.ts';
+import { countDriveFiles, deleteDriveFiles } from '../../src/settings/syncTestsActions.ts';
+import type { Secret } from '../../src/vault/cipher.ts';
+import { systemRandom } from '../../src/vault/random.ts';
+import { memoryFiles } from '../record/memoryFiles.ts';
+import { fakePlugin } from '../vault/fakePlugin.ts';
+import { PASSPHRASE, realRecord } from '../app/realRecord.ts';
+import { FakeDrive } from '../sync/fakeDrive.ts';
+
+// Task 6.1: the tests panel's Drive actions. "Count my Drive files" and "Delete my Drive files" run through the app's
+// sync as one job between runs (never beside a run), over the way to Drive the next lock closes; while locked, or with
+// sync off, they touch nothing. After a delete, the next unlock puts this device's files up again (a lost folder,
+// recover.ts) and ends in step. Counts only. Invented data only.
+
+const PASS: Secret = { method: 'passphrase', text: PASSPHRASE };
+
+async function app() {
+  const r = await realRecord();
+  const m = memoryFiles();
+  const f = fakePlugin();
+  const drive = new FakeDrive();
+  const sync: AppSync = appSync({ core: r.core, random: systemRandom, drive: async () => drive });
+  let endBudget: () => void = () => {};
+  const machine = lockMachine({
+    core: r.core, plugin: f.plugin, answerMs: 60_000,
+    close: { files: m.files, sleep: () => new Promise<void>(res => { endBudget = res; }), appVersion: '0.2.0-test' },
+    sync,
+  });
+  return {
+    ...r, drive, sync, machine,
+    async lock() {
+      const leaving = machine.leave();
+      endBudget();
+      await leaving;
+      await sync.settled();
+    },
+    async unlock() {
+      await machine.resume();
+      assert.deepEqual(await machine.unlock(PASS), { kind: 'Open' });
+      await sync.settled();
+    },
+  };
+}
+
+test('with sync off the Drive actions answer Off and make no way to Drive at all', async () => {
+  const a = await app();
+  assert.equal(await countDriveFiles(a.sync), 'Off');
+  assert.equal(await deleteDriveFiles(a.sync), 'Off');
+  assert.deepEqual(a.drive.calls, []);
+});
+
+test('count, then delete every file of the app folder; the next unlock puts them back and ends in step', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  assert.equal(a.sync.view().status, 'in-step');
+  const before = await countDriveFiles(a.sync);
+  assert.equal(typeof before, 'number');
+  assert.ok((before as number) >= 3, 'the log, the manifest, the certificate and the vault file');
+  assert.equal(before, a.drive.files().size);
+  assert.equal(await deleteDriveFiles(a.sync), before);
+  assert.equal(a.drive.files().size, 0);
+  assert.equal(await countDriveFiles(a.sync), 0);
+  await a.lock();
+  await a.unlock();
+  assert.equal(a.sync.view().status, 'in-step');
+  assert.ok(a.drive.files().size >= (before as number), 'every file of this device is up again');
+});
+
+test('while locked the Drive actions answer Off and nothing reaches Drive', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  await a.lock();
+  const calls = a.drive.calls.length;
+  assert.equal(await countDriveFiles(a.sync), 'Off');
+  assert.equal(await deleteDriveFiles(a.sync), 'Off');
+  assert.equal(a.drive.calls.length, calls);
+});
+
+test('a Drive failure is answered as its calm kind, never thrown', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  a.drive.fail({ call: 'list', kind: 'offline' });
+  assert.equal(await countDriveFiles(a.sync), 'offline');
+});

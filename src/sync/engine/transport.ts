@@ -8,9 +8,10 @@ export interface DriveFile { readonly id: string; readonly name: string; readonl
 
 /**
  * Why a Drive call failed: no connection, the grant is gone, Drive is full, no such file, Google's side, anything
- * else, or the network showed a certificate that isn't Google's (it inspects secure traffic: nothing was sent, D-52a).
+ * else, the network showed a certificate that isn't Google's (it inspects secure traffic: nothing was sent, D-52a), or
+ * the network's proxy asked for a password, which the app never gives (nothing was sent; Ruling 5 Dec 2026).
  */
-export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused' | 'inspected';
+export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused' | 'inspected' | 'proxy-password';
 
 export interface DriveTransport {
   /** Gets a token for the app folder. Interactive may show Google's consent screen; otherwise it never does. */
@@ -29,7 +30,7 @@ export interface DriveTransport {
   forget(): Promise<void>;
 }
 
-const KINDS: ReadonlySet<unknown> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected']);
+const KINDS: ReadonlySet<unknown> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected', 'proxy-password']);
 
 /** The kind a Drive failure carries (an adapter's DriveFailed), or undefined for anything else, which is no Drive answer. */
 export function driveErrorOf(e: unknown): DriveError | undefined {

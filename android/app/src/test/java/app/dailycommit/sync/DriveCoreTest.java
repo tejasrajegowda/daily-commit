@@ -427,6 +427,16 @@ public class DriveCoreTest {
     }
 
     @Test
+    public void aProxyThatWantsAPasswordIsItsOwnKindAndIsNotRetried() {
+        // Ruling 5 Dec 2026: the proxy answered the CONNECT with 407; no credentials are given, nothing reached Google
+        http.fail(new DriveHttp.ProxyWantsPassword());
+        assertEquals(DriveCore.Kind.PROXY_PASSWORD, kindOf(() -> drive.read(ID)));
+        assertEquals(1, http.sent.size());
+        assertTrue(pause.slept.isEmpty());
+        assertTrue("the token is kept: Google never saw it", tokens.cleared.isEmpty());
+    }
+
+    @Test
     public void aRedirectOrAnythingUnexpectedIsRefused() {
         for (int code : new int[] { 301, 302, 307, 308, 400, 409, 410, 412 }) {
             http.sent.clear();
@@ -451,6 +461,7 @@ public class DriveCoreTest {
         expected.put(DriveCore.Kind.SERVER, "server");
         expected.put(DriveCore.Kind.REFUSED, "refused");
         expected.put(DriveCore.Kind.INSPECTED, "inspected");
+        expected.put(DriveCore.Kind.PROXY_PASSWORD, "proxy-password");
         assertEquals(expected, ids);
     }
 
