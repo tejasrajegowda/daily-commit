@@ -1,8 +1,9 @@
 import { openRecord, type RecordCore } from '../record/core.ts';
 import type { StorageDeps } from '../record/db.ts';
 import { writePersisted } from '../record/ops/device.ts';
+import { readSync, writeSync } from '../record/ops/sync.ts';
 import { openStorage } from '../record/upgrade.ts';
-import { devicePort } from '../device/index.ts';
+import { devicePort, driveTransport } from '../device/index.ts';
 import { systemRandom, type Random } from '../vault/random.ts';
 import { minuteClock } from './clock.ts';
 import type { AppDeps, DevicePort } from './context.ts';
@@ -10,6 +11,7 @@ import { lockMachine } from './lockMachine.ts';
 import { lockActions } from './lockNotes.ts';
 import { PHONE_ANSWER_MS } from './phoneAnswer.ts';
 import { recordStore } from './store.ts';
+import { appSync, type AppSync } from './sync.ts';
 
 // Builds what the app runs on: the phone's port inside the Android app, the browser's elsewhere.
 // Storage is opened through openStorage, so a record saved by a newer app is refused before
@@ -48,8 +50,23 @@ export function openingView(made: Composed | undefined): 'ready' | 'too-old' | '
  */
 export function assemble(core: RecordCore, device: DevicePort, random: Random = systemRandom, appVersion = APP_VERSION, answerMs = PHONE_ANSWER_MS): AppDeps {
   const sleep = device.sleep ?? ((ms: number) => new Promise<void>(done => setTimeout(done, ms)));
-  const machine = lockMachine({ core, plugin: device.plugin, close: { files: device.files, sleep, appVersion }, answerMs });
-  return { core, machine, lock: lockActions(machine, device.timing), store: recordStore(core), clock: minuteClock(core.now), device, random, appVersion };
+  let sync: AppSync | undefined;
+  const store = recordStore(core, () => sync?.wrote());
+  sync = appSync({ core, random, drive: () => googleDrive(core), onChange: () => store.changed() });
+  const machine = lockMachine({ core, plugin: device.plugin, close: { files: device.files, sleep, appVersion }, answerMs, sync });
+  return { core, machine, lock: lockActions(machine, device.timing), store, clock: minuteClock(core.now), device, random, appVersion, sync };
+}
+
+/**
+ * The way to Google Drive, made only when sync is on here: inside the Android app the DriveSync plugin, elsewhere none.
+ * The account Google gave with the grant is kept on this device only, so later asks name it and no chooser appears.
+ */
+async function googleDrive(core: RecordCore) {
+  const account = await readSync(core.db, 'account').catch(() => undefined);
+  return driveTransport(undefined, {
+    account: typeof account === 'string' ? account : null,
+    onAccount: a => { void writeSync(core.db, 'account', a).catch(() => {}); },
+  });
 }
 
 /** Opens storage for this device, asks it to keep the storage safe, and assembles the app. */

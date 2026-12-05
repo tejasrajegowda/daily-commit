@@ -40,9 +40,15 @@ export interface CloseDeps extends BackupOptions {
  * snapshot is abandoned, and the next lock tries again); every key is dropped; then, in one turn of
  * the write queue and only if no restore came between, the month files that were sealed are written
  * and the cursor moved past them, and the snapshot is written if every month file was. The screen
- * has blanked itself already. The app locks through this.
+ * has blanked itself already. A device without the words only drops its keys: it makes no backup. The app locks
+ * through this.
  */
 export async function closeSession(core: RecordCore, deps: CloseDeps): Promise<SnapshotOutcome> {
+  // a device without the words holds no master key and no backup key: it makes no backup at lock (design §3.3, §6.1)
+  if (core.session?.wordsOff === true) {
+    await core.lock();
+    return 'unchanged';
+  }
   const months = monthWork();
   const held = await core.lock(session => sealInTime(core, session, deps, months));
   const sealed = [...months.sealed];                    // what finished in time; a seal still running after it goes nowhere

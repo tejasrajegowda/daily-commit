@@ -15,12 +15,15 @@ import type { LockMachine } from './lockMachine.ts';
 import type { HandOffNoteKind } from './handOffWords.ts';
 import type { LockActions } from './lockNotes.ts';
 import type { RecordStore } from './store.ts';
+import type { AppSync } from './sync.ts';
 
 // What the screens get from the app: the record, the lock, the store, the clock and the device,
 // through React context. A feature imports app/ only through this file, and never vault/; the
 // types a screen needs from below are re-exported here.
 
 export type { DeviceMode } from '../vault/plugin.ts';
+export type { AppSync } from './sync.ts';
+export type { SyncView } from '../sync/engine/lifecycle.ts';
 export type { Secret } from '../vault/cipher.ts';
 export type { LockNote, UnlockHow } from './lockNotes.ts';
 export { NOTE_WORDS } from './lockNotes.ts';
@@ -122,6 +125,8 @@ export interface AppDeps {
   readonly device: DevicePort;
   readonly random: Random;
   readonly appVersion: string;
+  /** sync (app/sync.ts): runs only while unlocked, and only once turned on; absent in the screen harness */
+  readonly sync?: AppSync;
 }
 
 export type ScreenId = 'today' | 'look' | 'habit' | 'week' | 'month' | 'diary' | 'notyet' | 'plan' | 'settings' | 'support'

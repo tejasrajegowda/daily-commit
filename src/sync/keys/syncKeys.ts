@@ -110,25 +110,33 @@ export function sealingVersion(keys: Pick<SyncKeys, 's' | 'current'>): { readonl
 export async function enableSync(rows: VaultRowsIn, auth: Secret, deviceId: string, random: Random, now: number): Promise<Result<StoredVault> | Unopened> {
   if (syncIsOn(rows.vault) || rows.vault.sync_origin !== undefined) return { kind: 'Invalid', reason: 'sync is already on' };
   if (deviceId === '') return { kind: 'Invalid', reason: 'no device id' };
-  const done = await withRawMasterKey(rows, auth, async raw => {
-    const { master } = await importMaster(raw);
-    const { kid } = rows.vault;
-    const sId = newId(random), vId = newId(random);
-    const s: StoredSyncKey = { id: sId, wrap: await wrapSyncKey(master, kid, sId, random(KEY_BYTES), random), made_at: now };
-    const vk = await crypto.subtle.generateKey(VK_ALG, true, ['sign', 'verify']);
-    const { x, y } = await crypto.subtle.exportKey('jwk', vk.publicKey);
-    const v: StoredSigningKey = { id: vId, wrap: await wrapSigningKey(master, kid, vId, vk.privateKey, random), pub: { kty: 'EC', crv: 'P-256', x, y } };
-    const next: StoredVault = {
-      ...rows.vault,
-      generation: rows.vault.generation + 1,
-      keys: { ...rows.vault.keys, s: [s], v },
-      sync_origin: deviceId,
-      updated_at: now,
-    };
-    await openSyncKeys(master, next);
-    return next;
-  });
+  const done = await withRawMasterKey(rows, auth, async raw => syncRowUnder((await importMaster(raw)).master, rows.vault, deviceId, random, now));
   return done.kind === 'Done' ? { kind: 'Saved', value: done.value } : done;
+}
+
+/**
+ * enableSync's row, made under M's AES import already held (turning sync on opens M once for the row, the device keys
+ * and the certificate, plan Task 5.3): the first S and VK wrapped under M, this device named the origin, one
+ * generation on, opened back before it is returned. Rejects if sync is already on for the row.
+ */
+export async function syncRowUnder(master: CryptoKey, vault: StoredVault, deviceId: string, random: Random, now: number): Promise<StoredVault> {
+  if (syncIsOn(vault) || vault.sync_origin !== undefined) throw new Error('sync is already on');
+  if (deviceId === '') throw new TypeError('no device id');
+  const { kid } = vault;
+  const sId = newId(random), vId = newId(random);
+  const s: StoredSyncKey = { id: sId, wrap: await wrapSyncKey(master, kid, sId, random(KEY_BYTES), random), made_at: now };
+  const vk = await crypto.subtle.generateKey(VK_ALG, true, ['sign', 'verify']);
+  const { x, y } = await crypto.subtle.exportKey('jwk', vk.publicKey);
+  const v: StoredSigningKey = { id: vId, wrap: await wrapSigningKey(master, kid, vId, vk.privateKey, random), pub: { kty: 'EC', crv: 'P-256', x, y } };
+  const next: StoredVault = {
+    ...vault,
+    generation: vault.generation + 1,
+    keys: { ...vault.keys, s: [s], v },
+    sync_origin: deviceId,
+    updated_at: now,
+  };
+  await openSyncKeys(master, next);
+  return next;
 }
 
 /**

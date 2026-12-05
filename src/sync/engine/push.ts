@@ -130,7 +130,8 @@ async function run(ctx: EngineCtx): Promise<PushResult> {
     // round again: lines written meanwhile go in the same push, and lines whose plan was dropped are planned afresh
   }
 
-  if (state.listed || (state.entries.length === 0 && state.seq === 0)) return sent ? 'done' : 'nothing';
+  // an empty log and no manifest yet: nothing to name, unless turning sync on asks for the first manifest anyway
+  if (state.listed || (state.entries.length === 0 && state.seq === 0 && ctx.announce !== true)) return sent ? 'done' : 'nothing';
   let manifestId = state.manifestId;
   if (manifestId === undefined) {
     const [id] = await drive.generateIds(1);

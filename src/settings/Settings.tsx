@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { displayOf, exportCopy, fingerprintOff, keptOf, lastCopyAt, modesNow, readNotifAsked, resultWords, saveDisplay, spaceUsed, useApp, useModel, useNav, type DeviceInfo, type DeviceMode, type Display, type ExportOutcome } from '../app/context.ts';
 import { setSetting } from '../record/ops/settings.ts';
 import { applyDisplay } from '../ui/display.ts';
@@ -9,6 +9,14 @@ import { CATEGORIES, checkinLines, dayLines, isSamsung, notVerifiedPath, notVeri
 
 // Settings: every group stacked on a phone, a category list beside one panel on a laptop. Support
 // is a screen of its own, reached from here, always in the same place.
+
+// Ruling P10: the tests-only sync panel exists only in the tests app's bundle. Vite replaces __DC_TESTS__ with false
+// in every release, so the branch and the panel's module are dropped from it (the release check looks for its mark);
+// where nothing replaces it (Node's tests, the screen harness) it is undefined, read as false.
+declare const __DC_TESTS__: boolean | undefined;
+const TESTS_BUILD = typeof __DC_TESTS__ === 'boolean' && __DC_TESTS__;
+const SyncTestsPanel = TESTS_BUILD ? lazy(() => import('./SyncTests.tsx')) : undefined;
+const testsPanel = () => (SyncTestsPanel ? <Suspense fallback={null}><SyncTestsPanel /></Suspense> : null);
 
 function Row({ line, end, onClick, a, x }: { readonly line: Line; readonly end?: ReactNode; readonly onClick?: () => void; readonly a?: string; readonly x?: string }) {
   const inner = <><span><span className="nm">{line.nm}</span><span className="sub">{line.sub}</span></span>{end}</>;
@@ -234,6 +242,7 @@ export function Settings() {
             {CATEGORIES.map(([k, label]) => <div key={k} className="set-grp" data-cat={k}><span className="eb">{label}</span>{panels[k]()}</div>)}
           </div>
           {note && <div style={{ marginTop: 16 }}><SaveNote {...note} /></div>}
+          {testsPanel()}
         </main>
       </div>
     );
@@ -251,6 +260,7 @@ export function Settings() {
         <p className="eb" style={{ margin: '0 4px 12px' }}>{CATEGORIES.find(c => c[0] === cat)?.[1]}</p>
         {panels[cat]()}
         {note && <div style={{ marginTop: 16 }}><SaveNote {...note} /></div>}
+        {testsPanel()}
       </main>
     </div>
   );

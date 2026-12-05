@@ -1,13 +1,14 @@
 import type { ManifestEntry } from '../../sync/format/manifest.ts';
 import type { HeldWraps } from '../../sync/format/vaultFile.ts';
 import { isHlc, type Hlc } from '../../sync/merge/hlc.ts';
+import type { Envelope } from '../../vault/cipher.ts';
 import type { StoredVault, StoredWrap } from '../../vault/stored.ts';
 import { isFileNumber, isNameId, vaultTag } from '../../sync/format/names.ts';
 import { isRemovedEntry, mergeRemoved, type OriginLine, type RemovedEntry } from '../../sync/format/removed.ts';
 import type { SegmentKind } from '../../sync/format/segment.ts';
 import { LineError, stampOf } from '../../sync/merge/lineV2.ts';
 import type { ApplyOptions, ApplyOutcome } from '../apply.ts';
-import { openLine } from '../changes.ts';
+import { LOG_BASELINE, openLine, runBaseline } from '../changes.ts';
 import type { Put, RecordCore } from '../core.ts';
 import type { RecordDb } from '../db.ts';
 import { invalid, type Result } from '../results.ts';
@@ -297,6 +298,11 @@ export interface SyncStoreImpl {
    * copy of this vault's master key.
    */
   keepCopies(next: { readonly wraps: readonly StoredWrap[]; readonly at: Hlc | undefined; readonly generation: number }, from: number): Promise<Result<void>>;
+  /** what turning sync on made here (name id, sealed device keys, certificate); undefined while sync is off here */
+  setup(): Promise<SyncSetup | undefined>;
+  /** how far publishing this device's certificate or vault file went */
+  published(kind: PublishedKind): Promise<Published | undefined>;
+  keepPublished(kind: PublishedKind, p: Published): Promise<void>;
 }
 
 const NAME_ID = 'name_id';
@@ -460,5 +466,211 @@ export function syncStore(core: RecordCore): SyncStoreImpl {
         };
       },
     }),
+    setup: () => readSetup(db),
+    published: kind => readPublished(db, kind),
+    keepPublished: (kind, p) => keepPublished(db, kind, p),
   };
+}
+
+// ---- turning sync on, and what this device publishes (design §3.6, §4.2, §6.3; plan Task 5.3) ----
+// Turning sync on keeps, in one write: the vault row holding S and VK (its generation moved on by one, refused if the
+// row changed meanwhile), this device's name id, its device keys sealed under M (`sync_devkeys`), its VK-signed
+// certificate (`sync_cert`), and when its copies of M last changed (`sync_held_at`, a fresh tick of the order clock,
+// ledger 3.4 note (b): an unset reading would adopt any vault file of this vault). Then, as each goes up, what it has
+// published: its certificate file and its vault file, each under the Drive id kept before its create, so a turn-on or
+// a republish cut off anywhere resumes under the same id and never leaves a second copy. None of it is exported or in
+// a backup; a restore clears it all with every other sync row.
+
+/** A signed body kept as text (base64url): the certificate VK signed for this device, exactly as signed. */
+export interface KeptBlob {
+  readonly body: string;
+  readonly sig: string;
+}
+
+/** What turning sync on made on this device: its name id, its device keys sealed under M, its certificate. */
+export interface SyncSetup {
+  readonly nameId: string;
+  readonly devkeys: Envelope;
+  readonly cert: KeptBlob;
+}
+
+/** A file this device publishes, by Drive id: `done` once created (or updated) and its answer heard. */
+export interface Published {
+  readonly id: string;
+  readonly done: boolean;
+  /** the certificate file: the serial it carries */
+  readonly serial?: number;
+  /** the vault file: the row's generation, and when the copies of M it carries last changed */
+  readonly generation?: number;
+  readonly at?: readonly [number, number];
+  /** the vault file it replaces: the new one is created first, then the old one deleted (R2-17) */
+  readonly old?: string;
+}
+
+/** The files a device publishes beside its segments and manifest. */
+export type PublishedKind = 'cert' | 'vault';
+
+const DEVKEYS = 'devkeys';
+const CERT = 'cert';
+const PUBLISHED: Readonly<Record<PublishedKind, string>> = { cert: 'cert_file', vault: 'vault_file' };
+const B64 = /^[A-Za-z0-9_-]+$/;
+
+const isEnvelopeValue = (v: unknown): v is Envelope => isObj(v) && Object.keys(v).length === 4 && typeof v.v === 'number'
+  && typeof v.k === 'string' && typeof v.iv === 'string' && typeof v.ct === 'string';
+const isBlob = (v: unknown): v is KeptBlob => isObj(v) && Object.keys(v).length === 2 && typeof v.body === 'string'
+  && B64.test(v.body) && typeof v.sig === 'string' && B64.test(v.sig);
+
+function isPublished(v: unknown): v is Published {
+  if (!isObj(v) || !isFileId(v.id) || typeof v.done !== 'boolean') return false;
+  if (!Object.keys(v).every(k => ['id', 'done', 'serial', 'generation', 'at', 'old'].includes(k))) return false;
+  if (v.serial !== undefined && !(Number.isSafeInteger(v.serial) && (v.serial as number) >= 1)) return false;
+  if (v.generation !== undefined && !(Number.isSafeInteger(v.generation) && (v.generation as number) >= 1)) return false;
+  if (v.at !== undefined && !(Array.isArray(v.at) && v.at.length === 2 && isHlc({ t: v.at[0], c: v.at[1] }))) return false;
+  return v.old === undefined || isFileId(v.old);
+}
+
+/** A sync row holding JSON, read and checked; undefined when there is none; throws when it won't read. */
+async function readJson<T>(db: RecordDb, name: string, check: (v: unknown) => v is T): Promise<T | undefined> {
+  const text = await readSync(db, name);
+  if (text === undefined) return undefined;
+  let v: unknown;
+  try {
+    v = typeof text === 'string' ? JSON.parse(text) : undefined;
+  } catch {
+    v = undefined;
+  }
+  if (!check(v)) throw new Error(`the sync row ${name} kept on this device won't read`);
+  return v;
+}
+
+/** What turning sync on made here, or undefined while it hasn't (sync off on this device). Throws when a row won't read. */
+export async function readSetup(db: RecordDb): Promise<SyncSetup | undefined> {
+  const nameId = await readSync(db, NAME_ID);
+  if (nameId === undefined) return undefined;
+  if (!isNameId(nameId)) throw new Error('the sync name id kept on this device won\'t read');
+  const [devkeys, cert] = await Promise.all([readJson(db, DEVKEYS, isEnvelopeValue), readJson(db, CERT, isBlob)]);
+  if (devkeys === undefined || cert === undefined) return undefined;
+  return { nameId, devkeys, cert };
+}
+
+/** The file of this kind this device publishes, as far as it went; undefined when it never started. */
+export function readPublished(db: RecordDb, kind: PublishedKind): Promise<Published | undefined> {
+  return readJson(db, PUBLISHED[kind], isPublished);
+}
+
+/** Keeps how far publishing a file went (bound to the vault stored now). */
+export async function keepPublished(db: RecordDb, kind: PublishedKind, p: Published): Promise<void> {
+  if (!isPublished(p)) throw new TypeError('not a published file');
+  await writeSync(db, PUBLISHED[kind], JSON.stringify(p));
+}
+
+/**
+ * The device the vault's version-1 lines carry (the vault's origin, `sync_origin`: the only device whose version-1
+ * lines other devices accept), or this device's own id when the log holds none (a vault made by 0.2.0). After a
+ * restore the device id is new while the old lines keep the old one, so the lines decide, never `device_id` (ledger
+ * notes 113, 147). Opens lines in storing order up to the first version-1 line; needs the record open.
+ */
+export async function vaultOrigin(core: RecordCore): Promise<string> {
+  const session = core.session;
+  if (!session) throw new Error('the record is locked');
+  for (const stored of await core.db.changes.orderBy('seq').toArray()) {
+    const { seq: _seq, ...row } = stored;
+    let line;
+    try {
+      line = await openLine(session.cipher, row);
+    } catch {
+      continue;
+    }
+    if (line.v === 1) return line.device;
+  }
+  return session.deviceId;
+}
+
+/** What turning sync on keeps, in one write. */
+export interface TurnOnRows {
+  /** the vault row holding S and VK: one generation on from `from` when they were made now, else the row as it is */
+  readonly vault: StoredVault;
+  /** the generation the row had when the keys were opened: refused if it moved meanwhile */
+  readonly from: number;
+  readonly nameId: string;
+  readonly devkeys: Envelope;
+  readonly cert: KeptBlob;
+}
+
+/**
+ * Keeps sync turned on, in one write: the vault row, the name id, the sealed device keys, the certificate, and when the
+ * copies of M last changed (a fresh tick of the order clock, returned). Refused when the vault row is no longer at
+ * generation `from`, for a row that isn't this vault's next one or holds no sync keys, and when sync is already on here.
+ */
+export function keepTurnOn(core: RecordCore, next: TurnOnRows): Promise<Result<Hlc>> {
+  const db = core.db;
+  return core.write({
+    tables: ['vault', 'device'],
+    async prepare(_session, stamp, clock) {
+      const vault = await db.vault.get('main');
+      if (!vault) return invalid('no vault');
+      if (vault.generation !== next.from) return invalid('the vault changed meanwhile');
+      const made = vault.keys.s === undefined;
+      if (next.vault.vault_id !== vault.vault_id || next.vault.kid !== vault.kid || next.vault.generation !== next.from + (made ? 1 : 0)) {
+        return invalid('not this vault\'s next row');
+      }
+      if (next.vault.keys.s === undefined || next.vault.keys.v === undefined) return invalid('a row without sync keys');
+      if ((await readSync(db, NAME_ID)) !== undefined) return invalid('sync is already on here');
+      if (!isNameId(next.nameId) || !isEnvelopeValue(next.devkeys) || !isBlob(next.cert)) return invalid('not what turning sync on makes');
+      const at = clock.next();
+      const id = vault.vault_id;
+      const puts: Put[] = [
+        { table: 'device', row: syncRow(id, NAME_ID, next.nameId) },
+        { table: 'device', row: syncRow(id, DEVKEYS, JSON.stringify(next.devkeys)) },
+        { table: 'device', row: syncRow(id, CERT, JSON.stringify(next.cert)) },
+        { table: 'device', row: heldAtRow(id, at) },
+      ];
+      if (made) puts.unshift({ table: 'vault', row: { ...next.vault, updated_at: stamp.updated_at } });
+      return {
+        puts,
+        check: async () => ((await db.vault.get('main'))?.generation === next.from ? undefined : invalid('the vault changed meanwhile')),
+        apply: () => {},
+        value: at,
+      };
+    },
+  });
+}
+
+/**
+ * Keeps a new vault row made under M while unlocked (a version of S another device boxed to this one,
+ * addReceivedSyncKey). Refused when the row is no longer at generation `from`, or for a row that isn't this vault's next one.
+ */
+export function keepVaultRow(core: RecordCore, next: StoredVault, from: number): Promise<Result<void>> {
+  const db = core.db;
+  return core.write({
+    tables: ['vault'],
+    async prepare(_session, stamp) {
+      const vault = await db.vault.get('main');
+      if (!vault) return invalid('no vault');
+      if (vault.generation !== from) return invalid('the vault changed meanwhile');
+      if (next.vault_id !== vault.vault_id || next.kid !== vault.kid || next.generation <= from) return invalid('not this vault\'s next row');
+      return {
+        puts: [{ table: 'vault', row: { ...next, updated_at: stamp.updated_at } }],
+        check: async () => ((await db.vault.get('main'))?.generation === from ? undefined : invalid('the vault changed meanwhile')),
+        apply: () => {},
+        value: undefined,
+      };
+    },
+  });
+}
+
+/**
+ * Whether every row has its line in the log (the baseline finished, `log_baseline`), finishing it first if it isn't
+ * (a record just made by first run has not run it yet; it does nothing once done). Until it has, the log doesn't hold
+ * the whole record, so sync neither uploads nor applies anything (ledger N2/N3: rows rebuilt from registers must find
+ * every row's lines). A baseline a lock cuts off part-way reads as not ready and carries on at the next unlock.
+ */
+export async function logReady(core: RecordCore): Promise<boolean> {
+  if (core.session) await runBaseline(core);
+  return (await core.db.device.get(LOG_BASELINE))?.value === 'done';
+}
+
+/** The device row saying when this device's copies of M last changed: put in the write that changes them (a passphrase change here). */
+export function heldAtRow(vaultId: string, at: Hlc): DeviceRow {
+  return syncRow(vaultId, HELD_AT, JSON.stringify([at.t, at.c]));
 }

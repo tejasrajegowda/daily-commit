@@ -30,11 +30,24 @@ export interface DataKeys {
   readonly r: DataKey;
 }
 
+/**
+ * The master key's two imports, held while the record is open on a full device of a vault with sync on (design §3.4,
+ * plan Task 5.3): `master` opens S and VK and wraps a version of S another device boxes to this one; `base` derives the
+ * keys for the device keys at rest and the vault file. Neither can be read back out, and neither can make a new copy of
+ * M (that needs its raw bytes, met only after the passphrase is typed again). Dropped with every other key at lock.
+ */
+export interface SyncMaster {
+  readonly master: CryptoKey;
+  readonly base: CryptoKey;
+}
+
 /** Everything an open vault holds. */
 export interface OpenKeys extends DataKeys {
   readonly kid: string;
   /** locks and opens whole backup files */
   readonly backup: CryptoKey;
+  /** a vault with sync on only: the master key's imports, for sync while open */
+  readonly sync?: SyncMaster;
 }
 
 /** The passphrase or the recovery code did not open the copy it was tried on. */
@@ -197,11 +210,14 @@ export function deriveBackupKey(base: CryptoKey): Promise<CryptoKey> {
     base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
 }
 
-/** Opens a vault from the master key's raw bytes, which are zero-filled. */
+/**
+ * Opens a vault from the master key's raw bytes, which are zero-filled. For a vault with sync on, the master key's two
+ * imports are kept with the keys (SyncMaster); with sync off they go when this returns, as before.
+ */
 export async function openKeys(raw: Uint8Array<ArrayBuffer>, vault: Pick<StoredVault, 'kid' | 'keys'>): Promise<OpenKeys> {
   const { master, base } = await importMaster(raw);
   const [data, backup] = await Promise.all([openDataKeys(master, vault), deriveBackupKey(base)]);
-  return { kid: vault.kid, ...data, backup };
+  return { kid: vault.kid, ...data, backup, ...(vault.keys.s !== undefined ? { sync: { master, base } } : {}) };
 }
 
 /** A new vault, as first run stores it. */

@@ -29,4 +29,6 @@ export interface EngineCtx {
   readonly signal?: AbortSignal;
   /** how own lines are cut into segments; splitIntoSegments unless a test cuts them smaller */
   readonly split?: (rows: readonly ChangeRow[]) => Promise<ChangeRow[][]>;
+  /** turning sync on: the first manifest goes up even when there is no line to name yet (plan Task 5.3) */
+  readonly announce?: boolean;
 }

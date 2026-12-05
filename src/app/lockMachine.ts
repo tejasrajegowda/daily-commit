@@ -1,10 +1,12 @@
 import type { RecordCore } from '../record/core.ts';
-import type { SnapshotOutcome } from '../record/backup/snapshot.ts';
+import { SNAPSHOT_CAP_MS, type SnapshotOutcome } from '../record/backup/snapshot.ts';
 import { closeSession, openSession, type CloseDeps } from '../record/ops/session.ts';
 import { vaultRows } from '../record/ops/vault.ts';
 import type { Secret } from '../vault/cipher.ts';
 import { offeredModes, unlockWithDevice, type DeviceAuth, type DeviceUnlock } from '../vault/devices.ts';
 import type { DeviceMode, VaultPlugin } from '../vault/plugin.ts';
+import type { WordsOffKeys } from '../vault/dataCopy.ts';
+import type { OpenKeys } from '../vault/keys.ts';
 import { sessionCiphers, unlockWithSecret, type Unopened } from '../vault/vault.ts';
 import { answering, isSilent } from './phoneAnswer.ts';
 
@@ -49,6 +51,14 @@ export interface LockDeps {
   readonly close: CloseDeps;
   /** how long the phone may take to answer a call that needs no finger (15 s) */
   readonly answerMs?: number;
+  /**
+   * Sync (app/sync.ts): told when the record opened, with the keys the unlock made, and when it starts locking, with a
+   * budget that ends with the lock's own (the snapshot's cap, or the lock being through). The lock never waits for it.
+   */
+  readonly sync?: {
+    unlocked(keys: OpenKeys | WordsOffKeys): void;
+    locking(budget: Promise<unknown>): void;
+  };
 }
 
 export interface LockMachine {
@@ -130,6 +140,11 @@ export function lockMachine(deps: LockDeps): LockMachine {
     await openSession(core, cipher, backup);
     if (mine !== turn) return { kind: 'Left' };          // the leave waiting on this unlock closes what it opened
     set({ kind: 'Open' });
+    try {
+      deps.sync?.unlocked(opened.keys);                  // sync starts only now, with the record open (D-4)
+    } catch {
+      // sync failing to start never keeps the record from opening
+    }
     return { kind: 'Open' };
   }
 
@@ -170,6 +185,15 @@ export function lockMachine(deps: LockDeps): LockMachine {
       return Promise.resolve('unchanged');
     }
     set({ kind: 'Locking' });                            // the content blanks at once
+    // sync's last push gets the lock's own budget and no more: it never holds the lock back
+    let through: () => void = () => {};
+    if (deps.sync) {
+      try {
+        deps.sync.locking(Promise.race([new Promise<void>(res => { through = res; }), deps.close.sleep(SNAPSHOT_CAP_MS)]));
+      } catch {
+        // nothing of sync ever stops the lock
+      }
+    }
     const pending = unlocking;
     // With nothing being unlocked, the lock joins the write queue now, so a save asked for after
     // this moment is refused as Locked. An unlock under way finishes first and opens nothing.
@@ -177,6 +201,7 @@ export function lockMachine(deps: LockDeps): LockMachine {
       ? pending.then(() => undefined, () => undefined).then(() => closeSession(core, deps.close))
       : closeSession(core, deps.close);
     const done = closing.finally(() => {
+      through();
       leaving = undefined;
       set({ kind: 'Locked', offered: undefined });       // black until the phone is asked again
     });

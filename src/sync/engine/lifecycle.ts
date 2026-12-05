@@ -1,0 +1,224 @@
+import { pull as pullOnce, type PullCtx, type PullResult } from './pull.ts';
+import { push as pushOnce, type PushResult } from './push.ts';
+import type { EngineCtx } from './state.ts';
+import { statusOf, SyncNotes, type RunEnd, type SyncNote, type SyncStatus } from './status.ts';
+
+// When sync runs (design §6.1, D-4; plan Task 5.3, P12): only while the record is unlocked.
+// - On unlock: a pull, then this device's own files brought up to date (the vault file after its copies of M or its
+//   row changed; every run looks, and calls Drive only when something changed), then a push.
+// - After a write: a push once 5 s have passed with no other write, so a burst of taps is one segment. A run that
+//   finds the last pull unfinished (offline, say) pulls first.
+// - At lock: one push inside the lock's own budget. The lock never waits for it: the session is dropped at once,
+//   the push is stopped when the budget ends (or when the lock is through), and what didn't fit goes next time.
+// - While locked nothing runs and nothing is held: no timer, no keys, no Drive.
+// Runs never overlap: each waits for the one before. A run that fails says a calm status and nothing else; the next
+// unlock or write tries again. The notes (design §6.2) are collected afresh at every unlock, each said once.
+
+/** How long writes must stop before their push (P12). */
+export const QUIET_MS = 5000;
+
+/** Timers; setTimeout and clearTimeout unless a test moves time by hand. */
+export interface Timers {
+  set(fn: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+}
+
+/** What one unlock syncs with: a run's context without the per-unlock notes and the abort signal. */
+export type RunContext = Omit<PullCtx, 'notes' | 'signal'> & {
+  /** brings this device's certificate and vault files up to date (turnOn.ts publishOwn); none on a device that publishes neither */
+  readonly publish?: (ctx: EngineCtx) => Promise<RunEnd>;
+};
+
+export interface LifecycleDeps {
+  /** what this unlock syncs with, or undefined while sync is off (then nothing reaches Drive) */
+  readonly begin: () => Promise<RunContext | undefined>;
+  readonly pull?: (ctx: PullCtx) => Promise<PullResult>;
+  readonly push?: (ctx: EngineCtx) => Promise<PushResult>;
+  readonly timers?: Timers;
+  readonly quietMs?: number;
+  /** told after every run and every change of state: the screens draw the status again */
+  readonly onChange?: () => void;
+}
+
+/** What sync shows: one calm status, and the notes said this unlock (none with a count). */
+export interface SyncView {
+  readonly status: SyncStatus;
+  readonly notes: readonly SyncNote[];
+}
+
+export interface SyncHandle {
+  /** the record was unlocked: a pull, then a push */
+  onUnlock(): Promise<void>;
+  /** a write was stored: a push after 5 s of quiet */
+  onWrite(): void;
+  /** the record is locking: one push inside `budget`, stopped when it ends; resolves by then at the latest */
+  onLock(budget: Promise<unknown>): Promise<void>;
+  status(): SyncView;
+  /** whether anything of an unlocked session is held (its context, its keys) */
+  holding(): boolean;
+  /** resolves once no run is under way */
+  settled(): Promise<void>;
+}
+
+const realTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: h => clearTimeout(h as ReturnType<typeof setTimeout>) };
+
+interface Session {
+  readonly ctx: RunContext;
+  readonly controller: AbortController;
+  readonly notes: SyncNotes;
+  authorized: boolean;
+  /** whether the last pull read everything through */
+  pulled: boolean;
+}
+
+export function startSync(deps: LifecycleDeps): SyncHandle {
+  const timers = deps.timers ?? realTimers;
+  const quiet = deps.quietMs ?? QUIET_MS;
+  const pull = deps.pull ?? pullOnce;
+  const push = deps.push ?? pushOnce;
+  let session: Session | undefined;
+  /** moved on at every unlock and lock, so a begin() that ends after a lock opens nothing */
+  let turn = 0;
+  let timer: unknown;
+  let chain: Promise<void> = Promise.resolve();
+  let running = 0;
+  let view: SyncView = { status: 'off', notes: [] };
+
+  const show = (next: Partial<SyncView>): void => {
+    view = { ...view, ...next };
+    try {
+      deps.onChange?.();
+    } catch {
+      // a screen that fails to draw never stops sync
+    }
+  };
+
+  const stopTimer = (): void => {
+    if (timer !== undefined) timers.clear(timer);
+    timer = undefined;
+  };
+
+  /** Queues a run after the one under way. */
+  const enqueue = (job: () => Promise<void>): Promise<void> => {
+    running++;
+    const next = chain.then(job).catch(() => {}).finally(() => { running--; });
+    chain = next;
+    return next;
+  };
+
+  const ctxOf = (s: Session): PullCtx => ({ ...s.ctx, notes: s.notes, signal: s.controller.signal });
+
+  /** Google's token for this session, once: a failure is the status, and the next run asks again. */
+  async function authorized(s: Session): Promise<boolean> {
+    if (s.authorized) return true;
+    const answer = await s.ctx.drive.authorize(false);
+    if (answer === 'ready') {
+      s.authorized = true;
+      return true;
+    }
+    if (!s.controller.signal.aborted) show({ status: statusOf(answer) });
+    return false;
+  }
+
+  /** A run for session `s`: a pull first when asked or when the last one didn't read through, then a push. */
+  async function run(s: Session, withPull: boolean): Promise<void> {
+    const signal = s.controller.signal;
+    if (signal.aborted) return;
+    try {
+      if (!(await authorized(s))) return;
+      let status: SyncStatus | undefined;
+      if (withPull || !s.pulled) {
+        const r = await pull(ctxOf(s));
+        if (signal.aborted) return;
+        s.pulled = r.end === 'done';
+        show({ notes: [...view.notes, ...r.notes] });
+        if (r.end !== 'done' || r.status === 'off') {
+          show({ status: r.status });
+          return;
+        }
+        status = r.status;
+      }
+      // this device's own certificate and vault file: Drive is called only when they changed (a passphrase changed
+      // here, copies of M adopted, a new S kept), so every run can look
+      if (s.ctx.publish !== undefined) {
+        const published = await s.ctx.publish(ctxOf(s));
+        if (signal.aborted) return;
+        if (published !== 'done') {
+          show({ status: statusOf(published) });
+          return;
+        }
+      }
+      const pushed = await push(ctxOf(s));
+      if (signal.aborted) return;
+      if (pushed === 'done' || pushed === 'nothing') {
+        // what the pull said stands (update the app, catching up); a push alone after a full read is in step
+        const before = status ?? view.status;
+        show({ status: before === 'update-app' || before === 'catching-up' ? before : 'in-step' });
+      } else {
+        show({ status: statusOf(pushed) });
+      }
+    } catch {
+      // a fault that is no Drive answer (or the record locked under the run): calm, and tried again next time
+      if (!signal.aborted) show({ status: 'catching-up' });
+    }
+  }
+
+  return {
+    async onUnlock() {
+      stopTimer();
+      session?.controller.abort();
+      session = undefined;
+      const mine = ++turn;
+      let ctx: RunContext | undefined;
+      try {
+        ctx = await deps.begin();
+      } catch {
+        ctx = undefined;
+        if (mine === turn) show({ status: 'catching-up', notes: [] });
+        return;
+      }
+      if (mine !== turn) return;   // locked meanwhile: nothing of it is kept
+      if (ctx === undefined) {
+        show({ status: 'off', notes: [] });
+        return;
+      }
+      const s: Session = { ctx, controller: new AbortController(), notes: new SyncNotes(), authorized: false, pulled: false };
+      session = s;
+      show({ status: 'catching-up', notes: [] });
+      void enqueue(() => run(s, true));
+    },
+
+    onWrite() {
+      const s = session;
+      if (s === undefined) return;   // locked, or sync off: no timer
+      stopTimer();
+      timer = timers.set(() => {
+        timer = undefined;
+        if (session === s) void enqueue(() => run(s, false));
+      }, quiet);
+    },
+
+    async onLock(budget) {
+      turn++;
+      stopTimer();
+      const s = session;
+      session = undefined;           // nothing of the session is held from here: the next run starts only at unlock
+      if (s === undefined) return;
+      // one push inside the lock's budget; a run already under way is that push's place in the queue
+      const lockPush = enqueue(() => run(s, false));
+      await Promise.race([budget.then(() => {}, () => {}), lockPush]);
+      s.controller.abort();
+    },
+
+    status: () => view,
+    holding: () => session !== undefined,
+
+    async settled() {
+      for (;;) {
+        const seen = chain;
+        await seen;
+        if (seen === chain && running === 0) return;
+      }
+    },
+  };
+}

@@ -15,7 +15,8 @@ export interface RecordStore {
   changed(): void;
 }
 
-export function recordStore(core: RecordCore): RecordStore {
+/** `onSaved` hears every Saved write (sync pushes after a few seconds of quiet). */
+export function recordStore(core: RecordCore, onSaved?: () => void): RecordStore {
   let revision = 0;
   const listeners = new Set<() => void>();
 
@@ -38,7 +39,14 @@ export function recordStore(core: RecordCore): RecordStore {
     },
     async run(write) {
       const result = await write(core);
-      if (result.kind === 'Saved') changed();
+      if (result.kind === 'Saved') {
+        changed();
+        try {
+          onSaved?.();
+        } catch {
+          // sync failing never touches a write that was saved
+        }
+      }
       return result;
     },
     changed,

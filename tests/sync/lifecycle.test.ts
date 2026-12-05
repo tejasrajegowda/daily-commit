@@ -1,0 +1,409 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { lockMachine } from '../../src/app/lockMachine.ts';
+import { appSync, type AppSync } from '../../src/app/sync.ts';
+import { closeSession } from '../../src/record/ops/session.ts';
+import { createHabit } from '../../src/record/ops/habits.ts';
+import { readPublished, readSetup, syncStore } from '../../src/record/ops/sync.ts';
+import { replaceWrapper } from '../../src/record/ops/vault.ts';
+import { readManifest } from '../../src/sync/format/manifest.ts';
+import { parseName, vaultTag, type ParsedName } from '../../src/sync/format/names.ts';
+import { readSegment } from '../../src/sync/format/segment.ts';
+import { readVaultFile } from '../../src/sync/format/vaultFile.ts';
+import { readCertFile } from '../../src/sync/format/certFile.ts';
+import { enableSync, openSyncKeys } from '../../src/sync/keys/syncKeys.ts';
+import { startSync, QUIET_MS, type LifecycleDeps, type RunContext, type Timers } from '../../src/sync/engine/lifecycle.ts';
+import type { PullResult } from '../../src/sync/engine/pull.ts';
+import type { PushResult } from '../../src/sync/engine/push.ts';
+import type { DriveTransport } from '../../src/sync/engine/transport.ts';
+import type { Secret } from '../../src/vault/cipher.ts';
+import { importMaster } from '../../src/vault/keys.ts';
+import { systemRandom } from '../../src/vault/random.ts';
+import { changePassphrase, unlockWithSecret, withRawMasterKey } from '../../src/vault/vault.ts';
+import { memoryFiles } from '../record/memoryFiles.ts';
+import { openedRecord } from '../record/helpers.ts';
+import { guarded, guardedBackup } from '../record/txGuard.ts';
+import { stubCipher } from '../record/stubCipher.ts';
+import { stubBackup } from '../record/stubBackup.ts';
+import { fakePlugin } from '../vault/fakePlugin.ts';
+import { PASSPHRASE, realRecord, rowsOf } from '../app/realRecord.ts';
+import { FakeDrive } from './fakeDrive.ts';
+
+// When sync runs (design §6.1; plan Task 5.3, P12): only while unlocked. On unlock a pull, then a push; after writes,
+// one push once 5 s have passed with no other write; at lock one push inside the lock's own budget, never holding the
+// lock back, and whatever doesn't fit goes next time. With sync off nothing ever reaches the transport. Invented data only.
+
+const PASS: Secret = { method: 'passphrase', text: PASSPHRASE };
+
+/** Timers the test moves by hand. */
+function fakeTimers() {
+  let now = 0;
+  let next = 1;
+  const due = new Map<number, { at: number; fn: () => void }>();
+  const timers: Timers = {
+    set(fn, ms) {
+      const id = next++;
+      due.set(id, { at: now + ms, fn });
+      return id;
+    },
+    clear(id) {
+      due.delete(id as number);
+    },
+  };
+  return {
+    timers,
+    get now() { return now; },
+    pending: () => due.size,
+    /** moves time on, running every timer that falls due, in order */
+    advance(ms: number) {
+      const end = now + ms;
+      for (;;) {
+        const first = [...due.entries()].filter(([, d]) => d.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
+        if (first === undefined) break;
+        now = first[1].at;
+        due.delete(first[0]);
+        first[1].fn();
+      }
+      now = end;
+    },
+  };
+}
+
+/** A transport any call to which fails the test. */
+const throwing = (): DriveTransport => new Proxy({} as DriveTransport, {
+  get: (_t, call) => () => { throw new Error(`the transport was called: ${String(call)}`); },
+});
+
+const done: PullResult = { end: 'done', status: 'in-step', notes: [], vaultChanged: false };
+const okDrive = { authorize: async () => 'ready' as const } as unknown as DriveTransport;
+
+/** The lifecycle over stand-ins: what ran, and when. */
+function stubbed(opts: { begin?: () => Promise<RunContext | undefined>; push?: (signal: AbortSignal | undefined) => Promise<PushResult>; pull?: () => Promise<PullResult> } = {}) {
+  const t = fakeTimers();
+  const ran: string[] = [];
+  const deps: LifecycleDeps = {
+    begin: opts.begin ?? (async () => ({ drive: okDrive }) as unknown as RunContext),
+    pull: async () => { ran.push(`pull@${t.now}`); return (await opts.pull?.()) ?? done; },
+    push: async ctx => { ran.push(`push@${t.now}`); return (await opts.push?.(ctx.signal)) ?? 'done'; },
+    timers: t.timers,
+  };
+  return { t, ran, handle: startSync(deps) };
+}
+
+// ---- the lifecycle ----
+
+test('on unlock a pull, then a push; a burst of writes is one push, 5 s after the last of them', async () => {
+  const { t, ran, handle } = stubbed();
+  await handle.onUnlock();
+  await handle.settled();
+  assert.deepEqual(ran, ['pull@0', 'push@0']);
+  assert.equal(QUIET_MS, 5000);
+  for (let i = 0; i < 5; i++) {
+    handle.onWrite();
+    t.advance(1000);
+  }
+  await handle.settled();
+  assert.deepEqual(ran, ['pull@0', 'push@0'], 'nothing while writes keep coming');
+  t.advance(QUIET_MS - 1000 - 1);
+  await handle.settled();
+  assert.equal(ran.length, 2);
+  t.advance(1);
+  await handle.settled();
+  assert.deepEqual(ran, ['pull@0', 'push@0', 'push@9000'], 'one push, 5 s after the last write');
+  assert.equal(handle.status().status, 'in-step');
+});
+
+test('sync off: nothing runs and nothing reaches Drive, at unlock, after writes or at lock', async () => {
+  const { t, ran, handle } = stubbed({ begin: async () => undefined });
+  await handle.onUnlock();
+  handle.onWrite();
+  t.advance(60_000);
+  await handle.onLock(Promise.resolve());
+  await handle.settled();
+  assert.deepEqual(ran, []);
+  assert.equal(t.pending(), 0);
+  assert.equal(handle.status().status, 'off');
+});
+
+test('nothing runs while locked: a write after the lock starts no timer and no push', async () => {
+  const { t, ran, handle } = stubbed();
+  await handle.onUnlock();
+  await handle.settled();
+  handle.onWrite();
+  await handle.onLock(Promise.resolve());
+  await handle.settled();
+  ran.length = 0;
+  handle.onWrite();
+  t.advance(60_000);
+  await handle.settled();
+  assert.deepEqual(ran, [], 'the write timer was dropped at lock, and none starts while locked');
+  assert.equal(t.pending(), 0);
+  assert.equal(handle.holding(), false, 'nothing of the session is held');
+});
+
+test('the lock push gets the lock\'s budget and no more: when the budget ends it is stopped, and the lock never waited for it', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  let seen: AbortSignal | undefined;
+  let hold = false;
+  const { handle } = stubbed({ push: async signal => {
+    if (!hold) return 'done';                     // the unlock's own push goes through
+    seen = signal;
+    await gate;
+    return signal?.aborted ? 'stopped' : 'done';
+  } });
+  await handle.onUnlock();
+  await handle.settled();
+  hold = true;
+  handle.onWrite();
+  let endBudget!: () => void;
+  const budget = new Promise<void>(r => { endBudget = r; });
+  const locking = handle.onLock(budget);
+  assert.equal(handle.holding(), false, 'the session is dropped at once');
+  endBudget();
+  await locking;                                  // resolves with the budget, the push still under way
+  assert.equal(seen?.aborted, true, 'stopped when the budget ended');
+  release();
+  await handle.settled();
+});
+
+test('each unlock starts with no notes; a pull\'s notes are kept for that unlock only; a push failure says a calm status', async () => {
+  let pushAnswer: PushResult = 'done';
+  const { t, handle } = stubbed({
+    pull: async () => ({ ...done, notes: [{ kind: 'refused', device: 'dev-canary' }] }),
+    push: async () => pushAnswer,
+  });
+  await handle.onUnlock();
+  await handle.settled();
+  assert.deepEqual(handle.status().notes, [{ kind: 'refused', device: 'dev-canary' }]);
+  pushAnswer = 'offline';
+  handle.onWrite();
+  t.advance(QUIET_MS);
+  await handle.settled();
+  assert.equal(handle.status().status, 'offline');
+  await handle.onLock(Promise.resolve());
+  pushAnswer = 'quota';
+  await handle.onUnlock();
+  await handle.settled();
+  assert.equal(handle.status().status, 'quota-full');
+  assert.deepEqual(handle.status().notes, [{ kind: 'refused', device: 'dev-canary' }], 'said again in a new unlock, once');
+});
+
+// ---- the app's wiring, over a real record and the stand-in Drive ----
+
+/** A real record behind the lock machine, with sync wired in as the app wires it, and the stand-in Drive. */
+async function app(opts: { drive?: () => Promise<DriveTransport | undefined> } = {}) {
+  const r = await realRecord();
+  const m = memoryFiles();
+  const f = fakePlugin();
+  const t = fakeTimers();
+  const drive = new FakeDrive();
+  const made: number[] = [];
+  const sync: AppSync = appSync({
+    core: r.core, random: systemRandom, timers: t.timers,
+    drive: opts.drive ?? (async () => { made.push(1); return drive; }),
+  });
+  let endBudget: () => void = () => {};
+  const machine = lockMachine({
+    core: r.core, plugin: f.plugin, answerMs: 60_000,
+    close: { files: m.files, sleep: () => new Promise<void>(res => { endBudget = res; }), appVersion: '0.2.0-test' },
+    sync,
+  });
+  return { ...r, m, t, drive, made, sync, machine, endBudget: () => endBudget() };
+}
+
+type App = Awaited<ReturnType<typeof app>>;
+
+async function habit(a: App, id: string): Promise<void> {
+  a.clock.advance(60_000);
+  const r = await createHabit(a.core, { id, name: `CANARY-TEST ${id}`, kind: 'tri', days: [0, 1, 2, 3, 4, 5, 6], asked: 'evening', target: {}, tier: 'focus', startedOn: '2026-01-01' });
+  if (r.kind !== 'Saved') throw new Error(r.kind);
+  a.sync.wrote();
+}
+
+const files = (a: App, kind: ParsedName['kind']) => [...a.drive.files()].map(([id, f]) => ({ id, ...parseName(f.name)!, bytes: f.bytes })).filter(f => f.kind === kind);
+
+/** What the folder's manifest names, read as another device would, with every segment's line ids. */
+async function published(a: App): Promise<{ ids: string[]; segs: number }> {
+  const row = (await a.db.vault.get('main'))!;
+  const keys = await withRawMasterKey(await rowsOf(a.core), PASS, async raw => openSyncKeys((await importMaster(raw.slice())).master, row));
+  if (keys.kind !== 'Done') throw new Error('no keys');
+  const s = keys.value;
+  const tag = await vaultTag(row.vault_id);
+  const [certFile] = files(a, 'cert');
+  const c = await readCertFile(certFile!.bytes, { tag, nameIdFromFile: certFile!.nameId!, s, vkPub: s.vkPub, vaultId: row.vault_id });
+  if ('refused' in c) throw new Error('cert');
+  const [man] = files(a, 'manifest');
+  const m = await readManifest(man!.bytes, { tag, nameIdFromFile: man!.nameId!, certByName: () => c.cert, s, lastSeq: undefined });
+  if ('refused' in m) throw new Error(`manifest ${m.refused}`);
+  const ids: string[] = [];
+  for (const e of m.entries) {
+    const rows = await readSegment(a.drive.files().get(e.fileId)!.bytes, e, s, { tag, nameId: c.cert.nameId });
+    if ('refused' in rows) throw new Error('segment');
+    ids.push(...rows.map(x => x.id));
+  }
+  return { ids, segs: files(a, 'seg').length };
+}
+
+const logIds = async (a: App): Promise<string[]> => (await a.db.changes.orderBy('seq').toArray()).map(x => x.id);
+
+test('with sync off, the app never even makes a transport: unlock, writes and lock reach nothing', async () => {
+  const made: number[] = [];
+  const a = await app({ drive: async () => { made.push(1); return throwing(); } });
+  await a.machine.leave();
+  await a.machine.resume();
+  assert.deepEqual(await a.machine.unlock(PASS), { kind: 'Open' });
+  await habit(a, 'h-off');
+  a.t.advance(60_000);
+  await a.sync.settled();
+  const leaving = a.machine.leave();
+  a.endBudget();
+  await leaving;
+  await a.sync.settled();
+  assert.deepEqual(made, [], 'no transport was made');
+  assert.equal(a.sync.view().status, 'off');
+});
+
+test('turned on in the app: in step; then a burst of writes is one new segment, 5 s after the last, and the manifest names it', async () => {
+  const a = await app();
+  const r = await a.sync.turnOn(PASS);
+  assert.equal(r.kind, 'On');
+  await a.sync.settled();
+  assert.equal(a.sync.view().status, 'in-step');
+  const before = await published(a);
+  assert.deepEqual(before.ids, await logIds(a));
+  a.drive.calls.length = 0;
+  await habit(a, 'h-1');
+  a.t.advance(2000);
+  await habit(a, 'h-2');
+  a.t.advance(2000);
+  await habit(a, 'h-3');
+  a.t.advance(QUIET_MS - 1);
+  await a.sync.settled();
+  assert.ok(!a.drive.calls.includes('create'), 'nothing before 5 s of quiet');
+  a.t.advance(1);
+  await a.sync.settled();
+  const after = await published(a);
+  assert.equal(after.segs, before.segs + 1, 'one segment for the whole burst');
+  assert.deepEqual(after.ids, await logIds(a));
+  assert.equal(a.sync.view().status, 'in-step');
+});
+
+test('a lock during a push: the lock completes at once and the keys drop; the next unlock resumes, every line once', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  let release!: () => void;
+  const gate = new Promise<void>(res => { release = res; });
+  let reached!: () => void;
+  const atCreate = new Promise<void>(res => { reached = res; });
+  a.drive.onCall = async call => {
+    if (call !== 'create') return;
+    reached();
+    await gate;
+  };
+  await habit(a, 'h-during');
+  a.t.advance(QUIET_MS);
+  await atCreate;                                        // the segment's create is under way, its answer not back
+  const leaving = a.machine.leave();
+  a.endBudget();                                         // the lock's budget ends (its seal had nothing to wait for)
+  const outcome = await Promise.race([leaving, new Promise(res => setTimeout(() => res('held back'), 2000))]);
+  assert.notEqual(outcome, 'held back', 'the lock did not wait for the push');
+  assert.equal(a.core.session, undefined, 'the keys dropped');
+  assert.equal(a.sync.holding(), false, 'sync holds nothing of the session');
+  a.drive.onCall = undefined;
+  release();
+  await a.sync.settled();
+  // the next unlock resumes: the landed create is found by its kept id and taken, nothing goes twice
+  await a.machine.resume();
+  assert.deepEqual(await a.machine.unlock(PASS), { kind: 'Open' });
+  await a.sync.settled();
+  assert.equal(a.sync.view().status, 'in-step');
+  const after = await published(a);
+  assert.deepEqual(after.ids, await logIds(a));
+  assert.equal(new Set(after.ids).size, after.ids.length);
+});
+
+test('a passphrase changed here moves when the copies of M changed, and the next run puts up a new vault file and deletes the old', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  const [first] = files(a, 'vault');
+  const heldBefore = (await readPublished(a.db, 'vault'))!;
+  const rows = await rowsOf(a.core);
+  const changed = await changePassphrase(rows, PASS, 'CANARY new passphrase', systemRandom, a.clock.now());
+  if (changed.kind !== 'Done') throw new Error('no change');
+  assert.equal((await replaceWrapper(a.core, changed.value)).kind, 'Saved');
+  a.sync.wrote();
+  a.t.advance(QUIET_MS);
+  await a.sync.settled();
+  const vaults = files(a, 'vault');
+  assert.equal(vaults.length, 1, 'one vault file: the new one up, then the old one deleted');
+  assert.notEqual(vaults[0]!.id, first!.id);
+  const header = (await readVaultFile(vaults[0]!.bytes)).header;
+  assert.equal(header.generation, (await a.db.vault.get('main'))!.generation);
+  const heldAfter = (await readPublished(a.db, 'vault'))!;
+  assert.ok(heldAfter.at![0] > heldBefore.at![0] || (heldAfter.at![0] === heldBefore.at![0] && heldAfter.at![1] > heldBefore.at![1]), 'a later reading');
+});
+
+test('the log holds every row before anything goes up: a row with no line yet gets its baseline line first, and it travels', async () => {
+  const a = await app();
+  await habit(a, 'h-unlogged');
+  // a row whose lines are not in the log (as for a row from before the log), and the baseline not run since
+  const ref = 'habits|h-unlogged';
+  const lines = (await a.db.changes.toArray()).filter(x => x.ref === ref).map(x => x.id);
+  assert.ok(lines.length > 0);
+  await a.db.changes.bulkDelete(lines);
+  await a.db.device.put({ key: 'log_baseline', value: '' });
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  assert.equal((await a.db.device.get('log_baseline'))?.value, 'done');
+  const logged = (await a.db.changes.toArray()).filter(x => x.ref === ref);
+  assert.equal(logged.length, 1, 'its baseline line');
+  const up = await published(a);
+  assert.ok(up.ids.includes(logged[0]!.id), 'and it went up with the rest');
+  assert.deepEqual(up.ids, await logIds(a));
+});
+
+test('a passphrase change while sync is off keeps no reading of when the copies changed', async () => {
+  const a = await app();
+  const rows = await rowsOf(a.core);
+  const changed = await changePassphrase(rows, PASS, 'CANARY new passphrase', systemRandom, a.clock.now());
+  if (changed.kind !== 'Done') throw new Error('no change');
+  assert.equal((await replaceWrapper(a.core, changed.value)).kind, 'Saved');
+  assert.equal((await syncStore(a.core).copies()).held.at, undefined);
+  assert.equal(await readSetup(a.db), undefined);
+});
+
+test('an unlock holds the master key\'s imports only for a vault with sync on, and they open its sync keys', async () => {
+  const a = await app();
+  const rows = await rowsOf(a.core);
+  const off = await unlockWithSecret(rows, PASS);
+  assert.equal(off.kind, 'Unlocked');
+  if (off.kind === 'Unlocked') assert.equal(off.keys.sync, undefined, 'sync off: nothing beyond W, R and the backup key');
+  const made = await enableSync(rows, PASS, 'device-canary', systemRandom, a.clock.now());
+  if (made.kind !== 'Saved') throw new Error('no sync');
+  const opened = await unlockWithSecret({ ...rows, vault: made.value }, PASS);
+  if (opened.kind !== 'Unlocked') throw new Error('not opened');
+  assert.ok(opened.keys.sync);
+  await openSyncKeys(opened.keys.sync.master, made.value);
+});
+
+test('a device without the words makes no backup at lock; a full device does', async () => {
+  for (const wordsOff of [true, false]) {
+    const rec = await openedRecord();
+    await rec.core.lock();
+    if (wordsOff) await rec.core.unlock(guarded(stubCipher()), undefined, { wordsOff: true });
+    else await rec.core.unlock(guarded(stubCipher()), guardedBackup(stubBackup()));
+    const m = memoryFiles();
+    const outcome = await closeSession(rec.core, { files: m.files, sleep: () => new Promise(() => {}), appVersion: '0.2.0-test' });
+    if (wordsOff) {
+      assert.equal(outcome, 'unchanged');
+      assert.equal(m.store.size, 0, 'no snapshot and no month file');
+    } else {
+      assert.equal(outcome, 'written');
+      assert.ok(m.store.size > 0);
+    }
+    assert.equal(rec.core.session, undefined);
+  }
+});

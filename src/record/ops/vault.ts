@@ -1,6 +1,7 @@
-import type { RecordCore } from '../core.ts';
+import type { Put, RecordCore } from '../core.ts';
 import type { VaultRow, WrapperRow } from '../rows.ts';
 import { invalid, type Result } from '../results.ts';
+import { heldAtRow } from './sync.ts';
 
 // The vault's own plain rows: read before unlock, so the lock has something to open, and changed
 // only when the passphrase or the recovery code is replaced. Nothing here sees a key.
@@ -28,16 +29,20 @@ export async function vaultRows(core: RecordCore): Promise<VaultRows | undefined
  */
 export function replaceWrapper(core: RecordCore, wrap: WrapperRow): Promise<Result<void>> {
   return core.write({
-    tables: ['wrappers', 'vault'],
-    async prepare(_session, stamp) {
+    tables: ['wrappers', 'vault', 'device'],
+    async prepare(_session, stamp, clock) {
       const vault = await core.db.vault.get('main');
       if (!vault) return invalid('no vault');
       if (wrap.kid !== vault.kid) return invalid('a copy of another master key');
       if (wrap.generation !== vault.generation + 1) return invalid('not the next generation');
       const row: WrapperRow = { ...wrap, updated_at: stamp.updated_at };
       const next: VaultRow = { ...vault, generation: wrap.generation, updated_at: stamp.updated_at };
+      const puts: Put[] = [{ table: 'wrappers', row }, { table: 'vault', row: next }];
+      // with sync on, the copies of M changed here now: a fresh reading, so this device's vault file goes up again and
+      // no other device's older copies are adopted over it (ledger 3.4 note (b))
+      if (vault.keys.s !== undefined) puts.push({ table: 'device', row: heldAtRow(vault.vault_id, clock.next()) });
       return {
-        puts: [{ table: 'wrappers', row }, { table: 'vault', row: next }],
+        puts,
         check: async () => ((await core.db.vault.get('main'))?.generation === vault.generation ? undefined : invalid('the vault changed meanwhile')),
         apply: () => {},
         value: undefined,
