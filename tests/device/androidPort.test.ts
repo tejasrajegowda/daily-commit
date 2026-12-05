@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { androidPortWith, type AppBridge, type Bridges, type NotificationSpec, type NotifyBridge, type ShellBridge, type VaultBridge } from '../../src/device/androidPort.ts';
+import { androidPortWith, type AppBridge, type Bridges, type NotificationSpec, type NotifyBridge, type NowSpec, type ShellBridge, type VaultBridge } from '../../src/device/androidPort.ts';
 import { isQuotaFull } from '../../src/record/core.ts';
 
 const tick = () => new Promise<void>(done => setImmediate(done));
@@ -51,7 +51,7 @@ function fakeBridges(o: { readonly allowed?: boolean; readonly exact?: string } 
     minimizeApp: async () => { calls.push('minimize'); },
   };
   const notifyCalls: string[] = [];
-  const scheduled: NotificationSpec[] = [];
+  const scheduled: (NotificationSpec | NowSpec)[] = [];
   const notify: NotifyBridge = {
     getPending: async () => { notifyCalls.push('getPending'); return { notifications: [{ id: 1 }, { id: 2 }] }; },
     cancel: async c => { notifyCalls.push(`cancel ${c.notifications.map(n => n.id).join()}`); },
@@ -217,7 +217,17 @@ test('F-C1: notifications not allowed: nothing is scheduled, so the plugin never
 test('F-C2: exact alarms not allowed: inexact ones, and the settings screen is never asked for', async () => {
   const f = fakeBridges({ exact: 'denied' });
   await androidPortWith(f.bridges).reminders?.replace([{ id: 1, atMs: 1, body: 'Walk' }]);
-  assert.equal(f.scheduled[0]?.isExactNotification, false);
+  assert.equal((f.scheduled[0] as NotificationSpec | undefined)?.isExactNotification, false);
+});
+
+test('D-52a: one notification shown at once, titled Daily Commit on the app\'s channel; never Android\'s question', async () => {
+  const f = fakeBridges();
+  assert.equal(await androidPortWith(f.bridges).reminders?.showNow?.(1, 'CANARY-TEST notice'), 'shown');
+  assert.deepEqual(f.notifyCalls, ['schedule']);
+  assert.deepEqual(f.scheduled, [{ id: 1, title: 'Daily Commit', body: 'CANARY-TEST notice', channelId: 'default', autoCancel: true }]);
+  const off = fakeBridges({ allowed: false });
+  assert.equal(await androidPortWith(off.bridges).reminders?.showNow?.(1, 'CANARY-TEST notice'), 'not-allowed');
+  assert.deepEqual(off.notifyCalls, []);
 });
 
 test('an empty schedule only cancels', async () => {

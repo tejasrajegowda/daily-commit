@@ -21,8 +21,8 @@ import { startEmulator, stopEmulator } from '../emulator.ts';
 import { GB } from '../memory.ts';
 import { smokeSteps } from '../smoke.ts';
 import {
-  COUNTER_CONTROL, SAMPLER_SCRIPT, counterAdd, counterRead, counterStart, counterStop, judgeCounters, judgeSockets, parseCounters, parseSamples, resolvedFrom,
-  startSampler, stopSampler, uidOf, type Expect, type Verdict,
+  COUNTER_CONTROL, PROXY_SETTINGS, SAMPLER_SCRIPT, counterAdd, counterRead, counterStart, counterStop, judgeCounters, judgeSockets, parseCounters, parseSamples,
+  proxyAddresses, proxyFrom, resolveCommand, resolvedFrom, startSampler, stopSampler, uidOf, type Expect, type Proxied, type Verdict,
 } from './sockets.ts';
 
 export type FlowMode = 'off' | 'dry' | 'live';
@@ -506,9 +506,10 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
 
   /**
    * One run: counters and sampler on, the body, a quiet tail, both off, the verdicts. The body calls `follow`
-   * right after it (re)installs the app, so a new uid is counted before the app first runs.
+   * right after it (re)installs the app, so a new uid is counted before the app first runs. `proxyPort`: the system
+   * proxy's port, counted per uid (run c with a proxy set, D-52 REVISED).
    */
-  const oneRun = async (name: string, expect: (resolved: Set<string>) => Expect, resolve: boolean, body: (follow: () => void) => Promise<string[]>): Promise<void> => {
+  const oneRun = async (name: string, expect: (resolved: Set<string>) => Expect, resolve: boolean, body: (follow: () => void) => Promise<string[]>, proxyPort?: number): Promise<void> => {
     const t0 = Date.now();
     const uids = new Set<number>();
     const counted = new Set<number>();
@@ -516,7 +517,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       if (uid === undefined) return;
       uids.add(uid);
       if (counted.has(uid)) return;
-      sh(counterAdd(uid));
+      sh(counterAdd(uid, proxyPort));
       counted.add(uid);
     };
     sh(counterStop());
@@ -547,7 +548,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       verdict = judgeSockets(samples, [...uids], expected);
       if (!finished) verdict.problems.push('sampler: it did not finish cleanly');
       try {
-        const byCount = judgeCounters(parseCounters(countedText), [...uids], expected.kind);
+        const byCount = judgeCounters(parseCounters(countedText), [...uids], expected.kind, proxyPort);
         for (const line of byCount.lines) say(`  counted: ${line}`);
         verdict.problems.push(...byCount.problems);
       } catch (err) {
@@ -595,7 +596,21 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       return flowProblems('dry', r);
     });
 
-    await oneRun('c (sync on, live, the tests project)', resolved => ({ kind: 'google', resolved }), true, async () => {
+    // D-52 REVISED: with a system proxy set, DriveSync tunnels through it; its address and port are then the one other
+    // peer allowed. A PAC file can't be followed here, and a setting that doesn't read fails closed.
+    const setting = proxyFrom(sh(PROXY_SETTINGS));
+    let proxied: Proxied | undefined;
+    if (setting.kind === 'fixed') {
+      const addresses = proxyAddresses(setting.host, sh(resolveCommand(setting.host)));
+      proxied = { addresses, port: setting.port };
+      say(`  system proxy: set (port ${setting.port}, ${addresses.size} address(es)); DriveSync tunnels through it`);
+    } else {
+      say(`  system proxy: ${setting.kind === 'none' ? 'none' : setting.kind === 'pac' ? 'a PAC file (the check cannot follow it)' : 'a setting the check does not read'}`);
+    }
+    await oneRun('c (sync on, live, the tests project)', resolved => ({ kind: 'google', resolved, ...(proxied !== undefined && { proxy: proxied }) }), true, async () => {
+      if (setting.kind === 'pac' || setting.kind === 'unreadable') {
+        return [`a system proxy the check can't judge is set (${setting.kind}): clear it, or set a fixed host:port, and run again`];
+      }
       await launchFresh();
       const account = keptAccount(existsSync(ACCOUNT_FILE) ? readFileSync(ACCOUNT_FILE, 'utf8') : undefined);
       say(`  account: ${account === undefined ? 'none kept (Google picks, or asks)' : 'the one kept by the consent step (not shown)'}`);
@@ -607,7 +622,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
         say('  no token without a screen: the owner runs the consent step once (sockets --consent), then this again');
       }
       return flowProblems('live', r);
-    });
+    }, proxied?.port);
   } catch (err) {
     say(`FAIL setup (${err instanceof Error ? err.message : 'failed'})`);
     failed = true;

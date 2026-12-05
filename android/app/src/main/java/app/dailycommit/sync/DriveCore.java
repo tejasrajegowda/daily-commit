@@ -59,9 +59,12 @@ public final class DriveCore {
         new Route("GET", "/drive/v3/files/{id}", "alt", "media"),
         new Route("DELETE", "/drive/v3/files/{id}")));
 
-    /** What the page is told when a call fails. */
+    /**
+     * What the page is told when a call fails. INSPECTED: the network showed a certificate that isn't Google's (it
+     * inspects secure traffic, D-52 REVISED); nothing of the request was sent, and it is not tried again.
+     */
     public enum Kind {
-        OFFLINE, AUTH, QUOTA, EXISTS, MISSING, SERVER, REFUSED;
+        OFFLINE, AUTH, QUOTA, EXISTS, MISSING, SERVER, REFUSED, INSPECTED;
 
         public String id() { return name().toLowerCase(Locale.ROOT); }
     }
@@ -350,7 +353,8 @@ public final class DriveCore {
     /**
      * Sends a request of the route table with the held token. A 401: the token is forgotten, a fresh one
      * asked silently, and the request sent once more; a second 401 is AUTH. A server error, 429 or a
-     * rate-limit 403: up to TRIES sends with a growing pause between; then SERVER. No connection: OFFLINE.
+     * rate-limit 403: up to TRIES sends with a growing pause between; then SERVER. No connection: OFFLINE. A
+     * certificate that isn't Google's: INSPECTED, at once (the network won't change between tries).
      */
     Response send(Request request) throws Failed {
         if (route(request) == null) throw new Failed(Kind.REFUSED);
@@ -360,6 +364,8 @@ public final class DriveCore {
             Response r;
             try {
                 r = http.send(request.withToken(token));
+            } catch (DriveHttp.NotGoogle e) {
+                throw new Failed(Kind.INSPECTED);
             } catch (IOException e) {
                 throw new Failed(Kind.OFFLINE);
             } catch (RuntimeException e) {

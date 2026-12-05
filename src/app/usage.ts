@@ -1,4 +1,5 @@
 import { dayRule } from '../record/ops/common.ts';
+import { SYNC_NOTICE_ID } from './syncWords.ts';
 import { readLoggedTo, writeUsage, type UsageEvent } from '../record/ops/usage.ts';
 import { rulesInput } from '../record/read.ts';
 import type { Model } from '../record/model.ts';
@@ -107,6 +108,7 @@ export function startUsage(deps: AppDeps): Usage {
     wasOpen = open;
   });
   const stopTaps = deps.device.reminders?.onTapped?.(id => {
+    if (id === SYNC_NOTICE_ID) return;   // sync's notice (D-52a) is no reminder
     taps.push(id);
     if (deps.machine.state.kind === 'Open') flush(false);
   }) ?? (() => {});

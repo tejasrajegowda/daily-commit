@@ -1,6 +1,6 @@
 import type { DevicePort } from '../app/context.ts';
 import { browserPort } from './browser.ts';
-import type { DriveOptions, DriveTransport } from './drive.ts';
+import type { DriveOptions, DriveTransport, NetworkWatch } from './drive.ts';
 
 // Which device the app runs on. Inside the Android app, Capacitor has put its bridge on the page
 // before any script runs; anywhere else a browser stands in for the phone. The phone's port is
@@ -29,4 +29,16 @@ export async function driveTransport(
 ): Promise<DriveTransport | undefined> {
   if (platformOf(g) !== 'android') return undefined;
   return loadAndroid(options);
+}
+
+/**
+ * The phone's network watch for sync (D-52a), or none where there is none: inside the Android app it is the DriveSync
+ * plugin's, loaded only there; a browser has none.
+ */
+export async function networkWatch(
+  g: { readonly Capacitor?: { getPlatform?(): string } } = globalThis as { Capacitor?: { getPlatform?(): string } },
+  loadAndroid: () => Promise<NetworkWatch> = () => import('./android.ts').then(m => m.androidNetwork()),
+): Promise<NetworkWatch | undefined> {
+  if (platformOf(g) !== 'android') return undefined;
+  return loadAndroid();
 }

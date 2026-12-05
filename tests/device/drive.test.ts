@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { APPDATA_SCOPE, DriveFailed, capacitorDrive, type DriveError, type DriveSyncPlugin } from '../../src/device/drive.ts';
+import { APPDATA_SCOPE, DriveFailed, capacitorDrive, capacitorNetwork, type DriveError, type DriveSyncPlugin } from '../../src/device/drive.ts';
 import { toBase64url } from '../../src/vault/encoding.ts';
 import { driveTransport } from '../../src/device/index.ts';
 
 // The DriveSync plugin as the bridge carries it (Task 4.2's shapes), stood in by a plain object.
 // A failed call rejects with the kind as its code, as Capacitor does with call.reject(message, code).
 const rejectWith = (code: string) => Promise.reject(Object.assign(new Error(`Drive: ${code}`), { code }));
-const KINDS: readonly DriveError[] = ['offline', 'auth', 'quota', 'missing', 'server', 'refused'];
+const KINDS: readonly DriveError[] = ['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected'];
 
 interface Calls { readonly log: [string, unknown][] }
 function fakePlugin(over: Partial<DriveSyncPlugin> = {}): DriveSyncPlugin & Calls {
@@ -23,6 +23,8 @@ function fakePlugin(over: Partial<DriveSyncPlugin> = {}): DriveSyncPlugin & Call
     read: o => rec('read', o, { bytes: toBase64url(new Uint8Array([1, 2, 3])) }),
     remove: o => rec('remove', o, undefined),
     forget: () => rec('forget', undefined, undefined),
+    watchNetwork: o => rec('watchNetwork', o, undefined),
+    addListener: () => Promise.resolve({ remove: async () => {} }),
     ...over,
   };
 }
@@ -168,4 +170,47 @@ test('only the Android app gets a Drive transport; a browser gets none and never
   assert.ok(await driveTransport({ Capacitor: { getPlatform: () => 'android' } }, undefined, load));
   assert.equal(loads, 1);
   assert.equal(await driveTransport(), undefined);            // Node has no bridge
+});
+
+// D-52a: the phone's network changes, heard through the same plugin while asked.
+function fakeNetworkPlugin() {
+  const calls: string[] = [];
+  let listener: ((e: { readonly network?: unknown }) => void) | undefined;
+  return {
+    calls,
+    say: (e: { readonly network?: unknown }) => listener?.(e),
+    plugin: {
+      watchNetwork: async (o: { on: boolean }) => { calls.push(`watch ${o.on}`); },
+      addListener: async (_event: 'network', cb: (e: { readonly network?: unknown }) => void) => {
+        calls.push('listen');
+        listener = cb;
+        return { remove: async () => { calls.push('unlisten'); listener = undefined; } };
+      },
+    },
+  };
+}
+
+test('the network watch listens first, then asks; only a well-formed key is passed on; stopping ends both', async () => {
+  const f = fakeNetworkPlugin();
+  const heard: string[] = [];
+  const stop = capacitorNetwork(f.plugin).watch(k => heard.push(k));
+  await new Promise(res => setTimeout(res, 0));
+  assert.deepEqual(f.calls, ['listen', 'watch true']);
+  f.say({ network: '0123456789abcdef0123456789abcdef' });
+  for (const odd of [{}, { network: 7 }, { network: 'home-wifi' }, { network: '0123456789ABCDEF0123456789ABCDEF' }]) f.say(odd);
+  assert.deepEqual(heard, ['0123456789abcdef0123456789abcdef']);
+  stop();
+  stop();
+  await new Promise(res => setTimeout(res, 0));
+  assert.deepEqual(f.calls, ['listen', 'watch true', 'watch false', 'unlisten']);
+  f.say({ network: 'fedcba9876543210fedcba9876543210' });
+  assert.equal(heard.length, 1, 'nothing heard after the stop');
+});
+
+test('a watch stopped before the plugin answered never starts', async () => {
+  const f = fakeNetworkPlugin();
+  const stop = capacitorNetwork(f.plugin).watch(() => {});
+  stop();
+  await new Promise(res => setTimeout(res, 0));
+  assert.ok(!f.calls.includes('watch true'), f.calls.join(' '));
 });

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 const JAVA = join(import.meta.dirname, '..', '..', 'android', 'app', 'src', 'main', 'java', 'app', 'dailycommit');
 const read = (f: string) => readFileSync(join(JAVA, f), 'utf8');
-export const PLAIN = ['vault/VaultCore.java', 'vault/KeyStoreLike.java', 'vault/CopyFile.java', 'vault/Hkdf.java', 'vault/Codec.java', 'shell/HandOff.java', 'shell/LockWatch.java', 'shell/ShellFiles.java', 'sync/DriveCore.java', 'sync/DriveJson.java', 'sync/DriveHttp.java'];
+export const PLAIN = ['vault/VaultCore.java', 'vault/KeyStoreLike.java', 'vault/CopyFile.java', 'vault/Hkdf.java', 'vault/Codec.java', 'shell/HandOff.java', 'shell/LockWatch.java', 'shell/ShellFiles.java', 'sync/DriveCore.java', 'sync/DriveJson.java', 'sync/DriveHttp.java', 'sync/NetworkKey.java'];
 export const VAULT = [...PLAIN.filter(f => f.startsWith('vault/')), 'vault/AndroidKeys.java', 'vault/VaultPlugin.java'];
 
 test('the native cores are plain Java, so the JVM tests run them as they are', () => {
@@ -245,7 +245,7 @@ test('the refusing stubs answer every call with a refusal and put nothing on the
 });
 
 // DriveSync (Task 4.2): the app's one native door to the internet.
-const SYNC = ['sync/DriveCore.java', 'sync/DriveJson.java', 'sync/DriveHttp.java', 'sync/DriveSync.java'];
+const SYNC = ['sync/DriveCore.java', 'sync/DriveJson.java', 'sync/DriveHttp.java', 'sync/DriveSync.java', 'sync/NetworkKey.java', 'sync/NetworkWatch.java'];
 
 test('nothing in sync/ writes anything out: no log, no print, no stack trace', () => {
   for (const f of SYNC) assert.doesNotMatch(read(f), /\bLog\.|System\.(out|err)|printStackTrace/, f);
@@ -278,7 +278,7 @@ test('DriveSync is registered before the bridge is built', () => {
 test('DriveSync answers exactly the calls the transport needs', () => {
   const src = read('sync/DriveSync.java');
   const methods = [...src.matchAll(/@PluginMethod\s+public void (\w+)\(PluginCall/g)].map(m => m[1]).sort();
-  assert.deepEqual(methods, ['authorize', 'create', 'dry', 'forget', 'generateIds', 'list', 'read', 'remove', 'update']);
+  assert.deepEqual(methods, ['authorize', 'create', 'dry', 'forget', 'generateIds', 'list', 'read', 'remove', 'update', 'watchNetwork']);
   assert.match(src, /@CapacitorPlugin\(name = "DriveSync"\)/);
 });
 
@@ -470,6 +470,45 @@ test('the page can\'t read the app\'s files or content providers through Capacit
   assert.equal(constant(walls, 'CONTENT_PATHS'), '/_capacitor_content_');
 });
 
-test('a DriveSync left behind by a recreated activity stops its thread: no call of the old page runs on, no token stays with it', () => {
-  assert.match(methodBody(read('sync/DriveSync.java'), 'protected void handleOnDestroy()'), /^\s*worker\.shutdownNow\(\);\s*$/);
+test('a DriveSync left behind by a recreated activity stops its thread and its network watch: no call of the old page runs on, no token stays with it', () => {
+  assert.match(methodBody(read('sync/DriveSync.java'), 'protected void handleOnDestroy()'), /^\s*worker\.shutdownNow\(\);\s*network\.stop\(\);\s*$/);
+});
+
+// D-52 REVISED: the system proxy is followed through a CONNECT tunnel only, the pins as strict, no proxy credentials.
+test('DriveHttp follows the system proxy at each request, through an HTTP proxy (a CONNECT tunnel) or directly, never SOCKS', () => {
+  const http = liveLines(read('sync/DriveHttp.java'));
+  assert.match(http, /ProxySelector selector = proxies != null \? proxies : ProxySelector\.getDefault\(\);/);
+  assert.match(http, /Proxy proxy = route\(selector == null \? null : selector\.select\(URI\.create\(request\.url\(\)\)\)\);/);
+  assert.match(http, /HttpsURLConnection c = \(HttpsURLConnection\) url\.openConnection\(proxy\);/);
+  assert.equal([...http.matchAll(/openConnection\(/g)].length, 1);
+  // route() hands back a direct connection or an HTTP proxy, nothing else
+  const route = methodBody(read('sync/DriveHttp.java'), 'static Proxy route(List<Proxy> offered)');
+  assert.deepEqual([...route.matchAll(/return ([^;]+);/g)].map(m => m[1]), ['Proxy.NO_PROXY', 'Proxy.NO_PROXY', 'p']);
+  assert.match(route, /if \(p\.type\(\) == Proxy\.Type\.HTTP\) return p;/);
+  assert.doesNotMatch(http, /Proxy\.Type\.SOCKS|new Proxy\(/);
+  // proxy credentials are never asked for, offered or kept
+  assert.doesNotMatch(http, /Authenticator|PasswordAuthentication|Proxy-Authorization|setRequestProperty\("Proxy/);
+});
+
+test('a certificate that is not Google\'s ends the call as its own kind, before anything of the request is sent, and is not tried again', () => {
+  const http = liveLines(read('sync/DriveHttp.java'));
+  assert.match(http, /\} catch \(IOException e\) \{\s*if \(notGoogle\(e\)\) throw new NotGoogle\(\);\s*throw e;\s*\}/);
+  const core = liveLines(read('sync/DriveCore.java'));
+  const notGoogle = core.indexOf('} catch (DriveHttp.NotGoogle e) {');
+  assert.ok(notGoogle > 0 && notGoogle < core.indexOf('} catch (IOException e) {', notGoogle), 'NotGoogle is caught before any IOException');
+  assert.match(core.slice(notGoogle, notGoogle + 120), /throw new Failed\(Kind\.INSPECTED\);/);
+  assert.match(core, /OFFLINE, AUTH, QUOTA, EXISTS, MISSING, SERVER, REFUSED, INSPECTED;/);
+});
+
+test('the network watch hears only the default network, only while the page asks (unlocked), and changes nothing about routing', () => {
+  const watch = liveLines(read('sync/NetworkWatch.java'));
+  assert.equal([...watch.matchAll(/registerDefaultNetworkCallback\(/g)].length, 1);
+  assert.match(methodBody(read('sync/NetworkWatch.java'), 'synchronized void stop()'), /unregisterNetworkCallback\(/);
+  assert.doesNotMatch(watch, /requestNetwork|bindProcessToNetwork|setProcessDefaultNetwork|(?<!un)registerNetworkCallback\(|getActiveNetworkInfo|WifiManager|getSSID|getBSSID/);
+  const sync = read('sync/DriveSync.java');
+  const body = methodBody(sync, 'public void watchNetwork(PluginCall call)');
+  assert.match(body, /network\.start\(/);
+  assert.match(body, /network\.stop\(\);/);
+  assert.equal([...liveLines(sync).matchAll(/notifyListeners\(/g)].length, 1);
+  assert.match(liveLines(sync), /notifyListeners\("network", /);
 });

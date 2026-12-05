@@ -6,8 +6,11 @@
 /** One file in the app's Drive folder, as a listing gives it. */
 export interface DriveFile { readonly id: string; readonly name: string; readonly size: number }
 
-/** Why a Drive call failed: no connection, the grant is gone, Drive is full, no such file, Google's side, or anything else. */
-export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused';
+/**
+ * Why a Drive call failed: no connection, the grant is gone, Drive is full, no such file, Google's side, anything
+ * else, or the network showed a certificate that isn't Google's (it inspects secure traffic: nothing was sent, D-52a).
+ */
+export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused' | 'inspected';
 
 export interface DriveTransport {
   /** Gets a token for the app folder. Interactive may show Google's consent screen; otherwise it never does. */
@@ -26,7 +29,7 @@ export interface DriveTransport {
   forget(): Promise<void>;
 }
 
-const KINDS: ReadonlySet<unknown> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused']);
+const KINDS: ReadonlySet<unknown> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected']);
 
 /** The kind a Drive failure carries (an adapter's DriveFailed), or undefined for anything else, which is no Drive answer. */
 export function driveErrorOf(e: unknown): DriveError | undefined {

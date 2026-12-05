@@ -3,7 +3,7 @@ import type { StorageDeps } from '../record/db.ts';
 import { writePersisted } from '../record/ops/device.ts';
 import { readSync, writeSync } from '../record/ops/sync.ts';
 import { openStorage } from '../record/upgrade.ts';
-import { devicePort, driveTransport } from '../device/index.ts';
+import { devicePort, driveTransport, networkWatch } from '../device/index.ts';
 import { systemRandom, type Random } from '../vault/random.ts';
 import { minuteClock } from './clock.ts';
 import type { AppDeps, DevicePort } from './context.ts';
@@ -12,6 +12,7 @@ import { lockActions } from './lockNotes.ts';
 import { PHONE_ANSWER_MS } from './phoneAnswer.ts';
 import { recordStore } from './store.ts';
 import { appSync, type AppSync } from './sync.ts';
+import { SYNC_NOTICE_ID } from './syncWords.ts';
 
 // Builds what the app runs on: the phone's port inside the Android app, the browser's elsewhere.
 // Storage is opened through openStorage, so a record saved by a newer app is refused before
@@ -52,7 +53,12 @@ export function assemble(core: RecordCore, device: DevicePort, random: Random = 
   const sleep = device.sleep ?? ((ms: number) => new Promise<void>(done => setTimeout(done, ms)));
   let sync: AppSync | undefined;
   const store = recordStore(core, () => sync?.wrote());
-  sync = appSync({ core, random, drive: () => googleDrive(core), onChange: () => store.changed() });
+  sync = appSync({
+    core, random, drive: () => googleDrive(core), onChange: () => store.changed(),
+    // D-52a: network moves heard while unlocked; the one notice, where the phone shows notifications
+    network: () => networkWatch(),
+    notify: async body => { await device.reminders?.showNow?.(SYNC_NOTICE_ID, body); },
+  });
   const machine = lockMachine({ core, plugin: device.plugin, close: { files: device.files, sleep, appVersion }, answerMs, sync });
   return { core, machine, lock: lockActions(machine, device.timing), store, clock: minuteClock(core.now), device, random, appVersion, sync };
 }

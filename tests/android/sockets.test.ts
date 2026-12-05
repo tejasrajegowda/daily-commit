@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  CONTROL_UID, counterAdd, counterRead, counterStart, counterStop, judgeCounters, parseCounters,
+  CONTROL_UID, counterAdd, counterRead, counterStart, counterStop, judgeCounters, parseCounters, PROXY_SETTINGS, proxyAddresses, proxyFrom, resolveCommand,
   SAMPLER_SCRIPT, hexAddress, judgeSockets, parseProcNet, parseSamples, resolvedFrom, uidOf, type Sample,
 } from '../../scripts/android/checks/sockets.ts';
 
@@ -208,4 +208,63 @@ test('counted Google: the app sent something, and every packet was TCP 443 or a 
   assert.ok(v.lines.some(l => /DNS 2/.test(l)), v.lines.join('\n'));
   assert.match(judgeCounters(parseCounters(counters(control(2) + appRules(10150, 0, 0, 0, 0))), [10150], 'google').problems.join('\n'), /nothing/);
   assert.match(judgeCounters(parseCounters(counters(control(2) + appRules(10150, 40, 2, 0, 45), control(2) + appRules(10150, 0, 0, 0, 0))), [10150], 'google').problems.join('\n'), /3 packet\(s\) .*not TCP 443/);
+});
+
+// D-52 REVISED: with a system proxy set, DriveSync tunnels through it, so run c allows TCP to the proxy's own address
+// and port, and nothing else beside Google's 443.
+test('the system proxy as the emulator\'s settings give it: none, a fixed host and port, or a PAC file the check can\'t follow', () => {
+  assert.equal(PROXY_SETTINGS, 'settings get global http_proxy; settings get global global_proxy_pac_url');
+  assert.deepEqual(proxyFrom('null\nnull\n'), { kind: 'none' });
+  assert.deepEqual(proxyFrom(':0\nnull\n'), { kind: 'none' });          // what Android writes when a proxy is cleared
+  assert.deepEqual(proxyFrom('\n\n'), { kind: 'none' });
+  assert.deepEqual(proxyFrom('10.0.2.2:3128\nnull\n'), { kind: 'fixed', host: '10.0.2.2', port: 3128 });
+  assert.deepEqual(proxyFrom('proxy.example:8080\r\nnull\r\n'), { kind: 'fixed', host: 'proxy.example', port: 8080 });
+  assert.deepEqual(proxyFrom('null\nhttp://wpad.example/proxy.pac\n'), { kind: 'pac' });
+  for (const odd of ['proxy.example\nnull\n', 'proxy.example:0\nnull\n', 'proxy.example:70000\nnull\n', 'a b:80\nnull\n', 'x;rm -rf /:80\nnull\n', '[::1]:8080\nnull\n']) {
+    assert.deepEqual(proxyFrom(odd), { kind: 'unreadable' }, odd);
+  }
+});
+
+test('the proxy\'s addresses: an address as it is, a name as ping found it; the lookup command takes a checked name only', () => {
+  assert.deepEqual([...proxyAddresses('10.0.2.2', '')], ['10.0.2.2']);
+  const pinged = 'R PING proxy.example (10.1.2.3) 56(84) bytes of data.\nR PING proxy.example(fd00::1) 56 data bytes\nR ping: unknown host proxy.example\n';
+  assert.deepEqual([...proxyAddresses('proxy.example', pinged)].sort(), ['10.1.2.3', 'fd00:0:0:0:0:0:0:1']);
+  assert.deepEqual([...proxyAddresses('proxy.example', 'R PING www.googleapis.com (142.250.183.10)\n')], []);   // another name's answer
+  assert.equal(resolveCommand('proxy.example'), 'echo "R $(ping -c 1 -W 1 proxy.example 2>&1 | head -n 1)"; echo "R $(ping6 -n -c 1 -W 1 proxy.example 2>&1 | head -n 1)"');
+  for (const bad of ['a b', 'x;reboot', '$(id)', '', '-c']) assert.throws(() => resolveCommand(bad), bad);
+});
+
+test('run c with a proxy: TCP to the proxy\'s address and port is allowed, and nothing else beside Google\'s 443', () => {
+  const proxy = { addresses: new Set(['10.0.2.2']), port: 3128 };
+  const google = { kind: 'google' as const, resolved: new Set(['142.250.183.10']) };
+  const viaProxy = TCP.replace('0AB7FA8E:01BB', '0202000A:0C38');           // 10.0.2.2:3128
+  const ok = judgeSockets(parsed(every(100, 20).map(at => sample(at, viaProxy))), 10150, { ...google, proxy });
+  assert.deepEqual(ok.problems, []);
+  assert.ok(ok.lines.some(l => /10\.0\.2\.2:3128/.test(l)), ok.lines.join(' | '));
+  // without the proxy set, the same socket fails
+  assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, viaProxy))), 10150, google).problems.join('\n'), /port 3128/);
+  // the proxy's address at another port, or another address at the proxy's port
+  const otherPort = TCP.replace('0AB7FA8E:01BB', '0202000A:1F90');
+  assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, otherPort))), 10150, { ...google, proxy }).problems.join('\n'), /port 8080/);
+  const otherAddress = TCP.replace('0AB7FA8E:01BB', '0302000A:0C38');
+  assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, otherAddress))), 10150, { ...google, proxy }).problems.join('\n'), /10\.0\.2\.3 is not/);
+  // UDP to the proxy is never allowed
+  const udp = UDP.replace('00000000:0000 07', '0202000A:0C38 01').replace('  1020 ', ' 10150 ');
+  assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, viaProxy, TCP6, udp))), 10150, { ...google, proxy }).problems.join('\n'), /udp/);
+  // a proxy named but not found: nothing can be checked against it
+  assert.match(judgeSockets(parsed(every(100, 20).map(at => sample(at, viaProxy))), 10150, { ...google, proxy: { addresses: new Set(), port: 3128 } }).problems.join('\n'), /the proxy resolved to nothing/);
+});
+
+test('counted with a proxy: its port is counted per uid, and its packets are not "other"', () => {
+  const add = counterAdd(10150, 3128);
+  for (const t of ['iptables', 'ip6tables']) assert.ok(add.includes(`${t} -w -A dc_count -p tcp -m owner --uid-owner 10150 --dport 3128`), t);
+  assert.ok(!counterAdd(10150).includes('3128'));
+  assert.equal(counterAdd(10150, 443), counterAdd(10150));                  // a proxy on 443 is already counted
+  for (const bad of [0, 70000, 1.5]) assert.throws(() => counterAdd(10150, bad), String(bad));
+  const proxyRule = (uid: number, n: number) => `-A dc_count -p tcp -m owner --uid-owner ${uid} -m tcp --dport 3128 -c ${n} ${n * 60}\n`;
+  const rows = parseCounters(counters(control(2) + appRules(10150, 0, 1, 0, 41) + proxyRule(10150, 40), control(2) + appRules(10150, 0, 0, 0, 0) + proxyRule(10150, 0)));
+  const v = judgeCounters(rows, [10150], 'google', 3128);
+  assert.deepEqual(v.problems, []);
+  assert.ok(v.lines.some(l => /proxy 40/.test(l)), v.lines.join('\n'));
+  assert.match(judgeCounters(rows, [10150], 'google').problems.join('\n'), /40 packet\(s\) .*not TCP 443/);
 });

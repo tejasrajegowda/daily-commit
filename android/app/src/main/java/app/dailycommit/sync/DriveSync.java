@@ -59,11 +59,13 @@ public class DriveSync extends Plugin {
     private ActivityResultLauncher<IntentSenderRequest> consent;
     private PluginCall waiting;                        // main thread only: the authorize call behind the consent screen
     private boolean dry;                               // worker thread only: the tests app's dry mode is on
+    private NetworkWatch network;
 
     @Override
     public void load() {
         client = Identity.getAuthorizationClient(getContext());
         core = live();
+        network = new NetworkWatch(getContext());
         // Registered while the bridge is being built, before the activity starts, as Android requires.
         consent = getBridge().registerForActivityResult(new ActivityResultContracts.StartIntentSenderForResult(), this::consented);
     }
@@ -71,11 +73,32 @@ public class DriveSync extends Plugin {
     /**
      * The activity is going (an overlay change or the system ending it). Calls of the old page still queued
      * are dropped and the one running is interrupted, so nothing runs on for a page that is gone; the thread
-     * ends, and the token held by this instance goes with it. The new activity's DriveSync starts empty.
+     * ends, and the token held by this instance goes with it. The network watch stops too. The new activity's
+     * DriveSync starts empty.
      */
     @Override
     protected void handleOnDestroy() {
         worker.shutdownNow();
+        network.stop();
+    }
+
+    /**
+     * { on } (D-52a): on, the page hears "network" { network: key } each time the phone's default network changes (the
+     * first: the network it is on now), so sync can run again by itself; off, it stops hearing. The page asks for it
+     * only while the record is unlocked, so nothing runs while locked; a recreated activity stops it too.
+     */
+    @PluginMethod
+    public void watchNetwork(PluginCall call) {
+        if (Boolean.TRUE.equals(call.getBoolean("on", false))) {
+            network.start(key -> {
+                JSObject o = new JSObject();
+                o.put("network", key);
+                notifyListeners("network", o);
+            });
+        } else {
+            network.stop();
+        }
+        call.resolve();
     }
 
     /** { interactive, scopes, account? } → { kind: "ready", account } or { kind: "auth" | "offline" | "refused" }. */

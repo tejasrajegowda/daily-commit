@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { SYNC_NOTICE_ID } from '../../src/app/syncWords.ts';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -106,6 +107,23 @@ test('"opened" is written each time the machine reaches Open, after unlock; a ta
   assert.equal((await deps.machine.unlock({ method: 'passphrase', text: PASSPHRASE })).kind, 'Open');
   await usage.idle();
   assert.deepEqual(await types(r.core), ['opened', 'opened', 'reminder-tapped', 'reminder-tapped']);
+  usage.stop();
+});
+
+test('D-52a: a tap on the sync notice is not a reminder: nothing is written for it', async () => {
+  const r = await realRecord();
+  const phone = fakePhone();
+  const deps = onPhone(testDeps(r.core).deps, phone.port);
+  await r.core.lock();
+  deps.machine.follow();
+  const usage = startUsage(deps);
+  phone.tap(SYNC_NOTICE_ID);                                         // tapped while locked: not even held
+  await usage.idle();
+  assert.equal((await deps.machine.unlock({ method: 'passphrase', text: PASSPHRASE })).kind, 'Open');
+  await usage.idle();
+  phone.tap(SYNC_NOTICE_ID);                                         // tapped while open
+  await usage.idle();
+  assert.deepEqual(await types(r.core), ['opened']);
   usage.stop();
 });
 

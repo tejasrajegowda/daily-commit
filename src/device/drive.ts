@@ -2,14 +2,18 @@ import { fromBase64url, toBase64url } from '../vault/encoding.ts';
 
 // The one door between the sync engine and Google Drive. The engine knows only DriveTransport; on
 // Android it is the DriveSync plugin (the app's only native network code), adapted here. Bytes cross
-// the bridge as base64url, every failure comes back as DriveFailed with one of six kinds, and an
+// the bridge as base64url, every failure comes back as DriveFailed with one of seven kinds, and an
 // answer of the wrong shape is refused rather than passed on.
+// The same plugin hears the phone's network changes while asked (D-52a): capacitorNetwork, below.
 
 /** One file in the app's Drive folder, as a listing gives it. */
 export interface DriveFile { readonly id: string; readonly name: string; readonly size: number }
 
-/** Why a Drive call failed: no connection, the grant is gone, Drive is full, no such file, Google's side, or anything else. */
-export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused';
+/**
+ * Why a Drive call failed: no connection, the grant is gone, Drive is full, no such file, Google's side, anything
+ * else, or the network showed a certificate that isn't Google's (it inspects secure traffic: nothing was sent, D-52a).
+ */
+export type DriveError = 'offline' | 'auth' | 'quota' | 'missing' | 'server' | 'refused' | 'inspected';
 
 export interface DriveTransport {
   /** Gets a token for the app folder. Interactive may show Google's consent screen; otherwise it never does. */
@@ -51,6 +55,39 @@ export interface DriveSyncPlugin {
   read(o: { id: string }): Promise<{ readonly bytes: string }>;
   remove(o: { id: string }): Promise<void>;
   forget(): Promise<void>;
+  /** D-52a: on, the plugin tells "network" each time the phone's default network changes; off, it stops */
+  watchNetwork(o: { on: boolean }): Promise<void>;
+  addListener(event: 'network', listener: (e: { readonly network?: unknown }) => void): Promise<{ remove(): Promise<void> }>;
+}
+
+/**
+ * Hears the phone's network changes (D-52a): `watch` calls back with each new network's key (a digest that names
+ * nothing; the first is the network the phone is on) until the way to stop it is called.
+ */
+export interface NetworkWatch {
+  watch(onChange: (network: string) => void): () => void;
+}
+
+const NETWORK_KEY = /^[0-9a-f]{32}$/;
+
+/** The Android NetworkWatch over the DriveSync plugin: listening first, then asking, so the first network is heard. */
+export function capacitorNetwork(plugin: Pick<DriveSyncPlugin, 'watchNetwork' | 'addListener'>): NetworkWatch {
+  return {
+    watch(onChange) {
+      let stopped = false;
+      const handle = plugin.addListener('network', e => {
+        const key = typeof e === 'object' && e !== null ? e.network : undefined;
+        if (!stopped && typeof key === 'string' && NETWORK_KEY.test(key)) onChange(key);
+      });
+      void handle.then(() => (stopped ? undefined : plugin.watchNetwork({ on: true }))).catch(() => {});
+      return () => {
+        if (stopped) return;
+        stopped = true;
+        void handle.then(h => h.remove()).catch(() => {});
+        void plugin.watchNetwork({ on: false }).catch(() => {});
+      };
+    },
+  };
 }
 
 export interface DriveOptions {
@@ -60,9 +97,9 @@ export interface DriveOptions {
   readonly onAccount?: (account: string) => void;
 }
 
-const KINDS: ReadonlySet<string> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused']);
+const KINDS: ReadonlySet<string> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected']);
 
-/** The kind a rejection carries; a code outside the six (or none) is refused. */
+/** The kind a rejection carries; a code outside the seven (or none) is refused. */
 function kindOf(e: unknown): DriveError {
   const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
   return typeof code === 'string' && KINDS.has(code) ? (code as DriveError) : 'refused';

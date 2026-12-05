@@ -48,7 +48,7 @@ export interface NotifyBridge {
   getPending(): Promise<{ readonly notifications: readonly { readonly id: number }[] }>;
   cancel(o: { notifications: { id: number }[] }): Promise<void>;
   checkExactNotificationSetting(): Promise<{ readonly exact_alarm: string }>;
-  schedule(o: { notifications: NotificationSpec[] }): Promise<unknown>;
+  schedule(o: { notifications: (NotificationSpec | NowSpec)[] }): Promise<unknown>;
   getDeliveredNotifications(): Promise<{ readonly notifications: readonly { readonly id: number }[] }>;
   addListener(event: 'localNotificationActionPerformed', cb: (action: { readonly notification: { readonly id: number } }) => void): Promise<PluginListenerHandle>;
 }
@@ -63,6 +63,9 @@ export interface NotificationSpec {
   readonly isExactNotification: boolean;
   readonly schedule: { readonly at: Date; readonly allowWhileIdle: boolean };
 }
+
+/** One notification shown at once (no schedule: the plugin shows it now); nothing else is ever set. */
+export type NowSpec = Omit<NotificationSpec, 'schedule' | 'isExactNotification'>;
 
 /** The notification title, always (C1). */
 export const TITLE = 'Daily Commit';
@@ -170,6 +173,12 @@ export function androidPortWith(b: Bridges): DevicePort {
       // Task 9: the ids still in the tray, and taps on the app's notifications (the plugin keeps a cold-start tap until a listener is added).
       delivered: async () => (await b.notify.getDeliveredNotifications()).notifications.map(n => n.id),
       onTapped: cb => stopOn(b.notify.addListener('localNotificationActionPerformed', a => cb(a.notification.id))),
+      // D-52a: sync's one notice, now; only where Android already allows notifications (the Shell asks, never the plugin)
+      async showNow(id, body) {
+        if (!(await shell.notificationsAllowed()).allowed) return 'not-allowed';
+        await b.notify.schedule({ notifications: [{ id, title: TITLE, body, channelId: CHANNEL, autoCancel: true }] });
+        return 'shown';
+      },
     },
   };
 }

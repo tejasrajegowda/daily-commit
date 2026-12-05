@@ -8,6 +8,10 @@
 // (review R4). So each run also counts the app's packets in the kernel (iptables / ip6tables owner rules on
 // the userdebug image, a chain of their own first in OUTPUT): every packet is counted however short-lived it
 // is. The counters decide whether the app sent anything; the sampler says to whom.
+//
+// D-52 REVISED: DriveSync follows the system proxy through a CONNECT tunnel. When the emulator has a proxy set, run c
+// also allows TCP to the proxy's own address and port (and counts that port), nothing else. A PAC file can't be
+// followed by the check (the proxy it picks isn't known here), so a run with one set fails, saying so.
 import { adbOnTestPhone } from '../drive.ts';
 
 export type Proto = 'tcp' | 'tcp6' | 'udp' | 'udp6';
@@ -147,18 +151,61 @@ export function uidOf(pmOut: string, id: string): number | undefined {
 
 export const DRIVE_NAME = 'www.googleapis.com';
 
-/** Every address ping named for www.googleapis.com in the resolve file ("R <ping's first line>"). */
-export function resolvedFrom(text: string): Set<string> {
+/** Every address ping named for `name` (www.googleapis.com unless named) in a resolve file ("R <ping's first line>"). */
+export function resolvedFrom(text: string, name: string = DRIVE_NAME): Set<string> {
   const out = new Set<string>();
-  for (const line of text.split(/\r?\n/)) {
-    const m = /^R PING www\.googleapis\.com\s*\(([0-9A-Fa-f:.]+)\)/.exec(line.trim());
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const line = new RegExp(`^R PING ${escaped}\\s*\\(([0-9A-Fa-f:.]+)\\)`);
+  for (const raw of text.split(/\r?\n/)) {
+    const m = line.exec(raw.trim());
     const a = m?.[1] === undefined ? undefined : normalAddress(m[1]);
     if (a !== undefined) out.add(a);
   }
   return out;
 }
 
-export type Expect = { readonly kind: 'none' } | { readonly kind: 'google'; readonly resolved: ReadonlySet<string> };
+/** The system proxy, read on the emulator: http_proxy (host:port), then the PAC file's address. */
+export const PROXY_SETTINGS = 'settings get global http_proxy; settings get global global_proxy_pac_url';
+
+export type ProxySetting =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'fixed'; readonly host: string; readonly port: number }
+  /** a PAC file: the proxy it picks can't be known here, so the check can't judge the run */
+  | { readonly kind: 'pac' }
+  /** a setting the check doesn't read (fails closed) */
+  | { readonly kind: 'unreadable' };
+
+/** A host name or an IPv4 address, as the check passes it to ping: letters, digits, dots and dashes only. */
+const HOST = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})$/;
+const unset = (v: string | undefined) => v === undefined || v === '' || v === 'null' || v === ':0';
+
+/** What PROXY_SETTINGS printed: no proxy, a fixed host and port, a PAC file, or something unreadable. */
+export function proxyFrom(out: string): ProxySetting {
+  const [http, pac] = out.split(/\r?\n/).map(l => l.trim());
+  if (!unset(pac)) return { kind: 'pac' };
+  if (unset(http)) return { kind: 'none' };
+  const m = /^([^:\s]+):(\d{1,5})$/.exec(http ?? '');
+  const port = Number(m?.[2]);
+  if (m === null || !HOST.test(m[1] ?? '') || !Number.isInteger(port) || port < 1 || port > 65535) return { kind: 'unreadable' };
+  return { kind: 'fixed', host: m[1] ?? '', port };
+}
+
+/** The command that looks `host` up once in each family, written as the sampler's resolve file is. A checked name only. */
+export function resolveCommand(host: string): string {
+  if (!HOST.test(host)) throw new Error('not a host name');
+  return `echo "R $(ping -c 1 -W 1 ${host} 2>&1 | head -n 1)"; echo "R $(ping6 -n -c 1 -W 1 ${host} 2>&1 | head -n 1)"`;
+}
+
+/** The proxy's addresses: an address as it is; a name, every address ping found for it (resolveCommand's output). */
+export function proxyAddresses(host: string, resolved: string): Set<string> {
+  const literal = normalAddress(host);
+  return literal !== undefined ? new Set([literal]) : resolvedFrom(resolved, host);
+}
+
+/** The system proxy DriveSync tunnels through: its addresses and its port. */
+export interface Proxied { readonly addresses: ReadonlySet<string>; readonly port: number }
+
+export type Expect = { readonly kind: 'none' } | { readonly kind: 'google'; readonly resolved: ReadonlySet<string>; readonly proxy?: Proxied };
 
 export interface Verdict {
   readonly problems: string[];
@@ -177,7 +224,8 @@ const MAX_GAP_S = 1.5;
 /**
  * The run's verdict, for the app's uid (two when a reinstall gave it a new one). The sampler must have worked (enough complete samples, no stall) or the check proves
  * nothing and fails. 'none': no socket of the app's uid at any time. 'google': at least one, and each is TCP
- * to port 443 at an address the name resolved to during the run; UDP or a listening socket never passes.
+ * to port 443 at an address the name resolved to during the run, or (a system proxy set) TCP to the proxy's
+ * address and port; UDP or a listening socket never passes.
  */
 export function judgeSockets(samples: readonly Sample[], uid: number | readonly number[], expect: Expect): Verdict {
   const uids = new Set(typeof uid === 'number' ? [uid] : uid);
@@ -211,6 +259,8 @@ export function judgeSockets(samples: readonly Sample[], uid: number | readonly 
     if (distinct.size > 0) problems.push(`${distinct.size} socket(s) of the app, where none may be: ${lines.join('; ')}`);
   } else {
     if (expect.resolved.size === 0) problems.push(`${DRIVE_NAME} resolved to nothing during the run, so no socket can be checked against it`);
+    const proxy = expect.proxy;
+    if (proxy !== undefined && proxy.addresses.size === 0) problems.push('the proxy resolved to nothing, so no socket can be checked against it');
     if (distinct.size === 0) problems.push('no socket of the app was seen while it was online: the run or the sampler did not work');
     for (const { row: r, states } of distinct.values()) {
       // the resolver hands its socket to the app's uid for the app's own lookups (the Drive host's): reported above, allowed
@@ -218,8 +268,14 @@ export function judgeSockets(samples: readonly Sample[], uid: number | readonly 
       const why: string[] = [];
       if (r.proto === 'udp' || r.proto === 'udp6') why.push('udp');
       if (r.state === '0A') why.push('listening');
-      if (r.remotePort !== 443) why.push(`port ${r.remotePort}`);
-      if (expect.resolved.size > 0 && !expect.resolved.has(r.remote)) why.push(`${r.remote} is not an address ${DRIVE_NAME} resolved to`);
+      // the one other peer allowed: the system proxy DriveSync tunnels through, at its own port
+      const toProxy = proxy !== undefined && r.remotePort === proxy.port && proxy.addresses.has(r.remote);
+      if (!toProxy) {
+        if (r.remotePort !== 443) why.push(`port ${r.remotePort}`);
+        if (expect.resolved.size > 0 && !expect.resolved.has(r.remote)) {
+          why.push(`${r.remote} is not an address ${DRIVE_NAME}${proxy !== undefined ? ' or the proxy' : ''} resolved to`);
+        }
+      }
       if (why.length) problems.push(`${describe(r, states)}: ${why.join(', ')}`);
     }
   }
@@ -295,13 +351,19 @@ export function counterStart(): string {
     + `${t} -w -A ${COUNT_CHAIN} -m owner --uid-owner ${CONTROL_UID}`).join('; ');
 }
 
-/** The rules for one uid of the app: TCP 443, DNS over UDP and TCP, and everything. They count and pass every packet. */
-export function counterAdd(uid: number): string {
+/**
+ * The rules for one uid of the app: TCP 443, DNS over UDP and TCP, the system proxy's port when one is set (and isn't
+ * 443), and everything. They count and pass every packet.
+ */
+export function counterAdd(uid: number, proxyPort?: number): string {
   if (!Number.isInteger(uid) || uid < 1) throw new Error('not a uid');
+  if (proxyPort !== undefined && (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535)) throw new Error('not a port');
+  const proxied = proxyPort !== undefined && proxyPort !== 443 ? proxyPort : undefined;
   return FAMILIES.map(({ tool: t }) => [
     `${t} -w -A ${COUNT_CHAIN} -p tcp -m owner --uid-owner ${uid} --dport 443`,
     `${t} -w -A ${COUNT_CHAIN} -p udp -m owner --uid-owner ${uid} --dport 53`,
     `${t} -w -A ${COUNT_CHAIN} -p tcp -m owner --uid-owner ${uid} --dport 53`,
+    ...(proxied !== undefined ? [`${t} -w -A ${COUNT_CHAIN} -p tcp -m owner --uid-owner ${uid} --dport ${proxied}`] : []),
     `${t} -w -A ${COUNT_CHAIN} -m owner --uid-owner ${uid}`,
   ].join('; ')).join('; ');
 }
@@ -350,9 +412,11 @@ export function parseCounters(text: string): CounterRow[] {
 /**
  * The counters' verdict for the app's uids. The control must have counted in both families (or the rules count
  * nothing and prove nothing), and every uid of the app must have had its rules from the start. 'none': not one
- * packet of the app. 'google': some, and every one TCP 443 or a DNS lookup (the sampler checks the addresses).
+ * packet of the app. 'google': some, and every one TCP 443, a DNS lookup, or (a system proxy set) TCP to the proxy's
+ * port (the sampler checks the addresses).
  */
-export function judgeCounters(rows: readonly CounterRow[], uids: readonly number[], expect: 'none' | 'google'): { readonly problems: string[]; readonly lines: string[] } {
+export function judgeCounters(rows: readonly CounterRow[], uids: readonly number[], expect: 'none' | 'google', proxyPort?: number): { readonly problems: string[]; readonly lines: string[] } {
+  const proxied = proxyPort !== undefined && proxyPort !== 443 ? proxyPort : undefined;
   const problems: string[] = [];
   const lines: string[] = [];
   if (uids.length === 0) problems.push('counters: the uid of the app is not known');
@@ -369,8 +433,9 @@ export function judgeCounters(rows: readonly CounterRow[], uids: readonly number
       if (all === undefined) { problems.push(`counters: no IPv${family} counter for uid ${uid} (it changed after the counters started)`); continue; }
       const tls = of('tcp', 443)?.packets ?? 0;
       const dns = (of('udp', 53)?.packets ?? 0) + (of('tcp', 53)?.packets ?? 0);
-      const rest = Math.max(0, all.packets - tls - dns);
-      lines.push(`IPv${family} uid ${uid}: ${all.packets} packet(s), ${all.bytes} bytes (TCP 443 ${tls}, DNS ${dns}, other ${rest})`);
+      const viaProxy = proxied === undefined ? 0 : of('tcp', proxied)?.packets ?? 0;
+      const rest = Math.max(0, all.packets - tls - dns - viaProxy);
+      lines.push(`IPv${family} uid ${uid}: ${all.packets} packet(s), ${all.bytes} bytes (TCP 443 ${tls}, DNS ${dns}, ${proxied === undefined ? '' : `proxy ${viaProxy}, `}other ${rest})`);
       sent += all.packets;
       other += rest;
       if (expect === 'none' && all.packets > 0) problems.push(`counters: the app sent ${all.packets} packet(s) over IPv${family} (TCP 443 ${tls}, DNS ${dns}, other ${rest}) where none may be`);
@@ -378,7 +443,7 @@ export function judgeCounters(rows: readonly CounterRow[], uids: readonly number
   }
   if (expect === 'google') {
     if (uids.length > 0 && sent === 0) problems.push('counters: the app sent nothing while it was online: the run did not reach Drive');
-    if (other > 0) problems.push(`counters: the app sent ${other} packet(s) that were not TCP 443 or a DNS lookup`);
+    if (other > 0) problems.push(`counters: the app sent ${other} packet(s) that were not TCP 443${proxied === undefined ? '' : ' to Google or the proxy'} or a DNS lookup`);
   }
   return { problems, lines };
 }

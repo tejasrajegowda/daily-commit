@@ -74,6 +74,8 @@ export interface ReminderPort {
   delivered?(): Promise<readonly number[]>;
   /** calls back with the alarm id each time one of the app's notifications is tapped; returns the way to stop */
   onTapped?(cb: (id: number) => void): () => void;
+  /** shows one notification at once (D-52a: sync's one notice); never asks Android's question; 'not-allowed' shows nothing */
+  showNow?(id: number, body: string): Promise<'shown' | 'not-allowed'>;
 }
 
 /** The phone, or the browser standing in for it. */
@@ -133,6 +135,7 @@ export type ScreenId = 'today' | 'look' | 'habit' | 'week' | 'month' | 'diary' |
   | 'restore' | 'secret' | 'reminders';
 
 export { startReminders, readNotifAsked, writeNotifAsked } from './reminders.ts';
+export { INSPECTED_NOTICE, LOST_DEVICE_STEPS, noteWords, REMOVE_EXPLAIN, REMOVE_FULL_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_WORDS_OFF_EXPLAIN, STATUS_WORDS } from './syncWords.ts';
 
 export interface Nav {
   readonly screen: ScreenId;

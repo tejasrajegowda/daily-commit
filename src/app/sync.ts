@@ -1,5 +1,6 @@
 import type { RecordCore } from '../record/core.ts';
-import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readVaultRow, syncStore, vaultOrigin } from '../record/ops/sync.ts';
+import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readSync, readVaultRow, syncStore, vaultOrigin, writeSync } from '../record/ops/sync.ts';
+import { INSPECTED_NOTICE } from './syncWords.ts';
 import { tick } from '../sync/merge/hlc.ts';
 import { Approver, type MasterDoor } from '../sync/keys/joinFlow.ts';
 import { approverVault, driveChannel, type FinishJoinDeps } from '../sync/engine/joinOverDrive.ts';
@@ -29,14 +30,46 @@ import type { Random } from '../vault/random.ts';
 /** What an unlock hands sync: a full device's imports of M (present only when the vault has sync on), or a device without the words. */
 export type SessionKeys = { readonly sync?: SyncMaster | undefined } | WordsOffKeys;
 
+/** Hears the phone's network changes (device/drive.ts NetworkWatch): each new network's key until stopped. */
+export interface NetworkWatchPort {
+  watch(onChange: (network: string) => void): () => void;
+}
+
 export interface AppSyncDeps {
   readonly core: RecordCore;
   /** the way to Drive, made on first use and only while sync is on here; undefined where there is none (a browser) */
   readonly drive: () => Promise<DriveTransport | undefined>;
   readonly random: Random;
   readonly timers?: Timers;
+  /** the clock automatic runs back off on; Date.now unless a test moves time */
+  readonly now?: () => number;
   /** told whenever the status changed or a run ended (received lines may have changed the record) */
   readonly onChange?: () => void;
+  /**
+   * D-52a: the phone's network watch, made on first use (a session with sync on), heard only while the record is open;
+   * undefined where there is none (a browser)
+   */
+  readonly network?: () => Promise<NetworkWatchPort | undefined>;
+  /** D-52a: one notification, shown at once (the phone's tray); none where there is no tray */
+  readonly notify?: (body: string) => Promise<void>;
+}
+
+/** The device row naming the networks already told they inspect secure traffic: their digests only (D-52a). */
+export const TOLD_NETWORKS = 'told_networks';
+/** At most this many kept: the oldest goes first. */
+export const MAX_TOLD = 32;
+const NETWORK_KEY = /^[0-9a-f]{32}$/;
+
+/** The networks already told, as kept on this device; none when nothing (or something unreadable) is kept. */
+async function readTold(core: RecordCore): Promise<string[]> {
+  const v = await readSync(core.db, TOLD_NETWORKS).catch(() => undefined);
+  if (typeof v !== 'string') return [];
+  try {
+    const list: unknown = JSON.parse(v);
+    return Array.isArray(list) ? list.filter((k): k is string => typeof k === 'string' && NETWORK_KEY.test(k)) : [];
+  } catch {
+    return [];
+  }
 }
 
 export interface AppSync {
@@ -206,7 +239,43 @@ export function appSync(deps: AppSyncDeps): AppSync {
     };
   }
 
-  const handle = startSync({ begin, onChange: changed, ...(deps.timers !== undefined ? { timers: deps.timers } : {}) });
+  /** D-52a: the network watch, made once, on the first session with sync on; a stop asked before it is made stops it at once */
+  let madeWatch: Promise<NetworkWatchPort | undefined> | undefined;
+  const watchNetwork = deps.network === undefined ? undefined : (onChange: (network: string) => void): (() => void) => {
+    let stop: (() => void) | undefined;
+    let ended = false;
+    void (madeWatch ??= deps.network!()).then(w => {
+      if (!ended && w !== undefined) stop = w.watch(onChange);
+    }).catch(() => {});
+    return () => {
+      ended = true;
+      stop?.();
+      stop = undefined;
+    };
+  };
+
+  /**
+   * D-52a: a run ended because this network inspects secure traffic. The notification is shown once per network, ever:
+   * the network's digest is kept on this device first (never exported, never in a backup), so it is never said twice.
+   * With no network heard yet there is nothing to tell it by: the status alone says it.
+   */
+  let telling: Promise<void> = Promise.resolve();
+  const onInspected = (network: string | undefined): void => {
+    if (network === undefined || !NETWORK_KEY.test(network)) return;
+    telling = telling.then(async () => {
+      const told = await readTold(core);
+      if (told.includes(network)) return;
+      await writeSync(core.db, TOLD_NETWORKS, JSON.stringify([...told, network].slice(-MAX_TOLD)));
+      await deps.notify?.(INSPECTED_NOTICE);
+    }).catch(() => {});
+  };
+
+  const handle = startSync({
+    begin, onChange: changed, onInspected,
+    ...(deps.timers !== undefined ? { timers: deps.timers } : {}),
+    ...(deps.now !== undefined ? { now: deps.now } : {}),
+    ...(watchNetwork !== undefined ? { watchNetwork } : {}),
+  });
 
   /** this unlock's context for work outside the runs (an approval, a removal): undefined unless sync is on and running */
   const context = async (): Promise<RunContext | undefined> => {
@@ -254,7 +323,10 @@ export function appSync(deps: AppSyncDeps): AppSync {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    settled: () => handle.settled(),
+    async settled() {
+      await handle.settled();
+      await telling;
+    },
     holding: () => handle.holding(),
     async approval(door) {
       const keys = held;

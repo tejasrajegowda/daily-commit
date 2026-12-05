@@ -193,6 +193,19 @@ test('INTERNET is allowed beside DriveSync, and refused without it', () => {
   assert.deepEqual(apkProblems({ ...syncApk(), manifest: cleanApk().manifest }), []);   // DriveSync without INTERNET is fine
 });
 
+const NETWORK_STATE = '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>';
+test('D-52a: hearing network changes (ACCESS_NETWORK_STATE) is allowed beside DriveSync only, as INTERNET is', () => {
+  const withState = (apk: ApkView): ApkView => ({ ...apk, manifest: apk.manifest.replace('<application', `${NETWORK_STATE}<application`) });
+  assert.deepEqual(apkProblems(withState(syncApk())), []);
+  has(apkProblems(withState(dexWith(d => d.delete('Lapp/dailycommit/sync/DriveSync;')))), /ACCESS_NETWORK_STATE/);
+  has(apkProblems(withState(syncApk({ dex: undefined }))), /ACCESS_NETWORK_STATE/);
+  has(apkProblems(withState(cleanApk())), /ACCESS_NETWORK_STATE/);
+  // still no Wi-Fi state, no location: the network watch reads neither
+  for (const p of ['ACCESS_WIFI_STATE', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'CHANGE_NETWORK_STATE']) {
+    has(apkProblems({ ...syncApk(), manifest: syncApk().manifest.replace('<application', `<uses-permission android:name="android.permission.${p}"/><application`) }), new RegExp(p));
+  }
+});
+
 test('a second class of ours reaching the network is refused; DriveHttp is the one, PageWalls may only use the cookie handler', () => {
   for (const [cls, body] of [
     ['Lapp/dailycommit/vault/VaultPlugin;', '|0000: new-instance v0, Ljava/net/URL; // type@0a01'],

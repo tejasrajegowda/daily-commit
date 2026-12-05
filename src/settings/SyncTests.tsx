@@ -1,5 +1,5 @@
 import { useState, useSyncExternalStore } from 'react';
-import { useApp, type AppSync, type SyncView } from '../app/context.ts';
+import { noteWords, STATUS_WORDS, useApp, type AppSync, type SyncView } from '../app/context.ts';
 
 // "Sync (tests)" (Ruling P10): a plain panel in Settings that drives sync on the emulator and the tablet's Tests user
 // before the real screens exist (they wait for the design talk). It is compiled only into the tests app: Settings
@@ -10,15 +10,7 @@ import { useApp, type AppSync, type SyncView } from '../app/context.ts';
 const OFF: SyncView = { status: 'off', notes: [] };
 const noSync = { subscribe: () => () => {}, view: () => OFF };
 
-const STATUS: Readonly<Record<SyncView['status'], string>> = {
-  'in-step': 'In step',
-  'catching-up': 'Will catch up',
-  offline: 'Will catch up when online',
-  'needs-account': 'Needs the Google account again',
-  'quota-full': 'Google Drive is full',
-  'update-app': 'Update the app to keep syncing',
-  off: 'Off',
-};
+const STATUS = STATUS_WORDS;
 
 const RESULT: Readonly<Record<string, string>> = {
   On: 'Sync is on.',
@@ -29,17 +21,6 @@ const RESULT: Readonly<Record<string, string>> = {
   NoDrive: 'There is no way to Google Drive here.',
 };
 
-function noteWords(n: SyncView['notes'][number]): string {
-  switch (n.kind) {
-    case 'refused': return `Some changes from device ${n.device.slice(0, 8)} were not taken.`;
-    case 'disputed': return `Device ${n.device.slice(0, 8)} has two approvals: join it again.`;
-    case 'waiting-for-update': return 'Some changes wait for this app to be updated.';
-    case 'refused-after-update': return 'The update did not take some of the changes that waited.';
-    case 'passphrase-changed': return 'The passphrase was changed on another device: use the new one here too.';
-    case 'removed-here': return 'This device was removed on another device. It no longer syncs.';
-    case 'new-key-waits': return 'Another device made a new sync key. New changes wait until this device is confirmed again.';
-  }
-}
 
 export function SyncTests() {
   const { sync } = useApp();

@@ -12,6 +12,9 @@
     <!-- The internet, for one purpose only: DriveSync, the app's one native door to Google's Drive host
          (sync, off until the user turns it on). The page itself gets no network (the walls in shell/). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Hearing that the phone moved to another network, so sync runs again by itself (DriveSync's network watch,
+         only while the record is unlocked). It reads no Wi-Fi name and no location; it opens nothing. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Only backup/latest.dcbak, the locked snapshot, is ever backed up (res/xml/data_extraction_rules.xml).
          There are no rules for Android 11 and older: the app needs Android 13. -->

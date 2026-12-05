@@ -414,6 +414,19 @@ public class DriveCoreTest {
     }
 
     @Test
+    public void aCertificateThatIsNotGooglesIsItsOwnKindAndIsNotRetried() {
+        // D-52 REVISED: a network that inspects secure traffic fails the pinned handshake; said once, never retried
+        http.fail(new DriveHttp.NotGoogle());
+        assertEquals(DriveCore.Kind.INSPECTED, kindOf(() -> drive.read(ID)));
+        assertEquals(1, http.sent.size());
+        assertTrue(pause.slept.isEmpty());
+        assertTrue("the token is kept: Google never saw it", tokens.cleared.isEmpty());
+        http.fail(new DriveHttp.NotGoogle());
+        assertEquals(DriveCore.Kind.INSPECTED, kindOf(() -> drive.list()));
+        assertEquals(2, http.sent.size());
+    }
+
+    @Test
     public void aRedirectOrAnythingUnexpectedIsRefused() {
         for (int code : new int[] { 301, 302, 307, 308, 400, 409, 410, 412 }) {
             http.sent.clear();
@@ -437,6 +450,7 @@ public class DriveCoreTest {
         expected.put(DriveCore.Kind.MISSING, "missing");
         expected.put(DriveCore.Kind.SERVER, "server");
         expected.put(DriveCore.Kind.REFUSED, "refused");
+        expected.put(DriveCore.Kind.INSPECTED, "inspected");
         assertEquals(expected, ids);
     }
 

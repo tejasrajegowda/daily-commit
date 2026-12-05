@@ -60,6 +60,8 @@ export interface ApkView {
 
 /** D-42: the internet for one purpose only, sync through Google Drive. INTERNET is allowed only when the APK holds DriveSync. */
 export const INTERNET = 'android.permission.INTERNET';
+/** D-52a: DriveSync's network watch hears that the phone moved to another network; like INTERNET, only beside DriveSync. */
+export const NETWORK_STATE = 'android.permission.ACCESS_NETWORK_STATE';
 const DRIVE_SYNC = 'Lapp/dailycommit/sync/DriveSync;';
 const DRIVE_CORE = 'Lapp/dailycommit/sync/DriveCore;';
 const MAIN_ACTIVITY = 'Lapp/dailycommit/MainActivity;';
@@ -96,6 +98,7 @@ const ALLOWED_PERMISSIONS = new Set([
   'android.permission.RECEIVE_BOOT_COMPLETED',   // the notification plugin's: reminders after a restart
   'android.permission.WAKE_LOCK',
   INTERNET,                                      // only beside DriveSync (internetProblems)
+  NETWORK_STATE,                                 // only beside DriveSync (internetProblems)
 ]);
 /** AndroidX's own permission is named after the app id, so it follows the id of the build being checked. */
 const receiverPermission = (id: string) => `${id}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`;
@@ -140,12 +143,16 @@ function dryProblems(dex: ReadonlyMap<string, string>): string[] {
   return problems;
 }
 
-/** INTERNET only when the APK holds DriveSync, the one door it is for (D-42). */
+/** INTERNET (D-42) and the network watch's ACCESS_NETWORK_STATE (D-52a) only when the APK holds DriveSync, the one door they are for. */
 function internetProblems(apk: ApkView): string[] {
-  const asked = tags(apk.manifest).some(t => (t.name === 'uses-permission' || t.name === 'uses-permission-sdk-23') && attr(t.attrs, 'android:name') === INTERNET);
-  if (!asked) return [];
-  if (apk.dex === undefined) return ['manifest: INTERNET is requested and the dex was not read to check it is for DriveSync'];
-  return apk.dex.has(DRIVE_SYNC) ? [] : [`manifest: INTERNET is requested without ${dotted(DRIVE_SYNC)} in the dex`];
+  const problems: string[] = [];
+  for (const [permission, name] of [[INTERNET, 'INTERNET'], [NETWORK_STATE, 'ACCESS_NETWORK_STATE']] as const) {
+    const asked = tags(apk.manifest).some(t => (t.name === 'uses-permission' || t.name === 'uses-permission-sdk-23') && attr(t.attrs, 'android:name') === permission);
+    if (!asked) continue;
+    if (apk.dex === undefined) problems.push(`manifest: ${name} is requested and the dex was not read to check it is for DriveSync`);
+    else if (!apk.dex.has(DRIVE_SYNC)) problems.push(`manifest: ${name} is requested without ${dotted(DRIVE_SYNC)} in the dex`);
+  }
+  return problems;
 }
 
 const dotted = (descriptor: string) => descriptor.replace(/^L/, '').replace(/;$/, '').replaceAll('/', '.');

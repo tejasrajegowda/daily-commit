@@ -16,11 +16,29 @@ import { statusOf, SyncNotes, type RunEnd, type SyncNote, type SyncStatus } from
 //   begins removed runs nothing and says so.
 // - Work that changes what runs seal under or upload (turning sync on, removing a device) is queued as an exclusive job
 //   between runs, with a signal a lock aborts at once (R5-2).
+// - D-52a: while unlocked with sync on, the phone's network changes are heard; a move to a new network (or the same one
+//   joined again) runs sync again by itself, a pull then a push, once the network has settled. The first network heard
+//   is the one the phone is on (the unlock's run covers it). Nothing is heard while locked: the watch starts with the
+//   session and stops with it.
 // Runs never overlap: each waits for the one before. A run that fails says a calm status and nothing else; the next
-// unlock or write tries again. The notes (design §6.2) are collected afresh at every unlock, each said once.
+// unlock, write or network move tries again. The automatic ones (after writes, after a move) back off after Google's
+// side failed (`server`, R4-10/11) or the network inspected secure traffic (`inspected`, D-52a: then only a new network
+// runs again at once), so no failure is ever retried in a loop; the unlock's run and the lock's push are the person's
+// and never held. The notes (design §6.2) are collected afresh at every unlock, each said once.
 
 /** How long writes must stop before their push (P12). */
 export const QUIET_MS = 5000;
+
+/** How long a new network must hold before its run, so a flap between two networks is one run. */
+export const NETWORK_SETTLE_MS = 3000;
+
+/** The waits before the next automatic run after 1, 2, 3 … failures in a row (the last one repeats). */
+export const BACKOFF_MS: readonly number[] = [30_000, 60_000, 120_000, 300_000, 900_000, 1_800_000];
+
+/** The wait after `tries` failures in a row. */
+export function backoffMs(tries: number): number {
+  return BACKOFF_MS[Math.min(Math.max(tries, 1), BACKOFF_MS.length) - 1] ?? BACKOFF_MS[BACKOFF_MS.length - 1]!;
+}
 
 /** Timers; setTimeout and clearTimeout unless a test moves time by hand. */
 export interface Timers {
@@ -53,6 +71,15 @@ export interface LifecycleDeps {
   readonly quietMs?: number;
   /** told after every run and every change of state: the screens draw the status again */
   readonly onChange?: () => void;
+  /**
+   * Hears the phone's network changes (D-52a), from a session's start to its end only: calls back with each network's
+   * key (the first: the network it is on); returns the way to stop. None where there is no way to hear them.
+   */
+  readonly watchNetwork?: (onChange: (network: string) => void) => () => void;
+  /** told each time a run ends because the network inspects secure traffic, with that network's key once heard (D-52a) */
+  readonly onInspected?: (network: string | undefined) => void;
+  /** the clock the backoff is measured on; Date.now unless a test moves time */
+  readonly now?: () => number;
 }
 
 /** What sync shows: one calm status, and the notes said this unlock (none with a count). */
@@ -91,6 +118,14 @@ interface Session {
   pulled: boolean;
   /** a pull found this device removed: nothing more runs in this session */
   off: boolean;
+  /** the network watch's way to stop, while it runs */
+  stopWatch?: (() => void) | undefined;
+  /** the key of the network the phone is on, once heard */
+  network?: string | undefined;
+  /** how the last finished run ended */
+  lastEnd?: RunEnd | undefined;
+  /** automatic runs wait until `until` after `tries` failures of `kind` in a row */
+  backoff?: { readonly kind: 'server' | 'inspected'; readonly tries: number; readonly until: number } | undefined;
 }
 
 export function startSync(deps: LifecycleDeps): SyncHandle {
@@ -98,10 +133,13 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   const quiet = deps.quietMs ?? QUIET_MS;
   const pull = deps.pull ?? pullOnce;
   const push = deps.push ?? pushOnce;
+  const now = deps.now ?? Date.now;
   let session: Session | undefined;
   /** moved on at every unlock and lock, so a begin() that ends after a lock opens nothing */
   let turn = 0;
   let timer: unknown;
+  /** the automatic run the timer will start pulls first (a network move asked for one) */
+  let timerPull = false;
   let chain: Promise<void> = Promise.resolve();
   let running = 0;
   /** an unlock still working out what it syncs with: a run is about to be queued, so settled() waits for it too */
@@ -124,6 +162,18 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   const stopTimer = (): void => {
     if (timer !== undefined) timers.clear(timer);
     timer = undefined;
+    timerPull = false;
+  };
+
+  /** Ends a session's network watch, if it runs. */
+  const stopWatching = (s: Session): void => {
+    const stop = s.stopWatch;
+    s.stopWatch = undefined;
+    try {
+      stop?.();
+    } catch {
+      // a watch that fails to stop hears nothing more here anyway: the session is gone
+    }
   };
 
   /** Queues a run after the one under way. */
@@ -137,15 +187,37 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   const ctxOf = (s: Session): PullCtx => ({ ...s.ctx, notes: s.notes, signal: s.controller.signal });
 
   /** Google's token for this session, once: a failure is the status, and the next run asks again. */
-  async function authorized(s: Session): Promise<boolean> {
-    if (s.authorized) return true;
+  async function authorized(s: Session): Promise<'ready' | RunEnd> {
+    if (s.authorized) return 'ready';
     const answer = await s.ctx.drive.authorize(false);
     if (answer === 'ready') {
       s.authorized = true;
-      return true;
+      return 'ready';
     }
     if (!s.controller.signal.aborted) show({ status: statusOf(answer) });
-    return false;
+    return answer;
+  }
+
+  /**
+   * What a finished run's end means for the automatic runs after it: Google's side failing or an inspecting network
+   * starts or lengthens the backoff, a run that went through clears it; anything else leaves it. An inspecting network
+   * is told to the app with the network it happened on (D-52a).
+   */
+  function settle(s: Session, end: RunEnd): void {
+    s.lastEnd = end;
+    if (end === 'server' || end === 'inspected') {
+      const tries = s.backoff?.kind === end ? s.backoff.tries + 1 : 1;
+      s.backoff = { kind: end, tries, until: now() + backoffMs(tries) };
+    } else if (end === 'done') {
+      s.backoff = undefined;
+    }
+    if (end === 'inspected') {
+      try {
+        deps.onInspected?.(s.network);
+      } catch {
+        // telling the app never stops sync
+      }
+    }
   }
 
   /** A run for session `s`: a pull first when asked or when the last one didn't read through (never at lock), then a push. */
@@ -157,8 +229,14 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       const keys = await s.ctx.refresh();
       if (!signal.aborted) s.ctx = { ...s.ctx, keys };
     };
+    /** how this run ended, once it did: what the backoff and the inspected word go by */
+    let end: RunEnd | undefined;
     try {
-      if (!(await authorized(s))) return;
+      const auth = await authorized(s);
+      if (auth !== 'ready') {
+        end = auth;
+        return;
+      }
       await refresh();
       if (signal.aborted) return;
       let status: SyncStatus | undefined;
@@ -168,6 +246,8 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
         if (r.status === 'off') {
           // removed on another device (or sync turned off here): the session ends, nothing more reaches Drive
           s.off = true;
+          stopTimer();
+          stopWatching(s);
           show({ status: 'off', notes: [...view.notes, ...r.notes] });
           return;
         }
@@ -176,6 +256,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
         s.pulled = r.end === 'done';
         show({ notes: [...view.notes, ...r.notes] });
         if (r.end !== 'done') {
+          end = r.end;
           show({ status: r.status });
           return;
         }
@@ -187,6 +268,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
         const published = await s.ctx.publish(ctxOf(s));
         if (signal.aborted) return;
         if (published !== 'done') {
+          end = published;
           show({ status: statusOf(published) });
           return;
         }
@@ -200,26 +282,69 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
         const tidied = await s.ctx.after(ctxOf(s));
         if (signal.aborted) return;
         if (tidied !== 'done') {
+          end = tidied;
           show({ status: statusOf(tidied) });
           return;
         }
       }
       if (pushed === 'done' || pushed === 'nothing') {
+        end = 'done';
         // what the pull said stands (update the app, catching up); a push alone after a full read is in step
         const before = status ?? view.status;
         show({ status: before === 'update-app' || before === 'catching-up' ? before : 'in-step' });
       } else {
+        end = pushed;
         show({ status: statusOf(pushed) });
       }
     } catch {
       // a fault that is no Drive answer (or the record locked under the run): calm, and tried again next time
       if (!signal.aborted) show({ status: 'catching-up' });
+    } finally {
+      if (end !== undefined && !signal.aborted) settle(s, end);
     }
+  }
+
+  /**
+   * An automatic run for session `s` (after writes, after a network move) in `ms` at the earliest, and not before the
+   * backoff ends. One timer: a later ask replaces it, keeping a pull either of them wanted.
+   */
+  function autoRun(s: Session, ms: number, withPull: boolean): void {
+    const pullToo = withPull || timerPull;
+    const wait = Math.max(ms, s.backoff === undefined ? 0 : s.backoff.until - now());
+    stopTimer();
+    timerPull = pullToo;
+    timer = timers.set(() => {
+      timer = undefined;
+      timerPull = false;
+      if (session === s) void enqueue(() => run(s, pullToo));
+    }, wait);
+  }
+
+  /** The phone's network changed (D-52a): the first heard is the one it is on; each later one runs sync again by itself. */
+  function networkChanged(s: Session, network: string): void {
+    if (session !== s || s.off || s.controller.signal.aborted) return;
+    const first = s.network === undefined;
+    s.network = network;
+    if (first) {
+      // the unlock's run covers the network the phone is on; one that already ended inspected is told with it now
+      if (s.lastEnd === 'inspected') {
+        try {
+          deps.onInspected?.(network);
+        } catch {
+          // telling the app never stops sync
+        }
+      }
+      return;
+    }
+    // another network may not inspect: its run goes at once; Google's own pacing (server) still holds
+    if (s.backoff?.kind === 'inspected') s.backoff = undefined;
+    autoRun(s, NETWORK_SETTLE_MS, true);
   }
 
   async function unlock(): Promise<void> {
       locked = false;
       stopTimer();
+      if (session !== undefined) stopWatching(session);
       session?.controller.abort();
       session = undefined;
       const mine = ++turn;
@@ -244,6 +369,12 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       session = s;
       show({ status: 'catching-up', notes: [] });
       void enqueue(() => run(s, true));
+      // heard from now until the session ends (a lock, the next unlock, this device found removed)
+      try {
+        s.stopWatch = deps.watchNetwork?.(network => networkChanged(s, network));
+      } catch {
+        s.stopWatch = undefined;   // no watch: sync still runs on unlock and after writes
+      }
   }
 
   return {
@@ -256,11 +387,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
     onWrite() {
       const s = session;
       if (s === undefined) return;   // locked, or sync off: no timer
-      stopTimer();
-      timer = timers.set(() => {
-        timer = undefined;
-        if (session === s) void enqueue(() => run(s, false));
-      }, quiet);
+      autoRun(s, quiet, false);
     },
 
     async onLock(budget) {
@@ -271,6 +398,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       const s = session;
       session = undefined;           // nothing of the session is held from here: the next run starts only at unlock
       if (s === undefined) return;
+      stopWatching(s);               // nothing is heard while locked
       // one push inside the lock's budget; a run already under way is that push's place in the queue
       const lockPush = enqueue(() => run(s, false, true));
       await Promise.race([budget.then(() => {}, () => {}), lockPush]);
