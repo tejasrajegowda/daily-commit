@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   codesProblem, digestProblem, fieldAfter, folderOf, joinEnded, lockScreenShown, pageLockShown, marksFromPage, marksFromScreen, markOf, ownerWords, PAIR_STEPS, pageMarks, pagePress, pageType, pairArgs,
-  PRESS_TEXT, pidOfUser, refusedOnceProblem, wordsOffProblems,
+  PRESS_TEXT, pidOfUser, refusedOnceProblem, wordsOffProblems, GOOGLE_ACCOUNT_WORDS, OWNER_WAIT_S, pairEndLine, screenAsleep, screenSplit,
 } from '../../scripts/android/checks/pairPlan.ts';
 
 // The two-device check's own logic (plan Task 6.2, prep): what it reads of each tests panel (by devtools on the
@@ -16,9 +16,9 @@ test('the steps follow the plan: the join words on, the record compared, removal
 });
 
 test('arguments: --dry (both sides on the emulator, the second in its own Android user), or live with the tablet\'s serial', () => {
-  assert.deepEqual(pairArgs(['--dry']), { dry: true, serial: undefined, from: 'brief' });
-  assert.deepEqual(pairArgs(['--tablet', 'R5CT123ABC']), { dry: false, serial: 'R5CT123ABC', from: 'brief' });
-  assert.deepEqual(pairArgs(['--dry', '--from', 'remove B']), { dry: true, serial: undefined, from: 'remove B' });
+  assert.deepEqual(pairArgs(['--dry']), { dry: true, serial: undefined, from: 'brief', standIn: false, ownerWaitS: OWNER_WAIT_S });
+  assert.deepEqual(pairArgs(['--tablet', 'R5CT123ABC']), { dry: false, serial: 'R5CT123ABC', from: 'brief', standIn: false, ownerWaitS: OWNER_WAIT_S });
+  assert.deepEqual(pairArgs(['--dry', '--from', 'remove B']), { dry: true, serial: undefined, from: 'remove B', standIn: false, ownerWaitS: OWNER_WAIT_S });
   assert.equal(pairArgs([]), undefined, 'live needs the tablet\'s serial');
   assert.equal(pairArgs(['--tablet', 'emulator-5556']), undefined, 'an emulator is not the tablet');
   assert.equal(pairArgs(['--dry', '--tablet', 'R5CT123ABC']), undefined);
@@ -142,4 +142,42 @@ test('the lock screen is told apart from the first screen on a screen read and o
   assert.equal(onPage(['LOCKED', 'Open'].join(NL)), true);
   assert.equal(onPage(['STEP 1 OF 4', 'Join a synced vault (tests)'].join(NL)), false);
   assert.equal(onPage(''), false);
+});
+
+test('live with a stand-in: the check presses both panels and compares the codes; the owner is left only Google\'s screens and the hand edits', () => {
+  assert.deepEqual(pairArgs(['--tablet', 'R5CT123ABC', '--stand-in']), { dry: false, serial: 'R5CT123ABC', from: 'brief', standIn: true, ownerWaitS: OWNER_WAIT_S });
+  assert.deepEqual(pairArgs(['--stand-in', '--tablet', 'R5CT123ABC', '--owner-wait', '90', '--from', 'remove B']), { dry: false, serial: 'R5CT123ABC', from: 'remove B', standIn: true, ownerWaitS: 90 });
+  assert.equal(pairArgs(['--dry', '--stand-in']), undefined, 'the dry run has its own stand-in');
+  assert.equal(pairArgs(['--tablet', 'R5CT123ABC', '--owner-wait', '0']), undefined);
+  assert.equal(pairArgs(['--tablet', 'R5CT123ABC', '--owner-wait', '3601']), undefined);
+  assert.equal(pairArgs(['--tablet', 'R5CT123ABC', '--owner-wait', 'soon']), undefined);
+  assert.equal(pairArgs(['--tablet', 'R5CT123ABC', '--owner-wait']), undefined);
+  assert.ok(OWNER_WAIT_S >= 60 && OWNER_WAIT_S <= 3600);
+});
+
+test('the tablet\'s screen read keeps only the tests app\'s nodes; of any other app it keeps only whether Google\'s screen is up', () => {
+  const n = (pkg: string, text: string) => ({ pkg, text });
+  const read = screenSplit([n('app.dailycommit.tests', 'Join a synced vault (tests)'), n('com.google.android.gms', 'Choose an account'), n('com.google.android.gms', 'someone@example.com'), n('com.android.systemui', '12:00')], 'app.dailycommit.tests');
+  assert.deepEqual(read.own, [n('app.dailycommit.tests', 'Join a synced vault (tests)')]);
+  assert.equal(read.google, true);
+  assert.equal(JSON.stringify(read).includes('example.com'), false, 'nothing of Google\'s screen is kept');
+  assert.equal(JSON.stringify(read).includes('Choose'), false);
+  assert.equal(screenSplit([n('app.dailycommit.tests', 'x'), n('com.android.systemui', 'y')], 'app.dailycommit.tests').google, false);
+});
+
+test('at Google\'s screen the owner is told what to tap in plain words, and the run\'s last line names how to go on', () => {
+  for (const line of GOOGLE_ACCOUNT_WORDS) assert.doesNotMatch(line, /CANARY|@|[0-9a-f]{32}/);
+  assert.ok(GOOGLE_ACCOUNT_WORDS.some(l => /tablet/.test(l) && /Tests user/.test(l) && /account/.test(l)));
+  assert.equal(pairEndLine({ failed: false, ownerAt: undefined, wall: '30.1' }), 'two-device pass: every step PASS (30.1 min)');
+  assert.equal(pairEndLine({ failed: true, ownerAt: undefined, wall: '3.0' }), 'two-device pass: FAIL (3.0 min)');
+  const owner = pairEndLine({ failed: true, ownerAt: 'B joins (words on)', wall: '12.5' });
+  assert.match(owner, /^two-device pass: OWNER NEEDED at "B joins \(words on\)" \(12\.5 min\)/);
+  assert.match(owner, /run\.ts pair --tablet <tablet serial> --stand-in --from "B joins \(words on\)"/);
+  assert.doesNotMatch(owner, /R5CT|RZ2Y/, 'the line never carries a serial');
+});
+test('the tablet\'s screen reads as asleep while it dozes or sleeps (the check then wakes it and waits before the keyguard)', () => {
+  assert.equal(screenAsleep('  mWakefulness=Dozing'), true);
+  assert.equal(screenAsleep('mWakefulness=Asleep\r\n'), true);
+  assert.equal(screenAsleep('  mWakefulness=Awake'), false);
+  assert.equal(screenAsleep(''), false, 'no answer: no key is pressed');
 });

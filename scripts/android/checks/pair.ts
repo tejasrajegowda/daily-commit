@@ -1,17 +1,22 @@
-// Task 6.2: the two-device pass. DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --dry | --tablet <serial> [--from <step>]
+// Task 6.2: the two-device pass. DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --dry | --tablet <serial> [--stand-in] [--owner-wait S] [--from <step>]
 // Behind the emulator's RAM gate (startEmulator), with the tests app only. Side A is the test emulator's tests app
 // (user 0), driven through devtools. Side B is read from its screen (the panel's ⟦mark=value⟧ tags) and pressed by
 // its buttons' words, exactly as the tablet is:
 // - live (--tablet): B is the tablet's Tests user, through the tablet lane (every command inside the gate's check
 //   that the Tests user is on screen); A talks to the tests Google account; the owner's hands do the joins and taps,
 //   told in plain words (pairPlan.ts ownerWords), and the check waits on both panels' marks;
+// - live with --stand-in: the check presses both panels itself (B's by their words on the tablet's Tests user, A's
+//   through devtools) and compares the two codes; it waits for the owner only where a person is needed: Google's
+//   screen on the tablet (its account chooser after the tests app's data is cleared; nothing of that screen is read
+//   but that it is Google's) and Step 2's hand edits (he creates <run folder>/owner-done when they are made). A wait
+//   that runs out stops the run with exit 3 and the command that carries on from that step;
 // - dry (--dry): B is the same emulator's second Android user, made for it, its tests app in dry mode; Drive is
 //   carried by the host between turns (DriveSync.dryFolder: the folder read after each side's turn and loaded into
 //   the next side's stand-in), while the side not in its turn is in the background, locked. The stand-in presses
 //   what the owner would.
 // What it keeps and prints: step names, statuses, marks (states, kinds, counts, digests), timings. Never a passphrase,
 // a code typed, a canary, an account or anything of the record: every line passes `leaks` first.
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { freemem } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
@@ -24,12 +29,13 @@ import { smokeSteps } from '../smoke.ts';
 import { dismissKeyguard, enterDigits, launch, openSettings, pastLock, pushSeed, restoreSeed, scrollTo, unlock, type RunCtx } from './a.ts';
 import { hierarchyOf, tabletAdb } from './guard.ts';
 import {
-  codesProblem, digestProblem, FIELD_LABEL, fieldAfter, folderOf, joinEnded, lockScreenShown, markOf, marksFromPage, marksFromScreen, ownerWords, PAIR_STEPS, pageFolder, pageMarks,
-  pageLockShown, pagePress, pageType, pairArgs, pidOfUser, PRESS_TEXT, refusedOnceProblem, wordsOffProblems, type Marks, type PairStep,
+  codesProblem, digestProblem, FIELD_LABEL, fieldAfter, folderOf, GOOGLE_ACCOUNT_WORDS, joinEnded, lockScreenShown, markOf, marksFromPage, marksFromScreen, ownerWords, PAIR_STEPS, pageFolder, pageMarks,
+  pageLockShown, pagePress, pageType, pairArgs, pairEndLine, pidOfUser, PRESS_TEXT, refusedOnceProblem, screenAsleep, screenSplit, wordsOffProblems, type Marks, type PairStep,
 } from './pairPlan.ts';
+import { runAccount } from './socketRuns.ts';
 import { seed, type Seed } from './seed.ts';
-import { CLEAR_TESTS_DATA, forTestsUser, TESTS_SCREEN_DUMP } from './shellAllow.ts';
-import { leaks, panelTurnOn } from './sync.ts';
+import { CLEAR_TESTS_DATA, forTestsUser, TESTS_SCREEN_DUMP, TESTS_WAKEFULNESS } from './shellAllow.ts';
+import { afterResetVerdict, authorizeScopes, leaks, panelTurnOn } from './sync.ts';
 
 /**
  * The first of the local ports the devtools calls take, one after another. Each call takes a new one: fetch keeps an
@@ -90,14 +96,28 @@ async function pageIn(user: number, expression: string, timeoutMs = 30_000): Pro
   }
 }
 
-/** The tablet's Tests user as a driver: every command through the tablet lane, the screen read whole. */
-function tabletDriver(serial: string): Emu {
+/** A step that needs the owner, who did not come in the time the run waits for him: the run stops (exit 3). */
+class OwnerNeeded extends Error {
+  constructor(what: string) {
+    super(what);
+    this.name = 'OwnerNeeded';
+  }
+}
+
+/**
+ * The tablet's Tests user as a driver: every command through the tablet lane, the screen read whole and split
+ * (screenSplit): only the tests app's nodes go on, and `google` hears whether Google's screen is up at each read.
+ */
+function tabletDriver(serial: string, google: (up: boolean) => void): Emu {
   const io: DeviceIo = {
     shell: command => tabletAdb(['-s', serial, 'shell', forTestsUser(command)]),
     execOut: () => new Uint8Array(0),
     dump() {
       const xml = hierarchyOf(tabletAdb(['-s', serial, 'shell', TESTS_SCREEN_DUMP]).out);
-      return xml === '' ? undefined : { xml: '', nodes: nodesOf(xml) };
+      if (xml === '') return undefined;
+      const read = screenSplit(nodesOf(xml), TESTS_ID);
+      google(read.google);
+      return { xml: '', nodes: read.own };
     },
     finger() { throw new Error('the fingerprint is the owner\'s'); },
   };
@@ -108,7 +128,7 @@ function tabletDriver(serial: string): Emu {
 export async function runPairCheck(rest: readonly string[]): Promise<number> {
   const args = pairArgs(rest);
   if (args === undefined) {
-    console.log(`usage: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --dry | --tablet <serial> [--from "<step>"]\n  steps: ${PAIR_STEPS.join(' · ')}`);
+    console.log(`usage: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --dry | --tablet <serial> [--stand-in] [--owner-wait S] [--from "<step>"]\n  steps: ${PAIR_STEPS.join(' · ')}`);
     return 2;
   }
   if (APP_ID !== TESTS_ID) {
@@ -145,7 +165,10 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
 
   // ---- the sides ----
   let userB = 10;                      // dry: the second Android user's id, read when it is made
-  const screenB: Emu = args.dry ? phone : tabletDriver(args.serial!);
+  let googleUp = false;                // live: Google's screen was up on the tablet at the last read
+  const screenB: Emu = args.dry ? phone : tabletDriver(args.serial!, up => { googleUp = up; });
+  /** Who presses the panels' buttons: the check (dry, or live with --stand-in), or the owner. */
+  const hands = args.dry || args.standIn;
   /** the folder the host carries between the sides (dry only) */
   let folder = '{"files":[]}';
   let front: 'A' | 'B' | undefined;
@@ -153,7 +176,53 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
   const marksA = async (): Promise<Marks | undefined> => {
     try { return marksFromPage(await pageIn(0, pageMarks(), 10_000)); } catch { return undefined; }
   };
-  const marksB = (): Marks => marksFromScreen(textsOf(screenB.dump()));
+  /**
+   * Live: Google's screen is up on the tablet (its account chooser, after the tests app's data was cleared). The owner
+   * is told what to tap and waited for; the screen is read for nothing but whether it is still Google's. A wait that
+   * runs out closes that screen with Back (no choice made) and stops the run for the owner.
+   */
+  const ownerAtGoogle = (): void => {
+    if (args.dry || !googleUp) return;
+    for (const w of GOOGLE_ACCOUNT_WORDS) say(`  OWNER NEEDED: ${w}`);
+    say(`  (waiting up to ${args.ownerWaitS} s)`);
+    const t0 = Date.now();
+    while (Date.now() - t0 < args.ownerWaitS * 1000) {
+      pause(2_000);
+      screenB.dump();
+      if (!googleUp) {
+        say(`  Google's screen was answered after ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+        pause(1_500);
+        return;
+      }
+    }
+    screenB.key('KEYCODE_BACK');
+    pause(2_000);
+    screenB.dump();
+    say(`  nobody answered Google's screen; it was closed with Back${googleUp ? ' (it is still up)' : ''}`);
+    throw new OwnerNeeded('Google\'s account screen on the tablet needs the owner');
+  };
+  /**
+   * Live: the tablet's screen woken if it fell asleep during a wait (the guarded wake presses power only while the
+   * screen reads as asleep), and its keyguard put away, so a read or a tap meets the app.
+   */
+  const wakeB = (): void => {
+    if (args.dry) return;
+    if (screenAsleep(tabletAdb(['-s', args.serial!, 'shell', TESTS_WAKEFULNESS]).out)) {
+      screenB.shell('input keyevent KEYCODE_WAKEUP');  // the guarded power key: pressed only while it reads as asleep
+      // the keyguard is put away only once the screen is on (put away at once, the app started behind it: 7 Dec run 1)
+      const t0 = Date.now();
+      while (screenAsleep(tabletAdb(['-s', args.serial!, 'shell', TESTS_WAKEFULNESS]).out) && Date.now() - t0 < 5_000) pause(500);
+      pause(1_000);
+    }
+    screenB.shell('wm dismiss-keyguard');
+  };
+  const marksB = (): Marks => {
+    wakeB();
+    const m = marksFromScreen(textsOf(screenB.dump()));
+    if (!googleUp) return m;
+    ownerAtGoogle();
+    return marksFromScreen(textsOf(screenB.dump()));
+  };
   const pressA = async (mark: string, nth = 0): Promise<void> => {
     const r = await pageIn(0, pagePress(mark, nth));
     if (r !== 'clicked') throw new Error(`A: ${mark} was ${String(r)}`);
@@ -164,11 +233,13 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
   };
   /** B's button by its words, scrolled into view first (the stand-in's press in the dry run). */
   const pressB = (mark: string): void => {
+    wakeB();
     const label = exact(PRESS_TEXT[mark]!);
     scrollTo(screenB, label);
     screenB.tap(label, 20_000);
   };
   const typeB = (mark: string, text: string): void => {
+    wakeB();
     const label = FIELD_LABEL[mark]!;
     scrollTo(screenB, exact(label));
     const field = fieldAfter(screenB.dump(), label);
@@ -254,7 +325,9 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
   const joinOnScreen = async (ms = 600_000): Promise<string | undefined> => {
     const t0 = Date.now();
     while (Date.now() - t0 < ms) {
-      const texts = textsOf(screenB.dump());
+      wakeB();
+      let texts = textsOf(screenB.dump());
+      if (googleUp) { ownerAtGoogle(); texts = textsOf(screenB.dump()); }
       const ended = joinEnded(markOf(marksFromScreen(texts), 'join-said'), lockScreenShown(texts));
       if (ended !== undefined) return ended;
       pause(1_500);
@@ -333,11 +406,12 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
   /** B's record open with its own code (the stand-in's; the owner's in the live run) and its panel shown. */
   const openB = async (): Promise<void> => {
     await toFront('B');
-    if (args.dry) {
+    if (hands) {
       try {
         if (!pastLock(screenB.dump())) enterDigits(screenB, B_CODE, 'Open');
         openSettings(screenB, ctx);
       } catch (err) {
+        if (!args.dry) throw err;
         // the tests app tags its lock machine's state (a kind only): says why B shows nothing
         const tagged = await pageIn(userB, `((document.querySelector('[data-tag="lock-state"]') || {}).textContent || 'no tag') + ' | ' + (document.documentElement.dataset.dcError || 'no error kept')`, 10_000).catch(() => 'not asked');
         ctx.save('b-not-open.txt', String(tagged));      // the run's own folder under .local (ignored); invented data only
@@ -357,6 +431,7 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
       front = undefined;
       await toFront('B');
     } else {
+      wakeB();
       tabletAdb(['-s', args.serial!, 'shell', CLEAR_TESTS_DATA]);
       tabletAdb(['-s', args.serial!, 'shell', forTestsUser(`am start -W -n ${TESTS_ID}/${ACTIVITY}`)], 120_000);
     }
@@ -370,21 +445,41 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     if (words.length === 0) return;
     for (const w of words) say(`  ${args.dry ? '(stand-in) ' : 'owner: '}${w}`);
   };
+  /**
+   * Live: waits for the owner to finish a step by hand. At a terminal he presses Enter; otherwise (a stand-in run, or
+   * no terminal) he, or the chat for him, creates the file <run folder>/owner-done, which is set aside once seen.
+   */
+  let ownerDone = 0;
   const waitOwner = async (prompt: string): Promise<void> => {
     if (args.dry) return;
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    try { await rl.question(`  ${prompt} (press Enter when done) `); } finally { rl.close(); }
+    if (!args.standIn && process.stdin.isTTY) {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try { await rl.question(`  ${prompt} (press Enter when done) `); } finally { rl.close(); }
+      return;
+    }
+    const flag = join(dir, 'owner-done');
+    say(`  OWNER NEEDED: ${prompt}; then create ${flag} (waiting up to ${args.ownerWaitS} s)`);
+    const t0 = Date.now();
+    while (Date.now() - t0 < args.ownerWaitS * 1000) {
+      if (existsSync(flag)) {
+        renameSync(flag, join(dir, `owner-done-${++ownerDone}.seen`));
+        say(`  the owner said done after ${((Date.now() - t0) / 1000).toFixed(0)} s`);
+        return;
+      }
+      pause(2_000);
+    }
+    throw new OwnerNeeded(`the owner's step was not done: ${prompt}`);
   };
 
   /** One join by approval: B asks, A approves with `wordsOn`, both tap; ends with B joined and opened, in step. */
   const joinByApproval = async (wordsOn: boolean): Promise<string[]> => {
     const problems: string[] = [];
     await freshB();
-    if (args.dry) {
+    if (hands) {
       typeB('join-code-input', B_CODE);
       pressB('join-start');
     }
-    const asked = await until('B', m => markOf(m, 'join-state') === 'requested', args.dry ? 60_000 : 600_000);
+    const asked = await until('B', m => markOf(m, 'join-state') === 'requested', args.dry ? 60_000 : hands ? 180_000 : 600_000);
     if (!asked.ok) return [`B did not ask to join: ${shownMarks(asked.last)}`];
     await openA();
     await pressA('approve-start');
@@ -401,12 +496,13 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
       return [codes];
     }
     await typeA('approve-secret', ctx.seed.passphrase);
-    if (args.dry) await pressA(wordsOn ? 'approve-on' : 'approve-off');
+    if (hands) await pressA(wordsOn ? 'approve-on' : 'approve-off');
     else await waitOwner(`tap "They match: approve, words ${wordsOn ? 'on' : 'off'}" on A`);
     const yes = await until('A', m => (markOf(m, 'approve-said') ?? '').startsWith('approved:'), args.dry ? 60_000 : 600_000);
     if (markOf(yes.last, 'approve-said') !== `approved:${wordsOn ? 'on' : 'off'}`) return [`A's approval: ${markOf(yes.last, 'approve-said') ?? 'none'}`];
     // B's tap and its last steps: dry behind A again (bringing B's user to the front restarts B's page, and the join
     // it holds lives only in that page); live on the tablet, where the owner taps
+    if (args.standIn) pressB('join-match');          // the stand-in's tap on the tablet, where the owner would tap
     const ended = args.dry ? await joinBehindA() : await joinOnScreen();
     if (ended !== 'join:Joined') return [`B's join: ${ended ?? 'none'}`];
     await toFront('B');
@@ -439,6 +535,7 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
   const started = Date.now();
   let failed = false;
   let booted = false;
+  let ownerAt: PairStep | undefined;
   const fromIndex = PAIR_STEPS.indexOf(args.from);
   const step = async (name: PairStep, body: () => Promise<string[]>): Promise<boolean> => {
     if (PAIR_STEPS.indexOf(name) < fromIndex) return true;
@@ -449,10 +546,12 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
       problems = await body();
     } catch (err) {
       problems = [err instanceof Error ? err.message : 'failed'];
+      if (err instanceof OwnerNeeded) ownerAt = name;
     }
     for (const p of problems) say(`  problem: ${p}`);
-    say(`${problems.length ? 'FAIL' : 'PASS'} ${name} (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
+    say(`${ownerAt === name ? 'OWNER' : problems.length ? 'FAIL' : 'PASS'} ${name} (${((Date.now() - t0) / 1000).toFixed(0)} s)`);
     if (problems.length) failed = true;
+    if (ownerAt === name) throw new OwnerNeeded(`stopped for the owner at "${name}"`);
     return problems.length === 0;
   };
 
@@ -482,6 +581,15 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
       restoreSeed(phone, ctx, SEED_NAME, true);
       front = 'A';
       await loadInto(0);
+      if (!args.dry) {
+        // the reset above (pm clear) makes Play services forget the account the tests app chose, and Google names none
+        // for a drive.appdata-only grant: one silent ask naming the emulator's one Google account sets it again
+        const { account, line } = runAccount();
+        say(`  ${line}`);
+        const v = afterResetVerdict(await pageIn(0, authorizeScopes(account), 60_000));
+        say(`  ${v.line}`);
+        if (v.problems.length > 0) return v.problems;
+      }
       openSettings(phone, ctx);
       if ((await pageIn(0, panelTurnOn(made.passphrase))) !== 'pressed') return ['Turn sync on was not pressed'];
       const on = await until('A', m => markOf(m, 'sync-said') === 'on:On' && markOf(m, 'sync-status') === 'in-step', 300_000);
@@ -579,7 +687,7 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
       if (digestA === undefined) digestA = await digestOf('A');
       if (front === 'A' && args.dry) await toFront('B');   // A stays in the background, locked: "off" from here
       await freshB();
-      if (args.dry) {
+      if (hands) {
         typeB('join-code-input', B_CODE);
         typeB('join-secret', ctx.seed.passphrase);
         pressB('join-passphrase');
@@ -598,7 +706,7 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
 
     await step('release', async () => []);
   } catch (err) {
-    say(`FAIL ${err instanceof Error ? err.message : 'setup'}`);
+    if (!(err instanceof OwnerNeeded)) say(`FAIL ${err instanceof Error ? err.message : 'setup'}`);
     failed = true;
   } finally {
     if (booted) {
@@ -611,6 +719,6 @@ export async function runPairCheck(rest: readonly string[]): Promise<number> {
     }
   }
   const wall = ((Date.now() - started) / 60_000).toFixed(1);
-  say(failed ? `two-device pass: FAIL (${wall} min)` : `two-device pass: every step PASS (${wall} min)`);
-  return failed ? 1 : 0;
+  say(pairEndLine({ failed, ownerAt, wall }));
+  return ownerAt !== undefined ? 3 : failed ? 1 : 0;
 }

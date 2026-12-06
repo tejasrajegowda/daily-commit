@@ -15,22 +15,39 @@ export const PAIR_STEPS = [
 
 export type PairStep = typeof PAIR_STEPS[number];
 
+/** How long a live run waits for the owner at Google's screen or at the hand edits, unless --owner-wait says. */
+export const OWNER_WAIT_S = 600;
+
 export interface PairArgs {
   readonly dry: boolean;
   /** live only: the tablet's serial (its Tests user is side B) */
   readonly serial: string | undefined;
   /** the step to start from (an earlier run stopped before it) */
   readonly from: PairStep;
+  /**
+   * live only: the check presses both panels itself (B's through the tablet lane, inside the Tests user; A's through
+   * devtools) and compares the two codes; the owner is left Google's screens on the tablet and Step 2's hand edits.
+   */
+  readonly standIn: boolean;
+  /** live: how long the owner is waited for at one of his steps before the run stops for him (exit 3) */
+  readonly ownerWaitS: number;
 }
 
 export function pairArgs(rest: readonly string[]): PairArgs | undefined {
   let dry = false;
   let serial: string | undefined;
   let from: PairStep = 'brief';
+  let standIn = false;
+  let ownerWaitS = OWNER_WAIT_S;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === '--dry') dry = true;
-    else if (a === '--tablet') {
+    else if (a === '--stand-in') standIn = true;
+    else if (a === '--owner-wait') {
+      const s = rest[++i] ?? '';
+      if (!/^\d{1,4}$/.test(s) || Number(s) < 1 || Number(s) > 3600) return undefined;
+      ownerWaitS = Number(s);
+    } else if (a === '--tablet') {
       const s = rest[++i];
       if (s === undefined || s.startsWith('-') || s.startsWith('emulator-') || !/^[\w.:-]{4,64}$/.test(s)) return undefined;
       serial = s;
@@ -41,7 +58,38 @@ export function pairArgs(rest: readonly string[]): PairArgs | undefined {
     } else return undefined;
   }
   if (dry === (serial !== undefined)) return undefined;
-  return { dry, serial, from };
+  if (dry && standIn) return undefined;                // the dry run has its own stand-in
+  return { dry, serial, from, standIn, ownerWaitS };
+}
+
+/** Google's own screens (the account chooser, a consent screen) come from this package. */
+export const GOOGLE_PKG = 'com.google.android.gms';
+
+/**
+ * A whole-screen read of the tablet's Tests user, split: the tests app's own nodes go on to be read; every other
+ * app's are dropped unread, and of them only whether Google's screen is up is kept (its account names never leave).
+ */
+export function screenSplit<N extends { readonly pkg?: string | undefined }>(nodes: readonly N[], own: string): { readonly own: N[]; readonly google: boolean } {
+  return { own: nodes.filter(n => n.pkg === own), google: nodes.some(n => n.pkg === GOOGLE_PKG) };
+}
+
+/** The tablet's screen state line (shellAllow TESTS_WAKEFULNESS) reads as asleep: dozing or asleep. No answer is not asleep. */
+export function screenAsleep(line: string): boolean {
+  return /mWakefulness=(Asleep|Dozing)/.test(line);
+}
+
+/** What the owner is told when Google's screen is up on the tablet (a live stand-in run waits for him there). */
+export const GOOGLE_ACCOUNT_WORDS: readonly string[] = [
+  'On the tablet, in its Tests user, Google\'s "Choose an account" screen is up: tap the test Google account.',
+  'If Google then asks to allow Daily Commit (tests) its own Drive folder, Allow is yours to tap. The check does the rest.',
+];
+
+/** The run's last line; when it stopped for the owner, the command that carries on from that step (no serial). */
+export function pairEndLine(o: { readonly failed: boolean; readonly ownerAt: PairStep | undefined; readonly wall: string }): string {
+  if (o.ownerAt !== undefined) {
+    return `two-device pass: OWNER NEEDED at "${o.ownerAt}" (${o.wall} min); with the owner at hand, run again: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts pair --tablet <tablet serial> --stand-in --from "${o.ownerAt}"`;
+  }
+  return o.failed ? `two-device pass: FAIL (${o.wall} min)` : `two-device pass: every step PASS (${o.wall} min)`;
 }
 
 /** A panel's answers by mark, each mark's values in the order shown (notes and device rows repeat). */
