@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { lockMachine } from '../../src/app/lockMachine.ts';
 import { appSync, type AppSync } from '../../src/app/sync.ts';
-import { countDriveFiles, deleteDriveFiles, modelDigests } from '../../src/settings/syncTestsActions.ts';
+import { countDriveFiles, deleteDriveFiles, modelDigests, removeFromPanel } from '../../src/settings/syncTestsActions.ts';
+import type { DeviceListed } from '../../src/app/context.ts';
+import { REMOVE_BEHIND_WORDS, REMOVE_RESULT_WORDS } from '../../src/app/syncWords.ts';
 import type { Model } from '../../src/record/model.ts';
 import type { StoredLine } from '../../src/record/changes.ts';
 import type { Secret } from '../../src/vault/cipher.ts';
@@ -105,4 +107,31 @@ test('the record digest leaves out each device’s own log of change lines: two 
   assert.deepEqual(a, c);
   const other = await modelDigests({ ...model(), settings: { ...model().settings, boundary: 300 } });
   assert.notEqual(other.full, a.full, 'a change to the record itself still shows');
+});
+
+// ---- the panel's Remove (the R6 note, C-6): every way it ends is said, a throw included ----
+
+const DEVICE: DeviceListed = { device: 'device-canary-b', nameId: 'b'.repeat(32), wordsOn: true, serial: 1, me: false, removed: false, behind: false };
+
+test("the panel's remove: a throw from the removal is said, never left unhandled", async () => {
+  const sync: Pick<AppSync, 'remove'> = { remove: () => Promise.reject(new Error('CANARY-TEST fault')) };
+  assert.deepEqual(await removeFromPanel(sync, DEVICE), { words: 'That did not finish.', mark: 'removed:failed' });
+});
+
+test("the panel's remove: Behind asks again with the line; NotStarted and a refusal carry their reason; Removed keeps the mark the pair check reads", async () => {
+  const asked: { behindShown?: boolean }[] = [];
+  const answering = (r: Awaited<ReturnType<AppSync['remove']>>): Pick<AppSync, 'remove'> => ({
+    remove: async (_device, ask) => { asked.push(ask ?? {}); return r; },
+  });
+  assert.deepEqual(await removeFromPanel(answering({ kind: 'Behind' }), DEVICE), { ask: { ...DEVICE, behind: true } });
+  assert.deepEqual(asked.at(-1), { behindShown: false });
+  await removeFromPanel(answering({ kind: 'Behind' }), { ...DEVICE, behind: true });
+  assert.deepEqual(asked.at(-1), { behindShown: true }, 'the line was on screen');
+  assert.deepEqual(await removeFromPanel(answering({ kind: 'NotStarted', reason: 'offline' }), DEVICE),
+    { words: REMOVE_RESULT_WORDS.NotKept, mark: 'removed:NotStarted:offline' });
+  assert.deepEqual(await removeFromPanel(answering({ kind: 'Refused', reason: 'update-app' }), DEVICE),
+    { words: 'Update the app on this device before removing another one.', mark: 'removed:Refused:update-app' });
+  assert.deepEqual(await removeFromPanel(answering({ kind: 'Off' }), DEVICE), { words: REMOVE_RESULT_WORDS.Off, mark: 'removed:Off' });
+  assert.deepEqual(await removeFromPanel(answering({ kind: 'Removed', keys: {} as never }), DEVICE), { words: REMOVE_RESULT_WORDS.Removed, mark: 'removed:Removed' });
+  assert.notEqual(REMOVE_BEHIND_WORDS, REMOVE_RESULT_WORDS.NotKept);
 });

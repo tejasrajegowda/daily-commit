@@ -26,7 +26,7 @@ import { writeVaultFile } from '../../src/sync/format/vaultFile.ts';
 import type { EngineCtx, SyncStore } from '../../src/sync/engine/state.ts';
 import { push } from '../../src/sync/engine/push.ts';
 import { pull, type PullCtx, type PullResult } from '../../src/sync/engine/pull.ts';
-import { acceptedThrough } from '../../src/sync/engine/removeDevice.ts';
+import { acceptedThrough, behindHere } from '../../src/sync/engine/removeDevice.ts';
 import { statusOf, SyncNotes } from '../../src/sync/engine/status.ts';
 import { openedRecord } from '../record/helpers.ts';
 import { VAULT } from '../record/fixtures.ts';
@@ -822,6 +822,82 @@ test('R6-6: a second manifest of the same device in a newer format stops that de
   assert.deepEqual(r.notes, []);
   assert.equal(has(b, 'h-later'), false, 'nothing past the newer file is applied');
   assert.deepEqual((await b.store.state())!.peers[NAME_A], before, 'its place kept');
+});
+
+test('C-5: a device whose manifest the pull refused as a newer format is kept as unread, read before or never; "behind" says so; a later manifest read clears it', async () => {
+  // never read before: nothing of it kept but the mark
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const w = new Writer(drive, a);
+  await w.seg(await habitLines(a, 'h-a1'));
+  drive.plant(w.manifestName, await reseal(await w.manifestBytes(1), keys, newer));
+  assert.equal((await pulled(ctxOf(b, drive, new SyncNotes(), a.id))).status, 'update-app');
+  let st = (await b.store.state())!;
+  assert.equal(st.peers[NAME_A], undefined, 'nothing of A kept but the mark');
+  assert.deepEqual(st.unread, { [NAME_A]: 'version' });
+  assert.equal(behindHere(st, NAME_A), true, 'its last changes never reached here');
+
+  // read whole before, then its newest manifest is a newer app's: through = seq, yet behind
+  const drive2 = new FakeDrive();
+  const b2 = await dev(NAME_B);
+  await plantCert(drive2, a.cert);
+  const w2 = new Writer(drive2, a);
+  await w2.seg(await habitLines(a, 'h-first'));
+  await w2.publish();
+  const ctx2 = ctxOf(b2, drive2, new SyncNotes(), a.id);
+  assert.equal((await pulled(ctx2)).status, 'in-step');
+  assert.equal(behindHere((await b2.store.state())!, NAME_A), false);
+  await w2.seg(await habitLines(a, 'h-later'));
+  drive2.overwrite(w2.manifestId!, await reseal(await w2.manifestBytes(2), keys, newer));
+  assert.equal((await pulled(ctx2)).status, 'update-app');
+  st = (await b2.store.state())!;
+  assert.equal(st.peers[NAME_A]!.through, st.peers[NAME_A]!.seq, 'applied whole as far as seq: the old rule says nothing');
+  assert.equal(behindHere(st, NAME_A), true);
+  // the device updated: its manifest opens again, the mark goes, in the same write as its place
+  w2.seq = 2;
+  await w2.publish();
+  assert.equal((await pulled(ctx2)).status, 'in-step');
+  st = (await b2.store.state())!;
+  assert.equal(st.unread, undefined, 'no mark kept once every device reads');
+  assert.equal(behindHere(st, NAME_A), false);
+  assert.ok(has(b2, 'h-later'));
+});
+
+test('C-5: a device whose manifest is sealed under an S not held here is kept as unread (key) while it waits, and cleared once the S arrives and it is read', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const s2 = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  const withS2: SyncKeys = { ...keys, s: new Map([...keys.s, [S2_ID, s2]]), current: S2_ID };
+  const w = new Writer(drive, a, withS2);
+  await w.seg(await habitLines(a, 'h-under-s2'));
+  await w.publish();
+  const r = await pulled(ctxOf(b, drive, new SyncNotes(), a.id));
+  assert.equal(r.status, 'catching-up', 'waited for, as before');
+  assert.deepEqual(r.notes, []);
+  let st = (await b.store.state())!;
+  assert.deepEqual(st.unread, { [NAME_A]: 'key' });
+  assert.equal(behindHere(st, NAME_A), true);
+  // the S arrives (here: held by the next run): read, applied, the mark gone
+  assert.equal((await pulled(ctxOf(b, drive, new SyncNotes(), a.id, { keys: withS2 }))).status, 'in-step');
+  st = (await b.store.state())!;
+  assert.equal(st.unread, undefined);
+  assert.equal(behindHere(st, NAME_A), false);
+  assert.ok(has(b, 'h-under-s2'));
+});
+
+test('C-5: the kept mark reads back checked: a mark other than version or key, or for a name that is no name id, won\'t read', async () => {
+  const b = await dev(NAME_B);
+  const base = (await b.store.state())!;
+  await b.store.save({ ...base, unread: { [NAME_A]: 'key' } });
+  assert.deepEqual((await b.store.state())!.unread, { [NAME_A]: 'key' });
+  await b.store.save({ ...base, unread: {} });
+  assert.equal((await b.store.state())!.unread, undefined, 'an empty mark is not kept');
+  for (const bad of [{ [NAME_A]: 'signature' }, { 'not-a-name': 'key' }, [NAME_A]]) {
+    await writeSync(b.db, 'state', JSON.stringify({ seq: 0, listed: false, uploadedTo: 0, entries: [], pending: [], peers: {}, unread: bad }));
+    await assert.rejects(b.store.state(), /won't read/, JSON.stringify(bad));
+  }
 });
 
 test('R6-2: "applied through" moves only once every file a manifest names is applied; a removal takes that as its watermark, never the sequence only seen', async () => {

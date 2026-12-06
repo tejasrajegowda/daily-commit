@@ -16,7 +16,7 @@ import type { OwedWork } from '../../record/ops/sync.ts';
 import { toBase64url } from '../../vault/encoding.ts';
 import { keptBlob, type OwnCtx } from './turnOn.ts';
 import type { SyncState } from './state.ts';
-import { driveErrorOf, type DriveError } from './transport.ts';
+import { driveErrorOf, type DriveError, type DriveFile } from './transport.ts';
 
 // Removing a device (design §3.5; plan Task 5.4): sync/keys/removal.ts plans it, this carries the plan out, in the
 // order that keeps every reader whole (ledger 316 (e)):
@@ -35,6 +35,9 @@ import { driveErrorOf, type DriveError } from './transport.ts';
 // (`through`), never one only seen; when the two differ its last lines are left out, and the screen must have said so
 // first (`Behind` until it has). A removed list in the folder this app can't read (a newer format) refuses the removal
 // for an update (C-2): a list signed here would leave its removals out, and S′ could be boxed to a device removed there.
+// "Behind" also covers a device whose newest manifest this app could not open at all (a newer format, an S not held
+// yet), which moves neither sequence (C-5). A removal that ends before anything is kept here (a Drive failure, a lock)
+// answers NotStarted, never Unfinished: nothing changed, and the screen says so (C-6); it is answered, never thrown.
 
 /** Whether the run was stopped (the app locked); read each time, never narrowed. */
 const stopped = (ctx: { readonly signal?: AbortSignal | undefined }): boolean => ctx.signal?.aborted === true;
@@ -63,6 +66,8 @@ export type RemoveResult =
   | { readonly kind: 'Behind' }
   /** the record didn't keep it (locked, changed meanwhile): nothing went to Drive */
   | { readonly kind: 'NotKept'; readonly result: Exclude<Result<void>, { kind: 'Saved' }> }
+  /** C-6: it ended before anything was kept here (Drive failing or the app locking before the keep): nothing changed */
+  | { readonly kind: 'NotStarted'; readonly reason: DriveError | 'stopped' }
   /** kept here, but Drive stopped it part-way: `keys` as for Removed */
   | { readonly kind: 'Unfinished'; readonly reason: DriveError | 'stopped'; readonly keys: SyncKeys };
 
@@ -128,9 +133,11 @@ export function acceptedThrough(state: Pick<SyncState, 'peers'>): Record<string,
 
 /**
  * C-1: whether a manifest of `nameId` was read here whose files were not all applied (a file gone, a newer format, an S
- * not held): its lines past the sequence applied whole never reached here, and a removal now leaves them out.
+ * not held): its lines past the sequence applied whole never reached here, and a removal now leaves them out. C-5: or
+ * its manifest could not be opened here at all (a newer format, an S not held yet), read before or never.
  */
-export function behindHere(state: Pick<SyncState, 'peers'>, nameId: string): boolean {
+export function behindHere(state: Pick<SyncState, 'peers' | 'unread'>, nameId: string): boolean {
+  if (state.unread?.[nameId] !== undefined) return true;
   const p = state.peers[nameId];
   return p !== undefined && (p.through ?? 0) < p.seq;
 }
@@ -146,28 +153,21 @@ export async function removeDevice(ctx: RemoveCtx, target: string, ask: RemoveAs
   const state = await ctx.store.state();
   if (state === undefined) throw new Error('sync is not on here');
   const { tag } = state;
-  const listed = await ctx.drive.list();
-
-  // C-2: every removed list in the folder is read before anything is kept; one in a newer format may name removals this
-  // app can't read, so the list signed here would leave them out and S′ could be boxed to a device removed there
-  for (const f of listed) {
-    const p = parseName(f.name);
-    if (p?.kind !== 'removed' || p.tag !== tag) continue;
-    const bytes = await ctx.drive.read(f.id);
-    if (bytes === undefined) continue;
-    const r = await readRemovedFile(bytes, { tag, s: ctx.keys, vkPub: ctx.keys.vkPub });
-    if ('refused' in r && r.refused === 'version') return { kind: 'Refused', reason: 'update-app' };
-  }
-
-  // every certificate of this vault in the folder, each checked against VK, with the blob as signed
+  /** a throw before the keep: a Drive failure or the lock is answered (nothing changed), anything else thrown */
+  const notStarted = (e: unknown): RemoveResult => {
+    if (stopped(ctx)) return { kind: 'NotStarted', reason: 'stopped' };
+    const kind = driveErrorOf(e);
+    if (kind === undefined) throw e;
+    return { kind: 'NotStarted', reason: kind };
+  };
+  let listed: readonly DriveFile[];
   const certs: { readonly cert: Certificate; readonly blob: SignedBlob }[] = [];
-  for (const f of listed) {
-    const p = parseName(f.name);
-    if (p?.kind !== 'cert' || p.tag !== tag || p.nameId === undefined) continue;
-    const bytes = await ctx.drive.read(f.id);
-    if (bytes === undefined) continue;
-    const r = await readCertFile(bytes, { tag, nameIdFromFile: p.nameId, s: ctx.keys, vkPub: ctx.keys.vkPub, vaultId: ctx.cert.vaultId });
-    if (!('refused' in r)) certs.push(r);
+  try {
+    listed = await ctx.drive.list();
+    const refused = await readFolder(ctx, tag, listed, certs);
+    if (refused !== undefined) return refused;
+  } catch (e) {
+    return notStarted(e);
   }
   const removed = await ctx.store.removed();
   const { row } = await ctx.store.copies();
@@ -189,9 +189,7 @@ export async function removeDevice(ctx: RemoveCtx, target: string, ask: RemoveAs
   try {
     ids = await ctx.drive.generateIds(2);
   } catch (e) {
-    const kind = driveErrorOf(e);
-    if (kind === undefined) throw e;
-    return { kind: 'Unfinished', reason: kind, keys: ctx.keys };   // nothing kept: as if never asked
+    return notStarted(e);   // nothing kept: as if never asked
   }
   if (ids.length !== 2) throw new Error('Drive gave the wrong number of ids');
   const before = await ctx.store.owed();
@@ -232,9 +230,37 @@ export async function removeDevice(ctx: RemoveCtx, target: string, ask: RemoveAs
       await ctx.drive.remove(f.id);
     }
   } catch (e) {
+    if (stopped(ctx)) return { kind: 'Unfinished', reason: 'stopped', keys };   // the lock let go of a call under way
     const kind = driveErrorOf(e);
     if (kind === undefined) throw e;
     return { kind: 'Unfinished', reason: kind, keys };
   }
   return { kind: 'Removed', keys };
+}
+
+/**
+ * Before anything is kept: every removed list in the folder (C-2: one in a newer format may name removals this app
+ * can't read, so the list signed here would leave them out and S′ could be boxed to a device removed there: refused for
+ * an update), then every certificate of this vault, each checked against VK, with the blob as signed, into `certs`.
+ */
+async function readFolder(
+  ctx: RemoveCtx, tag: string, listed: readonly DriveFile[], certs: { readonly cert: Certificate; readonly blob: SignedBlob }[],
+): Promise<RemoveResult | undefined> {
+  for (const f of listed) {
+    const p = parseName(f.name);
+    if (p?.kind !== 'removed' || p.tag !== tag) continue;
+    const bytes = await ctx.drive.read(f.id);
+    if (bytes === undefined) continue;
+    const r = await readRemovedFile(bytes, { tag, s: ctx.keys, vkPub: ctx.keys.vkPub });
+    if ('refused' in r && r.refused === 'version') return { kind: 'Refused', reason: 'update-app' };
+  }
+  for (const f of listed) {
+    const p = parseName(f.name);
+    if (p?.kind !== 'cert' || p.tag !== tag || p.nameId === undefined) continue;
+    const bytes = await ctx.drive.read(f.id);
+    if (bytes === undefined) continue;
+    const r = await readCertFile(bytes, { tag, nameIdFromFile: p.nameId, s: ctx.keys, vkPub: ctx.keys.vkPub, vaultId: ctx.cert.vaultId });
+    if (!('refused' in r)) certs.push(r);
+  }
+  return undefined;
 }

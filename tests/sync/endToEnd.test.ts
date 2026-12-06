@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { appSync, joinDeps, type AppSync, type DeviceListed } from '../../src/app/sync.ts';
+import { removeResultWords } from '../../src/app/syncWords.ts';
 import { openRecord, type RecordCore } from '../../src/record/core.ts';
 import type { RecordDb } from '../../src/record/db.ts';
 import { exportBackup } from '../../src/record/backup/export.ts';
@@ -1091,6 +1092,102 @@ test('C-2: a removal on a device that can\'t read a removed list in the folder (
   assert.equal((await a.db.vault.get('main'))!.keys.s!.length, sBefore, 'no S′ kept');
   assert.deepEqual(await syncStore(a.core).removed(), [], 'no removal kept here');
   await close(a);
+});
+
+test('C-5: a device whose newest manifest this app can\'t open (a newer format) is behind too: the list says so, the removal first asks again with the line, then removes it', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await visit(b);
+  await visit(a);
+  const bName = (await readSetup(b.db))!.nameId;
+  const bId = await deviceId(b);
+  await open(b);
+  await habit(w, b, 'h-b1');
+  await close(b);
+  // B's newest manifest as a newer app writes it
+  const manifest = files(w, 'manifest').find(f => f.nameId === bName)!;
+  w.drive.overwrite(manifest.id, await resealNewer(w.drive.files().get(manifest.id)!.bytes, await keysOf(a)));
+  await open(a);
+  const peer = (await syncStore(a.core).state())!.peers[bName]!;
+  assert.equal(peer.through, peer.seq, 'by the sequences alone, nothing is missing');
+  const listed = await a.sync.devices() as readonly DeviceListed[];
+  assert.equal(listed.find(d => d.device === bId)!.behind, true, 'the remove screen knows to say so');
+  const folder = [...w.drive.files().keys()].sort();
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'Behind' }, 'not said yet: asked again, with the line');
+  assert.deepEqual([...w.drive.files().keys()].sort(), folder, 'nothing written or deleted');
+  assert.equal((await a.sync.remove(bId, { behindShown: true })).kind, 'Removed');
+  assert.ok(!habits(a).includes('h-b1'), 'its last line never reached here, as the line said');
+  await close(a);
+});
+
+test('C-6: a removal that changed nothing (its pull first, Google\'s token, or Drive\'s ids failing) says NotStarted, never "Removed here"', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await visit(b);
+  await open(a);
+  const bId = await deviceId(b);
+  const folder = [...w.drive.files().keys()].sort();
+  const sBefore = (await a.db.vault.get('main'))!.keys.s!.length;
+  const unchanged = async (why: string): Promise<void> => {
+    assert.deepEqual([...w.drive.files().keys()].sort(), folder, `${why}: nothing written or deleted`);
+    assert.equal((await a.db.vault.get('main'))!.keys.s!.length, sBefore, `${why}: no S′ kept`);
+    assert.deepEqual(await syncStore(a.core).removed(), [], `${why}: no removal kept here`);
+  };
+
+  w.drive.fail({ call: 'list', kind: 'offline' });   // the pull first
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'NotStarted', reason: 'offline' });
+  await unchanged('pull first');
+  w.drive.fail({ call: 'authorize', kind: 'auth' });   // the removal's own authorize (the session's is held)
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'NotStarted', reason: 'auth' });
+  await unchanged('authorize');
+  w.drive.fail({ call: 'generateIds', kind: 'offline' });
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'NotStarted', reason: 'offline' });
+  await unchanged('generateIds');
+  assert.equal(removeResultWords({ kind: 'NotStarted', reason: 'offline' }), 'Nothing changed. Try again.');
+
+  // the note: a Drive failure in the removal's own listing, before anything is kept, is answered, never thrown
+  const from = w.drive.calls.length;
+  w.drive.fail({ call: 'list', kind: 'server', skip: 1 });   // the pull first's listing passes, the removal's fails
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'NotStarted', reason: 'server' });
+  await unchanged('listing');
+  // the pull first's reads, the same the next time (nothing new in the folder); the one after them is the removal's own
+  const calls = w.drive.calls.slice(from);
+  const pullReads = calls.slice(0, calls.lastIndexOf('list')).filter(c => c === 'read').length;
+  w.drive.fail({ call: 'read', kind: 'offline', skip: pullReads });
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'NotStarted', reason: 'offline' });
+  await unchanged('read');
+
+  assert.equal((await a.sync.remove(bId)).kind, 'Removed', 'and then it goes through');
+  await close(a);
+});
+
+test('the note: a lock during the removal\'s own reads, before anything is kept, answers NotStarted (stopped) and nothing more reaches Drive', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await visit(b);
+  await open(a);
+  const bId = await deviceId(b);
+  const folder = [...w.drive.files().keys()].sort();
+  let lists = 0;
+  let lockedAt: number | undefined;
+  w.drive.onCall = (call, index) => {
+    if (call === 'list' && ++lists === 2) {   // the removal's own listing, after its pull first's
+      lockedAt = index;
+      a.sync.locking(Promise.resolve());
+    }
+  };
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'NotStarted', reason: 'stopped' });
+  w.drive.onCall = undefined;
+  assert.ok(lockedAt !== undefined);
+  assert.deepEqual(w.drive.calls.slice(lockedAt! + 1), [], 'nothing after the lock');
+  assert.deepEqual([...w.drive.files().keys()].sort(), folder, 'nothing written or deleted');
+  assert.deepEqual(await syncStore(a.core).removed(), [], 'no removal kept here');
 });
 
 test('R5-6: a words-off device that remains after another device\'s removal says it needs its full unlock, never only "catching up"', async () => {

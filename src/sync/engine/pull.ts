@@ -10,6 +10,7 @@ import { adoptWraps } from '../format/vaultFile.ts';
 import { certDisputes, currentCerts, type Certificate, type SignedBlob } from '../keys/cert.ts';
 import type { SyncKeys } from '../keys/syncKeys.ts';
 import type { EngineCtx, PeerState, SyncState } from './state.ts';
+import type { UnreadManifest } from '../../record/ops/sync.ts';
 import { statusOf, type RunEnd, type SyncNote, type SyncNotes, type SyncStatus } from './status.ts';
 import { driveErrorOf, type DriveFile } from './transport.ts';
 
@@ -23,7 +24,9 @@ import { driveErrorOf, type DriveFile } from './transport.ts';
 //    read at all; a device that finds itself on the list stops and says so once;
 // 4. skey files: a new S boxed to this device is opened and handed to the app to keep (`receiveKey`);
 // 5. each other device's manifest: by the Drive id kept once it was found, by name the first time (or when that file
-//    is gone), and among files of one name the highest validly signed sequence. A sequence below the one held is a
+//    is gone), and among files of one name the highest validly signed sequence. A device whose manifest can't be
+//    opened at all (a newer format, or no file of it opens under an S held here) is kept as unread until one of its
+//    manifests is read: a removal of it says its last changes never reached here (C-5). A sequence below the one held is a
 //    rollback (F20): refused, nothing in it applied, said once. A refusal from a device whose certificate serial rose
 //    since its last manifest read is a re-join in progress: waited for, not reported;
 // 6. its files not yet applied, in number order per kind: each digest checked against the signed manifest before the
@@ -246,10 +249,19 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
 
   // 5–6. every other device's manifest, then its files not yet applied
   const held: HeldAuthority = { certs, watermarks: lineWatermarks(removed) };
+  // a manifest of it read: its place, and no longer unread (C-5)
   const keepPeer = async (peerName: string, p: PeerState): Promise<void> => {
     live();
     const before = state.peers[peerName];
-    const next: SyncState = { ...state, peers: { ...state.peers, [peerName]: p }, listed: before?.seq === p.seq ? state.listed : false };
+    const next: SyncState = { ...withUnread(state, peerName, undefined), peers: { ...state.peers, [peerName]: p }, listed: before?.seq === p.seq ? state.listed : false };
+    await store.save(next);
+    state = next;
+  };
+  /** C-5: its manifest could not be opened here: kept, so a removal of it says its newest changes never reached here */
+  const keepUnread = async (peerName: string, why: UnreadManifest): Promise<void> => {
+    if (state.unread?.[peerName] === why) return;
+    live();
+    const next = withUnread(state, peerName, why);
     await store.save(next);
     state = next;
   };
@@ -278,8 +290,9 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     for (const f of ofKind('manifest').filter(f => f.p.nameId === peerName && f.id !== keptId)) await tryRead(f.id);
     if (refusals.includes('version')) {
       // a newer app's manifest, whatever else of that name still opens: nothing of this device until the update, its
-      // place kept, no fault said (never applied past the newer file)
+      // place kept, no fault said (never applied past the newer file); kept as unread (C-5)
       seen.updateApp = true;
+      await keepUnread(peerName, 'version');
       return;
     }
     if (best === undefined) {
@@ -289,6 +302,9 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
       const belowJoin = peer === undefined && floor !== undefined && refusals.every(r => r === 'rollback');
       if (refusals.includes('key') || rejoining || belowJoin) {
         seen.behind = true;   // under an S not held yet, or signed with the keys it had before a re-join: waited for
+        // C-5: under an S not held, its newest changes can't reach here yet (one that opens with an unread sibling is
+        // read as before: a stale file under an S never held must not say "behind" for good)
+        if (refusals.includes('key')) await keepUnread(peerName, 'key');
         return;
       }
       notes.refusedOnce({ device: cert.device });
@@ -299,7 +315,9 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
       manifestId: id, seq: Math.max(m.seq, peer?.seq ?? 0), serial: m.serial, applied: peer?.applied ?? { seg: 0, relay: 0 },
       ...(peer?.through !== undefined ? { through: peer.through } : {}),
     };
-    if (peer === undefined || peer.manifestId !== p.manifestId || peer.seq !== p.seq || peer.serial !== p.serial) await keepPeer(peerName, p);
+    if (peer === undefined || peer.manifestId !== p.manifestId || peer.seq !== p.seq || peer.serial !== p.serial || state.unread?.[peerName] !== undefined) {
+      await keepPeer(peerName, p);
+    }
     for (const kind of KINDS) {
       const authority = segmentAuthority(kind, m.device, held);
       const due = m.entries.filter(e => e.kind === kind && e.n > p.applied[kind]).sort((a, b) => a.n - b.n);
@@ -410,6 +428,14 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
 }
 
 const kept = (b: SignedBlob) => ({ body: toBase64url(b.body), sig: toBase64url(b.sig) });
+
+/** `state` with `peerName`'s unread mark set to `why`, or dropped (C-5); no `unread` at all once none is left. */
+function withUnread(state: SyncState, peerName: string, why: UnreadManifest | undefined): SyncState {
+  const rest = Object.entries(state.unread ?? {}).filter(([n]) => n !== peerName);
+  const marks = why === undefined ? rest : [...rest, [peerName, why] as const];
+  const { unread: _dropped, ...base } = state;
+  return marks.length > 0 ? { ...base, unread: Object.fromEntries(marks) } : base;
+}
 
 /** This device's own storage is full: the pull stops where it is, everything applied so far kept. */
 class LocalFull extends Error {}

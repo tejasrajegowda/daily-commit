@@ -56,6 +56,16 @@ test('C-1, C-2 (R6 ruling, 7 Dec): a device whose last changes never reached her
   assert.equal(removeResultWords({ kind: 'NotKept', result: { kind: 'Locked' } }), REMOVE_RESULT_WORDS.NotKept);
 });
 
+test('C-6 (ruling, 7 Dec): a removal that changed nothing says so in the NotKept words, never "Removed here"', () => {
+  assert.equal(REMOVE_RESULT_WORDS.NotStarted, 'Nothing changed. Try again.');
+  assert.equal(REMOVE_RESULT_WORDS.NotStarted, REMOVE_RESULT_WORDS.NotKept);
+  for (const reason of ['offline', 'auth', 'server', 'stopped'] as const) {
+    const said = removeResultWords({ kind: 'NotStarted', reason });
+    assert.equal(said, REMOVE_RESULT_WORDS.NotKept, reason);
+    assert.doesNotMatch(said, /Removed/, reason);
+  }
+});
+
 test('D-53: the lost-device steps, in order: remove it here, remove its Google access and change the password, then a new master key once it ships', () => {
   assert.equal(LOST_DEVICE_STEPS.length, 3);
   assert.match(LOST_DEVICE_STEPS[0] ?? '', /Settings › Devices.*Remove/);

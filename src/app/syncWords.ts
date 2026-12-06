@@ -99,12 +99,16 @@ export const CONFIRM_KEY_WORDS = 'Confirm this device with its own unlock, so it
 /** K2 part 3: asked before approving a re-join of a device that was active lately. */
 export const SURE_LOST_WORDS = 'This device was active in the last 7 days. Is it really lost?';
 
+/** A removal that changed nothing: the record didn't keep it, or it ended before the keep (C-6: never "Removed here"). */
+const NOTHING_CHANGED = 'Nothing changed. Try again.';
+
 /** What the remove screen says once it is done (a `Behind` answer asks again instead, with REMOVE_BEHIND_WORDS). */
 export const REMOVE_RESULT_WORDS: Readonly<Record<Exclude<RemoveResult['kind'], 'Behind'> | 'Off', string>> = {
   Removed: 'Removed. It no longer syncs with your devices.',
   Unfinished: 'Removed here. The rest finishes the next time this device syncs.',
   Refused: 'That device can\'t be removed from here.',
-  NotKept: 'Nothing changed. Try again.',
+  NotKept: NOTHING_CHANGED,
+  NotStarted: NOTHING_CHANGED,
   Off: 'Sync is not on here.',
 };
 

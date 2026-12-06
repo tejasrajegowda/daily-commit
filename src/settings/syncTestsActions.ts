@@ -1,4 +1,4 @@
-import type { AppSync } from '../app/context.ts';
+import { removeResultWords, type AppSync, type DeviceListed } from '../app/context.ts';
 import type { RecordCore } from '../record/core.ts';
 import type { Model } from '../record/model.ts';
 import { sweepTrash, TRASH_MS } from '../record/ops/words.ts';
@@ -28,6 +28,24 @@ export async function deleteDriveFiles(sync: Pick<AppSync, 'withDrive'>): Promis
     }
     return deleted;
   });
+}
+
+/** What the panel shows after its Remove: the words and the check's mark, or the same device asked again with the line. */
+export type PanelRemoved = { readonly ask: DeviceListed } | { readonly words: string; readonly mark: string };
+
+/**
+ * The panel's Remove: a `Behind` answer asks again with the line (C-1); otherwise the words for how it ended and the
+ * mark the two-device check reads (`removed:<kind>`, with the reason for a refusal or one that changed nothing). A throw
+ * is said as not finished, never left unhandled (the R6 note).
+ */
+export async function removeFromPanel(sync: Pick<AppSync, 'remove'>, d: DeviceListed): Promise<PanelRemoved> {
+  try {
+    const r = await sync.remove(d.device, { behindShown: d.behind });
+    if (r.kind === 'Behind') return { ask: { ...d, behind: true } };
+    return { words: removeResultWords(r), mark: `removed:${r.kind === 'Refused' || r.kind === 'NotStarted' ? `${r.kind}:${r.reason}` : r.kind}` };
+  } catch {
+    return { words: 'That did not finish.', mark: 'removed:failed' };
+  }
 }
 
 // ---- the two-device pass's test actions (plan Task 6.2 Steps 2 and 3), tests app only ----

@@ -273,7 +273,17 @@ export interface SyncState {
   readonly pending: readonly PendingFile[];
   /** by name id */
   readonly peers: Readonly<Record<string, PeerState>>;
+  /**
+   * by name id, a device whose manifest the last pull could not open at all (C-5, R6 ruling 7 Dec 2026): `'version'`, a
+   * newer app's; `'key'`, sealed under an S not held here yet. Its newest changes never reached here even when `through`
+   * equals `seq` (an unread manifest moves neither), so a removal of it must say so. Cleared once a manifest of it is
+   * read; absent when no device is so.
+   */
+  readonly unread?: Readonly<Record<string, UnreadManifest>>;
 }
+
+/** Why a device's manifest could not be opened here (C-5): a newer format, or an S not held yet. */
+export type UnreadManifest = 'version' | 'key';
 
 /** Storage as the sync engine sees it: the engine is handed this and reaches the record through nothing else (P1). */
 export interface SyncStoreImpl {
@@ -400,7 +410,7 @@ const STATE = 'state';
 const HELD_AT = 'held_at';
 const DIGEST = /^[0-9a-f]{64}$/;
 const FILE_ID = /^[A-Za-z0-9_-]{1,128}$/;
-const STATE_KEYS = new Set(['manifestId', 'seq', 'listed', 'uploadedTo', 'entries', 'pending', 'peers']);
+const STATE_KEYS = new Set(['manifestId', 'seq', 'listed', 'uploadedTo', 'entries', 'pending', 'peers', 'unread']);
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isCountValue = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
@@ -456,7 +466,9 @@ function keptOf(text: unknown): Kept {
     && (v.manifestId === undefined || isFileId(v.manifestId)) && isCountValue(v.seq) && typeof v.listed === 'boolean'
     && isCountValue(v.uploadedTo) && Array.isArray(v.entries) && v.entries.every(isEntry)
     && Array.isArray(v.pending) && v.pending.every(isPending)
-    && isObj(v.peers) && Object.entries(v.peers).every(([name, p]) => isNameId(name) && isPeer(p));
+    && isObj(v.peers) && Object.entries(v.peers).every(([name, p]) => isNameId(name) && isPeer(p))
+    && (v.unread === undefined || (isObj(v.unread) && Object.keys(v.unread).length > 0
+      && Object.entries(v.unread).every(([name, why]) => isNameId(name) && (why === 'version' || why === 'key'))));
   if (!fine) throw new Error('the sync state kept on this device won\'t read');
   return v as unknown as Kept;
 }
@@ -468,6 +480,7 @@ function keptText(s: SyncState): string {
   const kept: Kept = {
     ...(s.manifestId !== undefined ? { manifestId: s.manifestId } : {}),
     seq: s.seq, listed: s.listed, uploadedTo: s.uploadedTo, entries: s.entries, pending: s.pending, peers: s.peers,
+    ...(s.unread !== undefined && Object.keys(s.unread).length > 0 ? { unread: s.unread } : {}),
   };
   return JSON.stringify(kept);
 }

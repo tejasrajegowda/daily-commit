@@ -529,10 +529,17 @@ export function appSync(deps: AppSyncDeps): AppSync {
         const setup = await syncStore(core).setup();
         if (ctx === undefined || setup === undefined || signal.aborted) return { kind: 'Off' };
         if (first === 'send-nothing') return { kind: 'Refused', reason: 'update-app' };
-        if (first !== 'done') return { kind: 'Unfinished', reason: first, keys: ctx.keys };   // nothing kept: as if never asked
+        // C-6: ended before anything was kept: nothing changed, and the screen says so (never "Removed here")
+        if (first !== 'done') return { kind: 'NotStarted', reason: first };
         const gated = { ...ctx, drive: lockGated(ctx.drive, signal), signal };
-        const auth = await gated.drive.authorize(false);
-        if (auth !== 'ready') return { kind: 'Unfinished', reason: auth, keys: ctx.keys };
+        let auth: Awaited<ReturnType<typeof gated.drive.authorize>>;
+        try {
+          auth = await gated.drive.authorize(false);
+        } catch (e) {
+          if (signal.aborted) return { kind: 'NotStarted', reason: 'stopped' };   // the lock let go of the call
+          throw e;
+        }
+        if (auth !== 'ready') return { kind: 'NotStarted', reason: auth };
         return removeDevice({
           ...gated, certBlob: blobOf(setup.cert), base: m.base, master: m.master, random: deps.random,
           lines: devices => originLines(core, devices),

@@ -1,10 +1,10 @@
 import { CheckTag } from '../ui/CheckTag.tsx';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  CONFIRM_KEY_WORDS, LOST_DEVICE_STEPS, noteWords, passphraseDoor, removeResultWords, removeWords, STATUS_WORDS, SURE_LOST_WORDS, useApp,
+  CONFIRM_KEY_WORDS, LOST_DEVICE_STEPS, noteWords, passphraseDoor, removeWords, STATUS_WORDS, SURE_LOST_WORDS, useApp,
   type ApprovalHandle, type AppSync, type DeviceListed, type SyncView,
 } from '../app/context.ts';
-import { countDriveFiles, deleteDriveFiles, forceDeleteLine, modelDigests, sweepWithTestClock } from './syncTestsActions.ts';
+import { countDriveFiles, deleteDriveFiles, forceDeleteLine, modelDigests, removeFromPanel, sweepWithTestClock } from './syncTestsActions.ts';
 
 // "Sync (tests)" (Ruling P10): a plain panel in Settings that drives sync on the emulator and the tablet's Tests user
 // before the real screens exist (they wait for the design talk). It is compiled only into the tests app: Settings
@@ -237,13 +237,13 @@ function Devices({ sync, canRemove }: { readonly sync: AppSync; readonly canRemo
     setBusy(true);
     setSaid(undefined);
     try {
-      const r = await sync.remove(d.device, { behindShown: d.behind });
-      if (r.kind === 'Behind') {
+      const r = await removeFromPanel(sync, d);
+      if ('ask' in r) {
         // C-1: its last changes never reached here and the ask didn't say so yet: asked again, with the line
-        setAsking({ ...d, behind: true });
+        setAsking(r.ask);
         return;
       }
-      setSaid({ words: removeResultWords(r), mark: `removed:${r.kind === 'Refused' ? `Refused:${r.reason}` : r.kind}` });
+      setSaid(r);
       setAsking(undefined);
       await show();
     } finally {
