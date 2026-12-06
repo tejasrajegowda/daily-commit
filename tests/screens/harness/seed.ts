@@ -4,7 +4,7 @@
 // once it is closed.
 import { openRecord, type RecordCore } from '../../../src/record/core.ts';
 import type { RecordDb } from '../../../src/record/db.ts';
-import { dayToParts, entryToParts, habitToParts, observationToParts } from '../../../src/record/mapping.ts';
+import { dayToParts, entryToParts, habitToParts, notYetToParts, observationToParts } from '../../../src/record/mapping.ts';
 import type { DayRecord, HabitRecord, ObservationRecord, Settings } from '../../../src/record/model.ts';
 import { storedRow } from '../../../src/record/ops/common.ts';
 import { firstRun } from '../../../src/record/ops/firstRun.ts';
@@ -203,8 +203,24 @@ export async function seedRecord(db: RecordDb, state: HarnessState): Promise<See
     const day: DayRecord = { date, restDay: true, restInAdvance: true, restMarkedOn: dateOfDay(state.day - 1, state.start), reopenedCount: 0 };
     days.push(await storedRow(cipher, 'days', dayToParts(day), stamp));
   }
+  // v=lines: Back Pocket holds a plain line, a long one and a Secret one (D-49, D-50 Q1); written the evening before
+  const notyet: object[] = [];
+  if (state.variant === 'lines') {
+    const written = Date.parse(`${dateOfDay(state.day - 1, state.start)}T20:00:00Z`);
+    const lines = [
+      { text: 'CANARY a plain line about a bike' },
+      { text: 'CANARY a longer line that runs on past the width of a phone, to see it wrap beside the copy button and not under it' },
+      { text: 'CANARY-SECRET-LINE', secret: true },
+    ];
+    for (const [i, n] of lines.entries()) {
+      const t = (written + i * 60_000).toString(16).padStart(12, '0');
+      const id = `${t.slice(0, 8)}-${t.slice(8, 12)}-7000-8000-${(200 + i).toString(16).padStart(12, '0')}`;
+      notyet.push(await storedRow(cipher, 'notyet', notYetToParts({ id, ...n }), stamp));
+    }
+  }
   await db.observations.bulkPut(observations as never[]);
   await db.days.bulkPut(days as never[]);
   await db.entries.bulkPut(entries as never[]);
+  await db.notyet.bulkPut(notyet as never[]);
   return reopen(started);
 }

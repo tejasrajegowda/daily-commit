@@ -36,7 +36,7 @@ export const LOCKED: Readonly<Record<LockedTable, { readonly r: readonly string[
   observations: { r: ['kind', 'value', 'planned', 'logged_at', 'is_backfill', 'edited_after_close', 'in_advance', 'marked_on', 'keeps_run'], w: [] },
   days: { r: ['closed_at', 'lights_out', 'rest_day', 'rest_in_advance', 'rest_marked_on', 'reopened_count'], w: ['intent', 'remark', 'bad_night_note'] },
   entries: { r: [], w: ['body', 'trashed_at'] },
-  notyet: { r: [], w: ['text', 'why', 'started_at', 'trashed_at'] },
+  notyet: { r: [], w: ['text', 'why', 'started_at', 'trashed_at', 'secret'] },   // Back Pocket (D-49); the table keeps its name
   cues: { r: ['habit_id', 'kind', 'times', 'fade', 'enabled', 'private', 'created_on', 'text'], w: ['text'] },   // a private reminder's text under w
   reviews: { r: [], w: ['answers', 'closed_at'] },
 };

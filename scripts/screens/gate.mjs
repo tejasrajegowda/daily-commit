@@ -15,7 +15,7 @@
  *
  * The background for G6 is read from the rendered pixels, so gradients are handled.
  *
- * Usage: node scripts/screens/gate.mjs [id,id…] [--json out.json]   (after npm run screens:build)
+ * Usage: node scripts/screens/gate.mjs [id,id…] [--tablet] [--json out.json]   (after npm run screens:build)
  * Exit code 0 = gate passed. 1 = at least one BLOCKER.
  */
 
@@ -456,8 +456,10 @@ let findings = [];
 const shotDir = path.join('screens-out', 'gate');
 fs.mkdirSync(shotDir, { recursive: true });
 
-for (const vp of CONFIG.viewports) {
-  const page = await h.page({ ...vp, touch: vp.name.startsWith('phone') }, errors);
+// --tablet adds a tablet held upright (an 11-inch class screen), for screens checked at tablet width
+const viewports = process.argv.includes('--tablet') ? [...CONFIG.viewports, { name: 'tablet', width: 800, height: 1280, dsf: 2 }] : CONFIG.viewports;
+for (const vp of viewports) {
+  const page = await h.page({ ...vp, touch: vp.name.startsWith('phone') || vp.name === 'tablet' }, errors);
   for (const [id, hash] of STATES) {
     if (only && !only.includes(id)) continue;
     await h.open(page, hash);

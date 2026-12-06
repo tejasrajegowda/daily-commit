@@ -111,6 +111,23 @@ export interface DevicePort {
   leaveApp?(): void;
   /** reminders handed to the phone; absent in a browser */
   readonly reminders?: ReminderPort;
+  /** the clipboard, for Back Pocket's copy button; absent where the device offers none */
+  readonly clipboard?: ClipboardPort;
+}
+
+/** The device's clipboard (D-49): one call, copy, which also arranges the clear. */
+export interface ClipboardPort {
+  /**
+   * `always`: the device clears the copy even with the app left (the phone); `in-front`: only if the page is still in
+   * front when the time is up (a browser can't write to the clipboard from a page in the background)
+   */
+  readonly clears: 'always' | 'in-front';
+  /**
+   * Puts the words on the clipboard and clears them after `clearAfterMs`, unless something else was copied since
+   * (where the device can tell). `sensitive`: marked so the system and keyboards that honour it show no preview
+   * and keep no history. False if the device refused.
+   */
+  copy(text: string, o: { readonly sensitive: boolean; readonly clearAfterMs: number }): Promise<boolean>;
 }
 
 /** What Back closes first: an open sheet, or the restore flow. */

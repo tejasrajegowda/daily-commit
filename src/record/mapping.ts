@@ -87,13 +87,14 @@ export function entryFromParts(plain: Plain, opened: Opened): EntryRecord {
 }
 
 export function notYetToParts(n: NotYetRecord): Parts {
-  return { plain: { id: n.id }, w: { text: n.text, why: n.why, started_at: n.startedAt, trashed_at: n.trashedAt } };
+  return { plain: { id: n.id }, w: { text: n.text, why: n.why, started_at: n.startedAt, trashed_at: n.trashedAt, secret: n.secret } };
 }
 export function notYetFromParts(plain: Plain, opened: Opened): NotYetRecord {
   const w = opened.w ?? NONE;
   return defined({
     id: key(plain, 'id'), text: (w.text as string | undefined) ?? '', why: w.why as string | undefined,
     startedAt: w.started_at as number | undefined, trashedAt: w.trashed_at as number | undefined,
+    secret: w.secret === true ? true : undefined,
   });
 }
 

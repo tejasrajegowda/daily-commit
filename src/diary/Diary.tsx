@@ -4,7 +4,7 @@ import type { RecordCore } from '../record/core.ts';
 import type { Result } from '../record/results.ts';
 import { restoreEntry, saveEntry, trashEntry } from '../record/ops/words.ts';
 import { I } from '../ui/icons.tsx';
-import { DIARY_WORDS, dayLabel, dayOf, firstLine, freshStill, inTrash, longDate, pages, todaysPage, writtenAt } from './diaryView.ts';
+import { BACK_POCKET_WORDS, DIARY_WORDS, dayLabel, dayOf, firstLine, freshStill, inTrash, longDate, pages, todaysPage, writtenAt } from './diaryView.ts';
 
 // The diary: today's page, and the pages before it, newest first. A page is saved when you leave
 // it, and kept as typed until the save is confirmed: words whose save didn't go through are held
@@ -97,7 +97,7 @@ export function Diary() {
       )}
       <hr className="rule" style={{ margin: '14px 0' }} />
       <button type="button" className="li" data-a="nav" data-x="notyet" style={{ borderRadius: 12, boxShadow: 'none' }} onClick={() => go('notyet')}>
-        <span><span className="nm">Not yet</span><span className="sub">Things you're thinking about</span></span><span className="end">{I.chev()}</span>
+        <span><span className="nm">{BACK_POCKET_WORDS.title}</span><span className="sub">{BACK_POCKET_WORDS.sub}</span></span><span className="end">{I.chev()}</span>
       </button>
     </>
   );
@@ -116,7 +116,7 @@ export function Diary() {
           <div className="top">
             <span className="meta">{longDate(shown?.date ?? today)}{!shown || shown.date === today ? ` · ${hm(t)}` : ''}</span>
             <span style={{ display: 'flex', gap: 2 }}>
-              <button type="button" className="btn btn--text phone-only" data-a="nav" data-x="notyet" onClick={() => go('notyet')}>Not yet</button>
+              <button type="button" className="btn btn--text phone-only" data-a="nav" data-x="notyet" onClick={() => go('notyet')}>{BACK_POCKET_WORDS.title}</button>
               <button type="button" className="btn btn--text phone-only" data-a="earlier" onClick={() => setEarlier(!earlier)}>{earlier ? 'Close' : 'Earlier'}</button>
               {shown && <button type="button" className="btn btn--text" data-a="trash" onClick={() => setAsking(true)}>Trash</button>}
             </span>

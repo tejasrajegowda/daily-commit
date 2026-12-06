@@ -5,6 +5,9 @@ import android.app.Activity;
 import android.app.KeyguardManager;
 import android.app.NotificationManager;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -13,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
@@ -47,7 +51,7 @@ import org.json.JSONObject;
 /**
  * The phone's side of the app that isn't the vault: when the app counts as left (LockWatch), the
  * black cover, the record's files, "save as" and the file picker, the notification permission,
- * a sleep on the uptime clock, and the timing line. Every system screen it opens is marked as a
+ * a sleep on the uptime clock, the timing line, and Back Pocket's copy to the clipboard. Every system screen it opens is marked as a
  * hand-off the app started itself; a result that arrives after Android ended the app is dropped.
  */
 @CapacitorPlugin(name = "Shell", permissions = @Permission(strings = { Manifest.permission.POST_NOTIFICATIONS }, alias = "notifications"))
@@ -59,6 +63,8 @@ public class ShellPlugin extends Plugin {
     private static final Set<String> TIMED = Set.of("unlock", "lookback", "restore");
     private static final Pattern EXPORT_NAME = Pattern.compile("backup-\\d{4}-\\d{2}-\\d{2}\\.dcbak");
     private static final int MAX_PICK = 32 * 1024 * 1024;
+    /** The label on every copy the app makes, so the clear can tell its own copy from a later one. */
+    private static final String COPY_LABEL = "Daily Commit";
 
     private final LockWatch watch = new LockWatch();
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -259,6 +265,44 @@ public class ShellPlugin extends Plugin {
         call.resolve(out);
     }
 
+    /**
+     * Back Pocket's copy (D-49, D-50 Q1). Nothing is copied while the phone is locked. A copy asked to be sensitive is
+     * marked so, and Android and keyboards that honour the mark show no preview of it and keep no history of it. The
+     * clear is posted on the main thread, which runs with the app left; a newer copy moves it. The clipboard is never read.
+     */
+    @PluginMethod public void copyText(PluginCall call) {
+        String text = call.getString("text");
+        Integer clearAfter = call.getInt("clearAfterMs");
+        if (text == null || text.isEmpty() || clearAfter == null || clearAfter < 1_000 || clearAfter > 600_000) { call.reject("Not a valid request.", "bad-input"); return; }
+        boolean sensitive = Boolean.TRUE.equals(call.getBoolean("sensitive", false));
+        if (keyguardLocked()) { call.resolve(copied(false)); return; }
+        ClipboardManager board = getContext().getSystemService(ClipboardManager.class);
+        if (board == null) { call.resolve(copied(false)); return; }
+        ClipData clip = ClipData.newPlainText(COPY_LABEL, text);
+        if (sensitive) {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+        }
+        try { board.setPrimaryClip(clip); } catch (RuntimeException e) { call.resolve(copied(false)); return; }
+        main.removeCallbacks(clearCopy);
+        main.postDelayed(clearCopy, clearAfter);
+        call.resolve(copied(true));
+    }
+
+    /**
+     * Clears the app's copy when the clipboard still holds it. With the app in the background Android won't say what
+     * the clipboard holds (only its label, and only to the app in front); then it is cleared anyway, since a copy that
+     * lingers is the worse mistake. A later copy from another app, when Android can say so, is left alone.
+     */
+    private final Runnable clearCopy = () -> {
+        ClipboardManager board = getContext().getSystemService(ClipboardManager.class);
+        if (board == null) return;
+        ClipDescription held = board.getPrimaryClipDescription();
+        CharSequence label = held == null ? null : held.getLabel();
+        if (held == null || COPY_LABEL.contentEquals(label == null ? "" : label)) board.clearPrimaryClip();
+    };
+
     private boolean interactive() { return getContext().getSystemService(PowerManager.class).isInteractive(); }
     private boolean keyguardLocked() { return getContext().getSystemService(KeyguardManager.class).isKeyguardLocked(); }
     private boolean resumed() {
@@ -287,5 +331,6 @@ public class ShellPlugin extends Plugin {
 
     private static JSObject kind(String kind) { JSObject o = new JSObject(); o.put("kind", kind); return o; }
     private static JSObject saved(boolean saved) { JSObject o = new JSObject(); o.put("saved", saved); return o; }
+    private static JSObject copied(boolean copied) { JSObject o = new JSObject(); o.put("copied", copied); return o; }
     private static JSObject allowed(boolean allowed) { JSObject o = new JSObject(); o.put("allowed", allowed); return o; }
 }

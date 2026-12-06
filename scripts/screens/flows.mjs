@@ -836,7 +836,7 @@ function contrastOnBlackThroughVeil(cssColor, veiled) {
     together.includes('07:00') && together.includes('07:10') && !together.includes('06:00'));
 }
 
-// the diary and Not yet (invented words only)
+// the diary and Back Pocket (invented words only)
 {
   const p = await h.page(PHONE, errors);
   const until = (fn, arg) => p.waitForFunction(fn, arg, { timeout: 8000 }).then(() => true, () => false);
@@ -869,15 +869,51 @@ function contrastOnBlackThroughVeil(cssColor, veiled) {
   await p.tap('[data-a="ny-add"]');
   await p.fill('[data-a="ny-text"]', 'CANARY-TEST something later');
   await p.press('[data-a="ny-text"]', 'Enter');
-  check('Not yet: writing something down keeps it', await until(() => [...document.querySelectorAll('[data-a="ny-item"]')].some(e => e.textContent?.includes('CANARY-TEST something later'))));
+  check('Back Pocket: writing something down keeps it', await until(() => [...document.querySelectorAll('[data-a="ny-item"]')].some(e => e.textContent?.includes('CANARY-TEST something later'))));
   const awayBox = await p.locator('[data-a="ny-away"]').first().boundingBox();
   check('R4-10: "put it away" is at least 44 tall on a phone', awayBox !== null && awayBox.height >= 44);
   await p.locator('[data-a="ny-away"]').first().tap();
-  check('Not yet: putting it away keeps it for seven days', await shows(p, '[data-a="ny-trashed"]'));
+  check('Back Pocket: putting it away keeps it for seven days', await shows(p, '[data-a="ny-trashed"]'));
   const backBox = await p.locator('[data-a="ny-back"]').boundingBox();
   check('R4-10: "bring it back" is at least 44 tall on a phone', backBox !== null && backBox.height >= 44);
   await p.tap('[data-a="ny-back"]');
-  check('Not yet: bringing it back', await gone(p, '[data-a="ny-trashed"]'));
+  check('Back Pocket: bringing it back', await gone(p, '[data-a="ny-trashed"]'));
+  check('Back Pocket: the screen and the way to it say Back Pocket, never Not yet', await p.evaluate(() => document.querySelector('.ny')?.textContent?.includes('Back Pocket') && !document.body.textContent?.includes('Not yet')));
+
+  // D-49: each line copies in one tap; the words of the note never repeat what was copied
+  const copyBox = await p.locator('[data-a="ny-copy"]').first().boundingBox();
+  check('D-49: the copy button is at least 44 by 44 on a phone', copyBox !== null && copyBox.height >= 44 && copyBox.width >= 44);
+  await p.locator('[data-a="ny-copy"]').first().tap();
+  check('D-49: one tap copies the line, and the note says the clipboard forgets it', await until(() => document.documentElement.dataset.copies === '1' && /Copied/.test(document.querySelector('[data-a="ny-note"]')?.textContent ?? '')));
+  check('D-49: the note never repeats the words copied', !(await p.locator('[data-a="ny-note"]').innerText()).includes('CANARY-TEST'));
+
+  // D-50 Q1: the Secret switch turns the line to dots, a tap shows it, and (in the app) it offers no Copy
+  await p.locator('[data-a="ny-secret"]').first().tap();
+  check('D-50 Q1: a Secret line shows dots in place of its words', await until(() => { const i = document.querySelector('[data-a="ny-item"][data-secret="on"]'); return !!i && !i.textContent?.includes('CANARY-TEST') && !!i.querySelector('.ny-dots'); }));
+  check('D-50 Q1: a Secret line offers no Copy in the app', await p.evaluate(() => !document.querySelector('[data-a="ny-item"][data-secret="on"] [data-a="ny-copy"]')));
+  await p.tap('[data-a="ny-show"]');
+  check('D-50 Q1: a tap shows a Secret line', await until(() => document.querySelector('[data-a="ny-show"]')?.textContent?.includes('CANARY-TEST something later')));
+  await p.tap('[data-a="ny-show"]');
+  check('D-50 Q1: a second tap hides it again', await until(() => !document.querySelector('[data-a="ny-show"]')?.textContent?.includes('CANARY-TEST')));
+  await p.evaluate(() => window.harness.leave());
+  await p.evaluate(() => window.harness.resume());
+  await shows(p, '.lk-pass');
+  await p.fill('input.pass', 'CANARY harness passphrase');
+  await p.tap('[data-a="unlock"]');
+  await shows(p, '.today', 15000);
+  await p.tap('.dock button[data-x="diary"]');
+  await p.tap('.diary .top [data-a="nav"][data-x="notyet"]');
+  check('D-50 Q1: the Secret switch is kept across a lock and an unlock', await until(() => !!document.querySelector('[data-a="ny-item"][data-secret="on"] .ny-dots')));
+  await p.locator('[data-a="ny-secret"]').first().tap();
+  check('D-50 Q1: turning Secret off shows the words again', await until(() => [...document.querySelectorAll('[data-a="ny-item"]')].some(e => !e.dataset.secret && e.textContent?.includes('CANARY-TEST something later'))));
+
+  // a new line can be written as Secret from the start: its field hides what is typed
+  await p.tap('[data-a="ny-add"]');
+  await p.tap('[data-a="ny-new-secret"]');
+  check('D-50 Q1: a new Secret line is typed into a field that hides it', await p.locator('[data-a="ny-text"]').evaluate(e => e.type === 'password'));
+  await p.fill('[data-a="ny-text"]', 'CANARY-TEST a new secret');
+  await p.press('[data-a="ny-text"]', 'Enter');
+  check('D-50 Q1: it is kept as a Secret line', await until(() => document.querySelectorAll('[data-a="ny-item"][data-secret="on"]').length === 1 && !document.querySelector('.ny')?.textContent?.includes('CANARY-TEST a new secret')));
 }
 
 // R3-1 and R3-5: diary words, Not yet, the bad-night note and review lines are never lost to a

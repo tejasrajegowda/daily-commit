@@ -66,8 +66,28 @@ export function saveEntry(core: RecordCore, input: { readonly id: string; readon
 export const trashEntry = (core: RecordCore, input: { readonly id: string }) => moveTrash(core, ENTRIES, input.id, true);
 export const restoreEntry = (core: RecordCore, input: { readonly id: string }) => moveTrash(core, ENTRIES, input.id, false);
 
-export function saveNotYet(core: RecordCore, input: { readonly id: string; readonly text: string; readonly why?: string; readonly startedAt?: number }): Promise<Result<void>> {
-  return saveItem(core, NOT_YET, () => defined({ id: input.id, text: input.text, why: input.why, startedAt: input.startedAt }), undefined, input.id);
+export function saveNotYet(core: RecordCore, input: { readonly id: string; readonly text: string; readonly why?: string; readonly startedAt?: number; readonly secret?: boolean }): Promise<Result<void>> {
+  // an edit of the words keeps the line's Secret switch unless it says otherwise; off is stored as absent
+  return saveItem(core, NOT_YET, existing => defined({
+    id: input.id, text: input.text, why: input.why, startedAt: input.startedAt, secret: (input.secret ?? existing?.secret) === true ? true : undefined,
+  }), undefined, input.id);
+}
+/** Turns a Back Pocket line's Secret switch on or off (D-50 Q1); off is stored as absent. */
+export function setNotYetSecret(core: RecordCore, input: { readonly id: string; readonly secret: boolean }): Promise<Result<void>> {
+  return core.write({
+    tables: ['notyet'],
+    async prepare(s, stamp) {
+      const item = s.model.notyet.get(input.id);
+      if (!item) return invalid('no such item');
+      if (item.trashedAt !== undefined) return invalid('in the trash');
+      const next: NotYetRecord = defined({ ...item, secret: input.secret ? true : undefined });
+      return {
+        puts: [{ table: 'notyet', row: await storedRow(s.cipher, 'notyet', notYetToParts(next), stamp) }],
+        apply: m => { m.notyet.set(input.id, next); },
+        value: undefined,
+      };
+    },
+  });
 }
 export const trashNotYet = (core: RecordCore, input: { readonly id: string }) => moveTrash(core, NOT_YET, input.id, true);
 export const restoreNotYet = (core: RecordCore, input: { readonly id: string }) => moveTrash(core, NOT_YET, input.id, false);

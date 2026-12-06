@@ -48,7 +48,7 @@ export const FIELD_RULES: Readonly<Record<MergeTable, Readonly<Record<string, Ru
     reopened_count: 'derived', intent: 'text', remark: 'text', bad_night_note: 'text',
   },
   entries: { local_date: 'lww', body: 'text', trashed_at: 'lww' },
-  notyet: { text: 'text', why: 'text', started_at: 'lww', trashed_at: 'lww' },
+  notyet: { text: 'text', why: 'text', started_at: 'lww', trashed_at: 'lww', secret: 'lww' },
   cues: {
     habit_id: 'lww', kind: 'lww', times: 'lww', fade: 'lww', enabled: 'lww', private: 'lww', created_on: 'lww', text: 'lww',
   },
@@ -58,7 +58,7 @@ export const FIELD_RULES: Readonly<Record<MergeTable, Readonly<Record<string, Ru
 /** Each table's fields that are (or can be) under the words key: a wipe drops them for good (§5.3, F10). */
 export const WORD_FIELDS: Readonly<Record<MergeTable, readonly string[]>> = {
   settings: ['value'], habits: [], observations: [], days: ['intent', 'remark', 'bad_night_note'],
-  entries: ['body', 'trashed_at'], notyet: ['text', 'why', 'started_at', 'trashed_at'], cues: ['text'], reviews: ['answers', 'closed_at'],
+  entries: ['body', 'trashed_at'], notyet: ['text', 'why', 'started_at', 'trashed_at', 'secret'], cues: ['text'], reviews: ['answers', 'closed_at'],
 };
 
 /** The fields each composite register holds, merged as one unit (§5.3, F5, F6). */

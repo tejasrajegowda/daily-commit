@@ -532,3 +532,21 @@ test('authorize also names the scopes Google says the grant holds (0.3.0 ask A8,
   assert.match(ready, /JSArray granted = new JSArray\(\);\s*for \(String s : result\.getGrantedScopes\(\)\) granted\.put\(s\);\s*out\.put\("granted", granted\);/);
   assert.doesNotMatch(ready, /out\.put\("[a-z]*", token\)|getAccessToken\(\)\)/);
 });
+
+// Back Pocket's copy (D-49, D-50 Q1): the one place the app writes to the clipboard.
+test('the Shell\'s copy: never while the phone is locked, marked sensitive when asked, labelled as the app\'s, and cleared on the main thread unless something else was copied since', () => {
+  const src = liveLines(read('shell/ShellPlugin.java'));
+  const body = src.slice(src.indexOf('public void copyText('), src.indexOf('private final Runnable clearCopy'));
+  assert.ok(body.length > 0, 'copyText read');
+  assert.match(body, /if \(keyguardLocked\(\)\)/);
+  assert.match(body, /ClipDescription\.EXTRA_IS_SENSITIVE/);
+  assert.match(body, /ClipData\.newPlainText\(COPY_LABEL,/);
+  assert.match(body, /main\.removeCallbacks\(clearCopy\);\s*main\.postDelayed\(clearCopy,/);
+  assert.match(body, /clearAfter < 1_000 \|\| clearAfter > 600_000/);
+  const clear = src.slice(src.indexOf('private final Runnable clearCopy'));
+  assert.match(clear, /getPrimaryClipDescription\(\)/);
+  assert.match(clear, /COPY_LABEL\.contentEquals\(/);
+  assert.match(clear, /clearPrimaryClip\(\)/);
+  // the clipboard is never read: the app only writes and clears
+  assert.doesNotMatch(src, /getPrimaryClip\(\)|getText\(\)|coerceToText/);
+});

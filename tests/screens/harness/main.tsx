@@ -219,6 +219,11 @@ function harnessDevice(plugin: DevicePort['plugin'], info: DeviceInfo, notifOff:
         return 'scheduled';
       },
     },
+    // Back Pocket's copy: the flows read how many copies were made, never what was copied
+    clipboard: {
+      clears: computer ? 'in-front' : 'always',
+      async copy() { document.documentElement.dataset.copies = String(Number(document.documentElement.dataset.copies ?? 0) + 1); return true; },
+    },
     async pickFile() {
       const fault = pickFault;
       pickFault = undefined;

@@ -61,6 +61,8 @@ export interface NotYetRecord {
   readonly why?: string;
   readonly startedAt?: number;
   readonly trashedAt?: number;
+  /** a Back Pocket line shown as dots until tapped (D-49, D-50 Q1); absent means not secret */
+  readonly secret?: boolean;
 }
 
 export interface CueRecord extends Cue {

@@ -5,7 +5,7 @@ import { FirstRun, type FoundCopy } from '../first-run/FirstRun.tsx';
 import { Restore } from '../first-run/Restore.tsx';
 import { LockScreen } from '../lock/LockScreen.tsx';
 import { Diary } from '../diary/Diary.tsx';
-import { NotYet } from '../diary/NotYet.tsx';
+import { BackPocket } from '../diary/BackPocket.tsx';
 import { Habit } from '../look-back/Habit.tsx';
 import { Month } from '../reviews/Month.tsx';
 import { Plan } from '../plan/Plan.tsx';
@@ -57,7 +57,7 @@ const BARE: ReadonlySet<ScreenId> = new Set(['secret', 'reminders']);
 type Flow = { readonly kind: 'restore'; readonly preset?: FoundCopy; readonly unopened?: boolean } | undefined;
 
 const TITLES: Record<ScreenId, string> = {
-  today: 'Today', look: 'Look back', habit: 'Habit', week: 'This week', month: 'This month', diary: 'Diary', notyet: 'Not yet',
+  today: 'Today', look: 'Look back', habit: 'Habit', week: 'This week', month: 'This month', diary: 'Diary', notyet: 'Back Pocket',
   plan: 'Plan', settings: 'Settings', support: 'Support', restore: 'Restore from a backup', secret: 'Settings',
   reminders: 'Reminders on this phone',
 };
@@ -78,7 +78,7 @@ function recordScreen(nav: Nav): ReactNode {
     case 'habit': return paused(nav, <Habit />);
     case 'week': return paused(nav, <Week />);
     case 'diary': return <Diary />;
-    case 'notyet': return <NotYet />;
+    case 'notyet': return <BackPocket />;
     case 'plan': return <Plan />;
     case 'month': return paused(nav, <Month />);
     case 'support': return <Support />;

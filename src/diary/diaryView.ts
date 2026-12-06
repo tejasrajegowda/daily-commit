@@ -68,6 +68,31 @@ export const DIARY_WORDS = {
   trashSay: 'It stays in the trash for 7 days, and you can put it back until then. After that its words are wiped, from this phone and from every copy made afterwards.',
   trashYes: 'Move to trash',
   trashNo: 'Keep it',
-  notYetIntro: "Things you're thinking about. Nothing here is tracked, counted, scheduled or brought up by the app.",
   notSaved: 'not saved yet',
 } as const;
+
+/** Back Pocket's words (D-49: the place once called Not yet). */
+export const BACK_POCKET_WORDS = {
+  title: 'Back Pocket',
+  sub: 'Thoughts and private notes',
+  intro: "Things you're thinking about, and private notes you want close at hand. Nothing here is tracked, counted, scheduled or brought up by the app.",
+  field: "Something you're thinking about",
+  secretField: 'A secret line',
+  add: 'Write something down',
+  secret: 'Secret',
+  secretSay: 'Shown as dots until you tap it. Its words are locked like the diary, and never reach a device set up without the words.',
+  show: 'Tap to show',
+  hide: 'Tap to hide',
+  copy: 'Copy',
+} as const;
+
+/** What a Secret line shows until tapped: the same dots whatever the line, so they say nothing about it. */
+export const HIDDEN_LINE = '••••••••';
+
+/**
+ * Whether a line offers Copy (D-50 Q1): a plain line always; a Secret line only once the tablet test has shown that
+ * the keyboard keeps no copy of a clip marked sensitive (`secretCopy`).
+ */
+export function copyOffered(item: { readonly secret?: boolean }, secretCopy: boolean): boolean {
+  return item.secret !== true || secretCopy;
+}

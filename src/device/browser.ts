@@ -1,4 +1,4 @@
-import type { DevicePort } from '../app/context.ts';
+import type { ClipboardPort, DevicePort } from '../app/context.ts';
 import type { SnapshotFiles } from '../record/files.ts';
 import type { VaultPlugin } from '../vault/plugin.ts';
 
@@ -36,8 +36,30 @@ export function memoryFiles(): SnapshotFiles {
   };
 }
 
-export function browserPort(): DevicePort {
+/**
+ * The page's clipboard, where the browser offers one. A page can write to the clipboard only while it is in front,
+ * so the clear happens only if it still is when the time is up; it can't tell whether something else was copied
+ * since without asking to read the clipboard, which it never does.
+ */
+export function pageClipboard(nav: { readonly clipboard?: { writeText(text: string): Promise<void> } } = navigator, focused: () => boolean = () => document.hasFocus()): ClipboardPort | undefined {
+  const board = nav.clipboard;
+  if (!board) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   return {
+    clears: 'in-front',
+    async copy(text, o) {
+      try { await board.writeText(text); } catch { return false; }
+      clearTimeout(timer);
+      timer = setTimeout(() => { if (focused()) void board.writeText('').catch(() => {}); }, o.clearAfterMs);
+      return true;
+    },
+  };
+}
+
+export function browserPort(): DevicePort {
+  const clipboard = pageClipboard();
+  return {
+    ...(clipboard && { clipboard }),
     plugin: noDevice,
     deviceModes: false,
     files: memoryFiles(),

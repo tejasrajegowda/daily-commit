@@ -45,6 +45,7 @@ function fakeBridges(o: { readonly allowed?: boolean; readonly exact?: string } 
     sleep: async o => { calls.push(`sleep ${o.ms}`); },
     timing: async o => { calls.push(`timing ${o.label} ${o.ms}`); },
     info: async () => ({ manufacturer: 'Google', sdk: 33, screenLock: true }),
+    copyText: async c => { calls.push(`copyText ${JSON.stringify(c)}`); return { copied: c.text !== 'refused' }; },
   };
   const app: AppBridge = {
     addListener: (event, cb) => handle(event, cb),
@@ -234,4 +235,41 @@ test('an empty schedule only cancels', async () => {
   const f = fakeBridges();
   assert.equal(await androidPortWith(f.bridges).reminders?.replace([]), 'scheduled');
   assert.deepEqual(f.notifyCalls, ['getPending', 'cancel 1,2']);
+});
+
+test("Back Pocket's copy crosses as one call that also hands the phone the clear; the phone clears even with the app left", async () => {
+  const f = fakeBridges();
+  const { clipboard } = androidPortWith(f.bridges);
+  assert.ok(clipboard);
+  assert.equal(clipboard.clears, 'always');
+  assert.equal(await clipboard.copy('CANARY-TEST', { sensitive: true, clearAfterMs: 60_000 }), true);
+  assert.equal(await clipboard.copy('refused', { sensitive: false, clearAfterMs: 60_000 }), false);
+  assert.deepEqual(f.calls, [
+    'copyText {"text":"CANARY-TEST","sensitive":true,"clearAfterMs":60000}',
+    'copyText {"text":"refused","sensitive":false,"clearAfterMs":60000}',
+  ]);
+});
+
+test('in a browser the copy is cleared after its time only if the page is still in front; a refused write copies nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { pageClipboard } = await import('../../src/device/browser.ts');
+  const writes: string[] = [];
+  let front = true;
+  let refuse = false;
+  const board = pageClipboard({ clipboard: { writeText: async (s: string) => { if (refuse) throw new Error('denied'); writes.push(s); } } }, () => front);
+  assert.ok(board);
+  assert.equal(board.clears, 'in-front');
+  assert.equal(await board.copy('CANARY-TEST one', { sensitive: false, clearAfterMs: 60_000 }), true);
+  assert.equal(await board.copy('CANARY-TEST two', { sensitive: true, clearAfterMs: 60_000 }), true);
+  t.mock.timers.tick(60_000);
+  await tick();
+  assert.deepEqual(writes, ['CANARY-TEST one', 'CANARY-TEST two', ''], 'one clear, after the last copy');
+  front = false;
+  await board.copy('CANARY-TEST three', { sensitive: false, clearAfterMs: 60_000 });
+  t.mock.timers.tick(60_000);
+  await tick();
+  assert.deepEqual(writes.slice(3), ['CANARY-TEST three'], 'a page in the background can\'t clear it, so it doesn\'t try');
+  refuse = true;
+  assert.equal(await board.copy('CANARY-TEST four', { sensitive: false, clearAfterMs: 60_000 }), false);
+  assert.equal(pageClipboard({}), undefined, 'no clipboard, no copy button');
 });

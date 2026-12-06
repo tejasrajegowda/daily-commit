@@ -16,7 +16,7 @@ import { firstRun } from '../../src/record/ops/firstRun.ts';
 import { createHabit, editHabit, retireHabit, returnHabit, settleHabit, swapFocus } from '../../src/record/ops/habits.ts';
 import { clearObservation, logObservation, planDay } from '../../src/record/ops/observations.ts';
 import { closeDay, reopenDay, saveDayWords } from '../../src/record/ops/days.ts';
-import { restoreEntry, restoreNotYet, saveEntry, saveNotYet, trashEntry, trashNotYet } from '../../src/record/ops/words.ts';
+import { restoreEntry, restoreNotYet, saveEntry, saveNotYet, setNotYetSecret, trashEntry, trashNotYet } from '../../src/record/ops/words.ts';
 import { deleteCue, saveCue } from '../../src/record/ops/cues.ts';
 import { saveReview } from '../../src/record/ops/reviews.ts';
 import { setSetting } from '../../src/record/ops/settings.ts';
@@ -207,6 +207,7 @@ test('canary level 1: through every write path into every locked field, then fou
   await must('page to wipe', saveEntry(core, { id: 'e-b', body: `${CANARY} wiped page` }));
   await must('trash it', trashEntry(core, { id: 'e-b' }));
   await must('not yet', saveNotYet(core, { id: 'n-a', text: `${CANARY} later`, why: `${CANARY} why`, startedAt: clock.now() }));
+  await must('secret switch', setNotYetSecret(core, { id: 'n-a', secret: true }));
   await must('trash not yet', trashNotYet(core, { id: 'n-a' }));
   await must('restore not yet', restoreNotYet(core, { id: 'n-a' }));
   await must('private reminder', saveCue(core, { id: 'c-p', habitId: null, kind: 'checkin', text: `${CANARY} private`, times: { at: [600] }, enabled: true, private: true }));

@@ -6,7 +6,7 @@ import type { CodeCheck, CopyFlavour, DeviceMode, NativeOpen, VaultPlugin } from
 
 // The phone. The app reaches Android only through here: the Vault plugin (the device copies), the
 // Shell plugin (leaving, the cover, the private files, "save as", the picker, the notification
-// permission, the uptime clock, the timing line, what the phone is) and @capacitor/app for Back.
+// permission, the uptime clock, the timing line, what the phone is, the clipboard) and @capacitor/app for Back.
 // The plugins come in as plain objects, so tests drive this with stand-ins; android.ts hands in
 // the real ones. Each call's shape is the one the Java side answers (Tasks 3b and 4b).
 
@@ -35,6 +35,8 @@ export interface ShellBridge {
   sleep(o: { ms: number }): Promise<void>;
   timing(o: { label: string; ms: number }): Promise<void>;
   info(): Promise<DeviceInfo>;
+  /** Back Pocket's copy (D-49): marked sensitive if asked; the Shell clears it after `clearAfterMs` unless something else was copied since */
+  copyText(o: { text: string; sensitive: boolean; clearAfterMs: number }): Promise<{ readonly copied: boolean }>;
 }
 
 /** The two calls of @capacitor/app this app uses. */
@@ -148,6 +150,11 @@ export function androidPortWith(b: Bridges): DevicePort {
     sleep: ms => shell.sleep({ ms: Math.min(MAX_SLEEP_MS, Math.max(0, Math.round(ms))) }),
     timing: (label, ms) => { void shell.timing({ label, ms: Math.max(0, Math.round(ms)) }).catch(() => {}); },
     info: () => shell.info(),
+    // the Shell arranges the clear on Android's main thread, which runs with the app left; a page timer may not
+    clipboard: {
+      clears: 'always',
+      copy: async (text, o) => (await shell.copyText({ text, sensitive: o.sensitive, clearAfterMs: o.clearAfterMs })).copied,
+    },
     onBack: cb => stopOn(app.addListener('backButton', cb)),
     leaveApp: () => { void app.minimizeApp().catch(() => {}); },
     reminders: {
