@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cellClass, cells, monthsField, opensLater, sentence, tiers, trend, valueWords, weekSpans, window } from '../../src/look-back/lookView.ts';
+import { cellClass, cells, monthsField, opensLater, RUN_ENDS_NOTE, sentence, tiers, trend, valueWords, weekSpans, window } from '../../src/look-back/lookView.ts';
 import { rulesInput } from '../../src/record/read.ts';
 import { addDays } from '../../src/rules/dates.ts';
 import { toDayMinute } from '../../src/rules/clock.ts';
 import { indexObservations, lookup, stateOf } from '../../src/rules/state.ts';
+import { habitNumbers } from '../../src/rules/stats.ts';
 import { freshDb } from '../record/helpers.ts';
 import { habit, history, scheduled, tri, walk } from '../rules/fixtures.ts';
 import { dateOfDay, readState, START } from '../screens/harness/state.ts';
@@ -107,4 +108,15 @@ test('R3-8: a logged "not today" and a day never answered read the same, a faint
   assert.equal(valueWords(w, input, addDays(START, 1)), '—');  // a logged miss
   assert.equal(valueWords(w, input, addDays(START, 2)), '—');  // never answered
   assert.equal(valueWords(w, input, START), 'did it');         // unaffected: an actual answer still reads
+});
+
+test('the runs line says what the numbers do: one unlogged day ends a run, never "two quiet days"', () => {
+  // the rule: 5 done, 1 unlogged day, 5 done — two runs of 5, not one of 11
+  const cells = Array.from({ length: 11 }, (_, i) => (i === 5 ? null : { value: 'did' as const }));
+  const n = habitNumbers(walk, indexObservations(history('walk', cells)), START, addDays(START, 10));
+  assert.equal(n.longestRun, 5);
+  // the words match it
+  assert.doesNotMatch(RUN_ENDS_NOTE, /two quiet|in a row|never ends/i);
+  assert.match(RUN_ENDS_NOTE, /any day that passes with nothing logged/);
+  assert.match(RUN_ENDS_NOTE, /rest day/);
 });

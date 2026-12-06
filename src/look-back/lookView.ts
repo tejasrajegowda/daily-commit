@@ -110,6 +110,9 @@ export function unitLine(habit: HabitRecord, n: HabitNumbers): string {
 export type Words = readonly { readonly text: string; readonly bold?: boolean }[];
 
 /** The sentence about the first habit in Focus, in words: only ever counts up. */
+/** The line under the runs: a single unlogged, unplanned day ends a run (a marked rest day does not). */
+export const RUN_ENDS_NOTE = 'A run ends on any day that passes with nothing logged — a rest day you marked in advance does not end it. The longest one stays here permanently.';
+
 export function sentence(input: RulesInput, model: Model, today: LocalDate): Words {
   const start = model.settings.journeyStart;
   if (dayNumber(start, today) === 1) {

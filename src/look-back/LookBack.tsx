@@ -5,7 +5,7 @@ import { dayNumber, hasOpened } from '../rules/journey.ts';
 import { countWord } from '../rules/words.ts';
 import { I } from '../ui/icons.tsx';
 import { useWide } from '../ui/useWide.ts';
-import { axisLetters, cells, countUnit, longDay, monthsField, numbersOf, opensLater, sentence, tiers, trend, unitLine, valueWords, weekSpans, window, type Cell, type Words } from './lookView.ts';
+import { axisLetters, cells, countUnit, longDay, monthsField, numbersOf, opensLater, RUN_ENDS_NOTE, sentence, tiers, trend, unitLine, valueWords, weekSpans, window, type Cell, type Words } from './lookView.ts';
 import { Trend } from './Trend.tsx';
 
 // Look back: what happened, in evidence, never in scores. On a phone, a card per habit in Focus;
@@ -99,7 +99,7 @@ export function LookBack() {
           <span className="meta">longest <b style={{ color: 'var(--ink-1)', fontWeight: 500 }}>{numbersOf(input, h, start, today).longestRun}</b></span>
         </div>
       ))}
-      <p className="meta" style={{ margin: '10px 0 0' }}>A run only ends after two quiet days in a row — one never ends it. The longest one stays here permanently.</p>
+      <p className="meta" style={{ margin: '10px 0 0' }}>{RUN_ENDS_NOTE}</p>
     </div>
   );
 
