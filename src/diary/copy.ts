@@ -31,8 +31,8 @@ export function copyNote(answer: CopyAnswer, clears: ClipboardPort['clears']): {
     return {
       title: 'Copied',
       text: clears === 'always'
-        ? 'The clipboard forgets it in a minute.'
-        : 'The clipboard forgets it in a minute, if this page is still in front then.',
+        ? "Android's clipboard forgets it in a minute, but your keyboard may keep its own copy."
+        : "Android's clipboard forgets it in a minute, if this page is still in front then, but your keyboard may keep its own copy.",
     };
   }
   if (answer === 'locked') return { title: 'Not copied', text: 'Nothing is copied while the app is locked.' };

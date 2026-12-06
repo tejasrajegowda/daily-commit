@@ -85,8 +85,13 @@ test('a device that refuses the clipboard, or has none, copies nothing and says 
 });
 
 test('the words after a copy say honestly when the clipboard forgets it', () => {
-  assert.match(copyNote('copied', 'always').text, /forgets it in a minute\.$/);
-  assert.match(copyNote('copied', 'in-front').text, /in front/);
+  const always = copyNote('copied', 'always');
+  assert.equal(always.title, 'Copied');
+  assert.equal(always.text, "Android's clipboard forgets it in a minute, but your keyboard may keep its own copy.");
+  const inFront = copyNote('copied', 'in-front');
+  assert.match(inFront.text, /in front/);
+  assert.match(inFront.text, /your keyboard may keep its own copy\.$/);
+  assert.doesNotMatch(inFront.text, /^The clipboard/);
   assert.equal(copyNote('not-copied', 'always').title, 'Not copied');
   assert.equal(copyNote('locked', 'always').title, 'Not copied');
 });
