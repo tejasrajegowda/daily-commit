@@ -95,6 +95,7 @@ const ROWS: readonly Row[] = [
   { lane: 'emulator', args: on(EMU, ['shell', 'getprop', 'sys.boot_completed']), ok: true },
   { lane: 'emulator', args: on(EMU, ['shell', 'getprop', 'init.svc.bootanim']), ok: true },
   { lane: 'emulator', args: on(EMU, ['shell', 'rm', '-f', '/data/local/tmp/dc-fill', '/data/user/0/app.dailycommit/dc-fill']), ok: true },
+  { lane: 'emulator', args: on(EMU, ['shell', 'rm', '-fv', '/data/local/tmp/dc-fill', '/data/user/0/app.dailycommit/dc-fill']), ok: true },
   { lane: 'emulator', args: on(EMU, ['shell', 'sync']), ok: true },
   { lane: 'emulator', args: on(EMU, ['shell', 'am', 'start', '-W', '-n', `${RELEASE_ID}/app.dailycommit.MainActivity`]), ok: true },
   { lane: 'emulator', args: on(EMU, ['shell', 'uiautomator', 'dump', '/sdcard/dc-ui.xml']), ok: true },

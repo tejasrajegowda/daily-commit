@@ -6,7 +6,8 @@
 //   unlock puts this device's files up again and is back in step; then a large first upload of another invented vault,
 //   locked part-way: the next unlock resumes it and ends in step; at the end the test folder is emptied again.
 // --dry runs every step against DriveSync's stand-in Drive (the tests app's dry switch): no Google, no network, no
-// owner. Live needs the owner's one consent step first (sockets --consent).
+// owner. Live needs the owner's one consent step first (sockets --consent): right after the install, the live check asks
+// Google for the grant without a screen, and with none yet it stops at once with exit 3 and the owner's command.
 // What it keeps and prints: step names, statuses, counts and timings. Never a passphrase, a canary, an account, a
 // file name or anything of the record: every line passes `leaks` first, and a line that fails it is held back.
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -20,13 +21,13 @@ import { GB } from '../memory.ts';
 import { smokeSteps } from '../smoke.ts';
 import { launch, openSettings, pastLock, pushSeed, restoreSeed, unlock, type RunCtx } from './a.ts';
 import { seed, type Seed } from './seed.ts';
-import { pageCall } from './socketRuns.ts';
+import { CONSENT_COMMAND, googleOnTop, launchFresh, pageCall } from './socketRuns.ts';
 
 export const APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 
 /** The plan's steps, in order (each is printed PASS or FAIL with its time). */
 export const SYNC_STEPS = [
-  'install', 'first run (seed restored)', 'turn on', 'scopes', 'key export', 'count', 'delete my Drive files', 'lock and unlock: back in step',
+  'install', 'Google consent', 'first run (seed restored)', 'turn on', 'scopes', 'key export', 'count', 'delete my Drive files', 'lock and unlock: back in step',
   'large first upload: lock during it', 'unlock: resumed', 'tidy the test folder',
 ] as const;
 
@@ -110,6 +111,24 @@ export function authorizeScopes(): string {
     return { kind: (e && e.code) || 'threw' };
   }
 })()`;
+}
+
+/**
+ * The live check's first question to Google, right after the install (authorizeScopes: no screen): a grant is a pass;
+ * `auth` is no grant yet, the owner's consent step to do, said at once (6 Dec 2026: Turn sync on then opened Google's
+ * screen on an emulator nobody could see, and the check waited 330 s and ended with 1); anything else is a failure.
+ */
+export function consentVerdict(v: unknown): { readonly ownerNeeded: boolean; readonly problems: string[]; readonly line: string } {
+  const kind = typeof v === 'object' && v !== null && typeof (v as { kind?: unknown }).kind === 'string' ? (v as { kind: string }).kind : undefined;
+  if (kind === 'ready') return { ownerNeeded: false, problems: [], line: 'consent: Google holds a grant for the tests app' };
+  if (kind === 'auth') return { ownerNeeded: true, problems: ['Google holds no grant for the tests app yet (the owner\'s consent step first)'], line: 'consent: no grant yet' };
+  return { ownerNeeded: false, problems: [`authorize answered ${kind ?? 'nothing'}`], line: 'consent: unknown' };
+}
+
+/** The check's last line; when the owner's step is needed it names the one command for it. */
+export function syncEndLine(o: { readonly failed: boolean; readonly ownerNeeded: boolean; readonly wall: string }): string {
+  if (!o.failed) return `sync check: every step PASS (${o.wall} min)`;
+  return `sync check: FAIL${o.ownerNeeded ? ` (owner step needed: consent on the emulator; run: ${CONSENT_COMMAND})` : ''} (${o.wall} min)`;
 }
 
 /** Scope names as printed: Google's scope addresses only; anything else is shown as "(not a scope)". */
@@ -242,13 +261,17 @@ async function read(): Promise<PanelRead | undefined> {
   }
 }
 
-/** Waits until `done` holds for the panel (one look a second), or `ms` pass; the last read either way. */
-async function until(done: (r: PanelRead) => boolean, ms: number): Promise<{ readonly ok: boolean; readonly last: PanelRead | undefined; readonly seconds: number }> {
+/**
+ * Waits until `done` holds for the panel (one look a second), or `ms` pass, or `stop` says to stop waiting (`stopped`);
+ * the last read either way.
+ */
+async function until(done: (r: PanelRead) => boolean, ms: number, stop?: () => boolean): Promise<{ readonly ok: boolean; readonly last: PanelRead | undefined; readonly seconds: number; readonly stopped?: true }> {
   const t0 = Date.now();
   let last: PanelRead | undefined;
   for (;;) {
     last = await read();
     if (last !== undefined && done(last)) return { ok: true, last, seconds: (Date.now() - t0) / 1000 };
+    if (stop !== undefined && stop()) return { ok: false, last, seconds: (Date.now() - t0) / 1000, stopped: true };
     if (Date.now() - t0 > ms) return { ok: false, last, seconds: (Date.now() - t0) / 1000 };
     pause(1_000);
   }
@@ -343,7 +366,13 @@ export async function runSyncCheck(rest: readonly string[]): Promise<number> {
   const turnOn = async (passphrase: string): Promise<{ problems: string[]; seconds: number }> => {
     const pressed = (await page(panelTurnOn(passphrase))).value;
     if (pressed !== 'pressed') return { problems: [`Turn sync on was ${String(pressed)}`], seconds: 0 };
-    const w = await until(r => r.said !== undefined && r.said.startsWith('on:') && (r.said !== 'on:On' || r.status === 'in-step'), 300_000);
+    // live: Google's screen coming up means there was no grant after all; nobody can answer it on this run's emulator
+    const screenUp = () => !args.dry && googleOnTop(sh('dumpsys activity activities | grep topResumedActivity', 20_000));
+    const w = await until(r => r.said !== undefined && r.said.startsWith('on:') && (r.said !== 'on:On' || r.status === 'in-step'), 300_000, screenUp);
+    if (w.stopped === true) {
+      ownerNeeded = true;
+      return { problems: ['Google\'s consent screen came up during Turn sync on (the owner\'s consent step first)'], seconds: w.seconds };
+    }
     const problems: string[] = [];
     if (w.last?.said !== 'on:On') problems.push(`turn on answered ${w.last?.said ?? 'nothing'}`);
     else if (w.last.status !== 'in-step') problems.push(`after turn on: ${shown(w.last)}`);
@@ -418,6 +447,15 @@ export async function runSyncCheck(rest: readonly string[]): Promise<number> {
       });
       return problems;
     }))) throw new Error('stopped: the tests app is not installed');
+
+    if (!(await step('Google consent', async () => {
+      if (args.dry) { say('  consent: dry (no Google): not asked'); return []; }
+      await launchFresh();
+      const v = consentVerdict((await page(authorizeScopes())).value);
+      say(`  ${v.line}`);
+      if (v.ownerNeeded) ownerNeeded = true;
+      return v.problems;
+    }))) throw new Error(ownerNeeded ? 'stopped: Google holds no grant for the tests app yet' : 'stopped: Google could not be asked for the grant');
 
     if (!(await step('first run (seed restored)', async () => { await firstRun(SEED_NAME); return []; }))) throw new Error('stopped: no record to sync');
     const passphrase = made!.passphrase;
@@ -543,6 +581,6 @@ export async function runSyncCheck(rest: readonly string[]): Promise<number> {
     }
   }
   const wall = ((Date.now() - started) / 60_000).toFixed(1);
-  say(failed ? `sync check: FAIL${ownerNeeded ? ' (owner step needed: consent on the emulator)' : ''} (${wall} min)` : `sync check: every step PASS (${wall} min)`);
+  say(syncEndLine({ failed, ownerNeeded, wall }));
   return failed ? (ownerNeeded ? 3 : 1) : 0;
 }

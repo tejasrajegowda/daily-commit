@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
+import { CONSENT_COMMAND } from '../../scripts/android/checks/socketRuns.ts';
 import {
-  APPDATA_SCOPE, authorizeScopes, bulkUploadProblem, leaks, panelClick, panelRead, panelReadOf, panelTurnOn, pkcs8Probe, pkcs8Verdict, scopeVerdict, syncCheckArgs, SYNC_STEPS,
+  APPDATA_SCOPE, authorizeScopes, bulkUploadProblem, consentVerdict, syncEndLine, leaks, panelClick, panelRead, panelReadOf, panelTurnOn, pkcs8Probe, pkcs8Verdict, scopeVerdict, syncCheckArgs, SYNC_STEPS,
 } from '../../scripts/android/checks/sync.ts';
 
 // Task 6.1: one emulator against the tests Drive. The check drives the tests panel (P10) through devtools and the
@@ -125,7 +126,7 @@ test('syncCheckArgs: live by default, --dry for the stand-in Drive, a bulk size 
 
 test('the steps, in the plan\'s order', () => {
   assert.deepEqual(SYNC_STEPS, [
-    'install', 'first run (seed restored)', 'turn on', 'scopes', 'key export', 'count', 'delete my Drive files', 'lock and unlock: back in step',
+    'install', 'Google consent', 'first run (seed restored)', 'turn on', 'scopes', 'key export', 'count', 'delete my Drive files', 'lock and unlock: back in step',
     'large first upload: lock during it', 'unlock: resumed', 'tidy the test folder',
   ]);
 });
@@ -152,4 +153,28 @@ test('bulkUploadProblem: the large record must go up as more files than the smal
   assert.match(bulkUploadProblem(4, 4) ?? '', /did not reach Drive/, 'the 5 Dec dry run: 4 files for both');
   assert.match(bulkUploadProblem(4, 3) ?? '', /did not reach Drive/);
   assert.match(bulkUploadProblem(4, 'Off') ?? '', /could not be counted/);
+});
+
+// 6 Dec 2026: with no consent yet, Turn sync on opened Google's screen on the emulator nobody could see and the check
+// waited 330 s, then ended with 1. The live check now asks Google for the grant without a screen first.
+test('consentVerdict: a grant is a pass; no grant yet (auth) is the owner\'s step, said at once; anything else is a plain failure', () => {
+  assert.deepEqual(consentVerdict({ kind: 'ready', granted: [APPDATA_SCOPE] }), { ownerNeeded: false, problems: [], line: 'consent: Google holds a grant for the tests app' });
+  const none = consentVerdict({ kind: 'auth' });
+  assert.equal(none.ownerNeeded, true);
+  assert.match(none.problems.join('\n'), /no grant for the tests app yet/);
+  for (const v of [{ kind: 'offline' }, { kind: 'threw' }, undefined, 'x']) {
+    const r = consentVerdict(v);
+    assert.equal(r.ownerNeeded, false, JSON.stringify(v));
+    assert.ok(r.problems.length > 0, JSON.stringify(v));
+  }
+  assert.match(consentVerdict({ kind: 'offline' }).problems.join('\n'), /authorize answered offline/);
+});
+
+test('syncEndLine: the owner\'s step names the one command to run; a pass and a plain failure stay as they were', () => {
+  const owner = syncEndLine({ failed: true, ownerNeeded: true, wall: '1.2' });
+  assert.match(owner, /^sync check: FAIL \(owner step needed: consent on the emulator; run: /);
+  assert.ok(owner.includes(CONSENT_COMMAND));
+  assert.ok(!leaks(owner, []), 'the line passes the print filter');
+  assert.equal(syncEndLine({ failed: true, ownerNeeded: false, wall: '8.7' }), 'sync check: FAIL (8.7 min)');
+  assert.equal(syncEndLine({ failed: false, ownerNeeded: false, wall: '20.0' }), 'sync check: every step PASS (20.0 min)');
 });

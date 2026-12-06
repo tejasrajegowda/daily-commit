@@ -66,6 +66,15 @@ test('the uid of the app comes from pm list packages -U, the exact id only', () 
   assert.equal(uidOf('', 'app.dailycommit'), undefined);
 });
 
+test('with a second Android user holding the app (the pair check\'s), pm prints every user\'s uid; the uid is user 0\'s', () => {
+  // found 6 Dec 2026: `uid:10174,1010174` read as no uid at all, so the consent step said the app was not installed
+  const out = 'package:app.dailycommit.tests uid:10174,1010174\n';
+  assert.equal(uidOf(out, 'app.dailycommit.tests'), 10174);
+  assert.equal(uidOf('package:app.dailycommit.tests uid:1010174,10174\n', 'app.dailycommit.tests'), 10174, 'whatever the order');
+  assert.equal(uidOf('package:app.dailycommit.tests uid:1010174\n', 'app.dailycommit.tests'), undefined, 'installed only for the second user: not installed for the checks');
+  assert.equal(uidOf('package:app.dailycommit.tests uid:10174,x\n', 'app.dailycommit.tests'), undefined);
+});
+
 test('what www.googleapis.com resolved to: every address ping named, nothing from a failed lookup', () => {
   const text = 'R PING www.googleapis.com (142.250.183.10) 56(84) bytes of data.\nR ping: unknown host www.googleapis.com\n'
     + 'R PING www.googleapis.com (172.217.0.42): 56 data bytes\nR PING www.googleapis.com(2404:6800:4009:82a::200a) 56 data bytes\n';

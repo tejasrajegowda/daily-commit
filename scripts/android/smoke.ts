@@ -231,6 +231,23 @@ async function main(args: readonly string[]): Promise<number> {
 export interface SmokeOptions { readonly releaseApk: string; readonly releaseSigned: boolean; readonly checkEdge: boolean }
 
 /**
+ * Installs a release build already signed with the app's key on the booted dc- test phone, for user 0, over what is
+ * there. The copy already on the test phone may have been signed with the emulator-only key, so the first install is
+ * refused: that copy is removed once, here only, and the release APK installed again. phone.ts itself never uninstalls.
+ * Used by the smoke's steps and by the owner's consent step (an emulator without the tests app gets it from here).
+ */
+export function installSignedRelease(releaseApk: string): { readonly ok: boolean; readonly why: string } {
+  const version = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+  const opts = { apk: releaseApk, expectId: APP_ID, serial: SERIAL, version, pinnedCert: RELEASE_CERT_SHA256, secondCopy: existsSync(SECOND_COPY) };
+  let out = installOnPhone(phoneExec(), opts);
+  if (!out.ok && /different key/.test(out.why)) {
+    adb(['-s', SERIAL, 'uninstall', APP_ID]);
+    out = installOnPhone(phoneExec(), opts);
+  }
+  return out.ok ? { ok: true, why: '' } : { ok: false, why: out.why };
+}
+
+/**
  * The smoke's steps on a dc- test phone that is already booted: the install, the start, the first screen,
  * the secure window, the reminder channel, alive, nothing logged. One check call per step. The socket
  * checks (checks/sockets.ts, Task 4.4) run these same steps as their "sync off" run.
@@ -243,17 +260,8 @@ export async function smokeSteps(o: SmokeOptions, check: (name: string, ok: bool
   check('dc- test phone', phone, phone ? '' : shown);
   if (!phone) return;
   if (releaseSigned) {
-    // The copy already on the test phone was signed with the emulator-only key, so the first
-    // install is refused. Remove that copy once, here only, and install the release APK again.
-    // phone.ts itself never uninstalls.
-    const version = (JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
-    const opts = { apk: releaseApk, expectId: APP_ID, serial: SERIAL, version, pinnedCert: RELEASE_CERT_SHA256, secondCopy: existsSync(SECOND_COPY) };
-    let out = installOnPhone(phoneExec(), opts);
-    if (!out.ok && /different key/.test(out.why)) {
-      adb(['-s', SERIAL, 'uninstall', APP_ID]);
-      out = installOnPhone(phoneExec(), opts);
-    }
-    check('installed', out.ok, out.ok ? '' : out.why);
+    const out = installSignedRelease(releaseApk);
+    check('installed', out.ok, out.why);
   } else {
     // A reinstall keeps the old reminder channel, so remove the app first, and only on a dc- phone.
     adb(['-s', SERIAL, 'uninstall', APP_ID]);   // not installed yet is a normal result

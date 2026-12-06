@@ -19,7 +19,7 @@ import { APP_ID, TESTS_ID, startCommand } from '../appId.ts';
 import { adbOnTestPhone, pause } from '../drive.ts';
 import { startEmulator, stopEmulator } from '../emulator.ts';
 import { GB } from '../memory.ts';
-import { smokeSteps } from '../smoke.ts';
+import { installSignedRelease, smokeSteps } from '../smoke.ts';
 import {
   COUNTER_CONTROL, PROXY_SETTINGS, SAMPLER_SCRIPT, counterAdd, counterRead, counterStart, counterStop, judgeCounters, judgeSockets, parseCounters, parseSamples,
   proxyAddresses, proxyFrom, resolveCommand, resolvedFrom, startSampler, stopSampler, uidOf, type Expect, type Proxied, type Verdict,
@@ -271,11 +271,16 @@ export type ConsentAction =
   | { readonly action: 'announce' }
   | { readonly action: 'restart'; readonly why: string }
   | { readonly action: 'done'; readonly kind: string; readonly account: string | null; readonly leftAfter: readonly number[] }
-  | { readonly action: 'fail'; readonly why: string };
+  | { readonly action: 'fail'; readonly why: string }
+  /** Google's screen was up and the owner did not answer it in the time given: the owner's step is still to do. */
+  | { readonly action: 'timeout'; readonly why: string };
+
+/** How a consent step ends. */
+export type ConsentEnd = Extract<ConsentAction, { action: 'done' | 'fail' | 'timeout' }>;
 
 /** The top resumed activity's component, from `dumpsys activity activities` (logged when the screen is announced). */
 export function topActivity(dumpsys: string): string | undefined {
-  return /topResumedActivity=ActivityRecord\{\S+ u\d+ (\S+)/.exec(dumpsys)?.[1];
+  return /topResumedActivity=ActivityRecord\{\S+ u\d+ ([^\s}]+)/.exec(dumpsys)?.[1];
 }
 
 /** Whether Google Play services' activity (the consent screen) is the top resumed one, from `dumpsys activity activities`. */
@@ -295,17 +300,27 @@ export function earlyLeaves(leftAfter: readonly number[]): number[] {
 }
 
 export const CONSENT_SCREEN_MS = 60_000;
+/** How long the owner has on Google's screen, unless the step is given less (--owner-wait). */
 export const CONSENT_OWNER_MS = 300_000;
 export const CONSENT_UNREACHABLE_MS = 15_000;
 
+/** The owner's one command for the consent step: every check that finds no grant names it. */
+export const CONSENT_COMMAND = 'DC_TESTS_BUILD=1 node scripts/android/checks/run.ts sockets --consent';
+
+/** A wait in words: whole minutes as minutes, anything else in seconds. */
+function waitWords(ms: number): string {
+  if (ms % 60_000 === 0) return `${ms / 60_000} minute${ms === 60_000 ? '' : 's'}`;
+  return `${ms / 1000} s`;
+}
 /**
  * What the consent step does next, one look at a time. The step started on the page `startedOn` at `startedAt`.
  * A page that is replaced (a new target) or reloaded (no mark) before Google's screen came up is started again,
  * `restartsLeft` times at most: right after boot Android can still be applying its overlays, and that
  * configuration change recreates the activity and its web view. Once the owner has been told the screen is up,
- * a restart would lose their answer, so it fails with the reason instead.
+ * a restart would lose their answer, so it fails with the reason instead. The owner has `ownerMs` on Google's screen;
+ * past it the step ends as a timeout (the owner's step still to do), not as a failure.
  */
-export function consentWatch(startedOn: string, startedAt: number, restartsLeft = 2) {
+export function consentWatch(startedOn: string, startedAt: number, restartsLeft = 2, ownerMs = CONSENT_OWNER_MS) {
   let announcedAt: number | undefined;
   let unreachableSince: number | undefined;
   // the last mark read: a page that restarts takes its leaves with it, so they are judged from here (R4)
@@ -338,7 +353,7 @@ export function consentWatch(startedOn: string, startedAt: number, restartsLeft 
           ? { action: 'fail', why: `Google's screen did not come up within ${CONSENT_SCREEN_MS / 1000} s` }
           : { action: 'wait' };
       }
-      return now - announcedAt > CONSENT_OWNER_MS ? { action: 'fail', why: 'no answer on Google\'s screen within 5 minutes' } : { action: 'wait' };
+      return now - announcedAt > ownerMs ? { action: 'timeout', why: `no answer on Google's screen within ${waitWords(ownerMs)}` } : { action: 'wait' };
     },
   };
 }
@@ -487,12 +502,23 @@ const uidNow = (): number | undefined => uidOf(sh(`pm list packages -U ${APP_ID}
 
 const waysLine = (r: FlowResult) => Object.entries(r.ways).map(([k, v]) => `${k} ${v}`).join('; ') || 'none tried';
 
-/** What `sockets` was asked for: the three runs, the owner's consent step, or one proxy run through a relay (6.1). */
-export type SocketsArgs = { readonly kind: 'runs' } | { readonly kind: 'consent' } | { readonly kind: 'proxy'; readonly mode: RelayMode };
+/**
+ * What `sockets` was asked for: the three runs, the owner's consent step, or one proxy run through a relay (6.1).
+ * The consent step may be given a shorter wait for the owner (--owner-wait S, whole seconds up to 300): a run that
+ * only proves the step reaches Google's screen, and then ends cleanly as a timeout.
+ */
+export type SocketsArgs =
+  | { readonly kind: 'runs' }
+  | { readonly kind: 'consent'; readonly ownerWaitMs: number }
+  | { readonly kind: 'proxy'; readonly mode: RelayMode };
 
 export function socketsArgs(rest: readonly string[]): SocketsArgs | undefined {
   if (rest.length === 0) return { kind: 'runs' };
-  if (rest.length === 1 && rest[0] === '--consent') return { kind: 'consent' };
+  if (rest.length === 1 && rest[0] === '--consent') return { kind: 'consent', ownerWaitMs: CONSENT_OWNER_MS };
+  if (rest.length === 3 && rest[0] === '--consent' && rest[1] === '--owner-wait' && /^\d{1,3}$/.test(rest[2] ?? '')) {
+    const ms = Number(rest[2]) * 1000;
+    return ms >= 1000 && ms <= CONSENT_OWNER_MS ? { kind: 'consent', ownerWaitMs: ms } : undefined;
+  }
   if (rest.length === 2 && rest[0] === '--proxy' && (rest[1] === 'plain' || rest[1] === 'inspect' || rest[1] === 'password')) return { kind: 'proxy', mode: rest[1] };
   return undefined;
 }
@@ -528,10 +554,9 @@ export function proxyFlowProblems(mode: 'inspect' | 'password', r: FlowResult): 
 export async function runSockets(rest: readonly string[]): Promise<number> {
   const args = socketsArgs(rest);
   if (args === undefined) {
-    console.log('usage: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts sockets [--consent | --proxy plain|inspect|password]');
+    console.log('usage: DC_TESTS_BUILD=1 node scripts/android/checks/run.ts sockets [--consent [--owner-wait S] | --proxy plain|inspect|password]');
     return 2;
   }
-  const consent = args.kind === 'consent';
   const proxyMode = args.kind === 'proxy' ? args.mode : undefined;
   if (APP_ID !== TESTS_ID) {
     console.log('the socket checks run the tests app only (its dry switch and the tests project): set DC_TESTS_BUILD=1');
@@ -541,7 +566,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
     console.log('no tests APK; run npm run android:build-tests first');
     return 1;
   }
-  if (consent) return consentStep();
+  if (args.kind === 'consent') return consentStep({ ownerWaitMs: args.ownerWaitMs }, realConsentIo());
   const runId = stamp(new Date());
   const dir = join('.local', 'android', `sockets-${runId}`);
   const logPath = join('.local', 'android', `sockets-${runId}.log`);
@@ -713,7 +738,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       say(`  ways out: ${waysLine(r)}`);
       if (r.authorize === 'auth') {
         ownerNeeded = true;
-        say('  no token without a screen: the owner runs the consent step once (sockets --consent), then this again');
+        say(`  no token without a screen: the owner runs the consent step once (${CONSENT_COMMAND}), then this again`);
       }
       return flowProblems('live', r);
     }, proxied?.port);
@@ -752,7 +777,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
   }
   const wall = ((Date.now() - started) / 60_000).toFixed(1);
   const what = proxyMode === undefined ? 'socket checks' : `proxy run (${proxyMode})`;
-  say(failed ? `${what}: FAIL${ownerNeeded ? ' (owner step needed: consent on the emulator)' : ''} (${wall} min)` : `${what}: ${proxyMode === undefined ? 'every run PASS' : 'PASS'} (${wall} min)`);
+  say(failed ? `${what}: FAIL${ownerNeeded ? ` (owner step needed: consent on the emulator; run: ${CONSENT_COMMAND})` : ''} (${wall} min)` : `${what}: ${proxyMode === undefined ? 'every run PASS' : 'PASS'} (${wall} min)`);
   return failed ? (ownerNeeded ? 3 : 1) : 0;
 }
 
@@ -767,14 +792,14 @@ export function consentMarkOf(v: unknown): ConsentMark | null {
 }
 
 /** Prints when the app left during the step; false when it left before the hand-off limit. */
-function leaveReport(leftAfter: readonly number[]): boolean {
+function leaveReport(leftAfter: readonly number[], say: (line: string) => void = console.log): boolean {
   const early = earlyLeaves(leftAfter);
   const late = leftAfter.length - early.length;
   if (early.length > 0) {
-    console.log(`consent: FAIL the app left (locked) during the hand-off, ${early.join(', ')} s after it asked`);
+    say(`consent: FAIL the app left (locked) during the hand-off, ${early.join(', ')} s after it asked`);
     return false;
   }
-  console.log(late > 0
+  say(late > 0
     ? `consent: the app stayed open through the hand-off; it locked only at the ${HAND_OFF_LIMIT_S / 60}-minute hand-off limit, as designed`
     : 'consent: the app stayed open through the hand-off (no leave)');
   return true;
@@ -787,14 +812,14 @@ const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, m
  * (every second), until Google's screen is answered, a limit passes, or the page restarts. The owner is told
  * the screen is up only once the call is waiting on it with Google's activity on top.
  */
-async function followConsent(): Promise<Extract<ConsentAction, { action: 'done' | 'fail' }>> {
+async function followConsent(ownerMs: number): Promise<ConsentEnd> {
   let restartsLeft = 2;
   for (;;) {
     await launchFresh();
     const started = await pageCall(consentStart(), 10_000);
     if (started.value !== 'started') return { action: 'fail', why: `the consent call could not be started (${String(started.value)})` };
     console.log('consent: the app asked Google; waiting for Google\'s screen on the emulator window');
-    const watch = consentWatch(started.target, Date.now(), restartsLeft);
+    const watch = consentWatch(started.target, Date.now(), restartsLeft, ownerMs);
     for (;;) {
       await sleep(1_000);
       let target: string | undefined;
@@ -811,7 +836,8 @@ async function followConsent(): Promise<Extract<ConsentAction, { action: 'done' 
       const next = watch.next({ target, marker, googleOnTop: top }, Date.now());
       if (next.action === 'wait') continue;
       if (next.action === 'announce') {
-        console.log(`consent: Google's screen is on the emulator window now (${topActivity(activities) ?? 'top activity unread'}): choose the Google account and allow (5 minutes at most)`);
+        console.log(`consent: waiting for the owner at Google's account screen on the emulator window (${topActivity(activities) ?? 'top activity unread'}): `
+          + `choose the Google test account and Allow (${waitWords(ownerMs)} at most)`);
         continue;
       }
       if (next.action === 'restart') {
@@ -825,41 +851,95 @@ async function followConsent(): Promise<Extract<ConsentAction, { action: 'done' 
   }
 }
 
+/** What the consent step does on the emulator; a test hands in its own. */
+export interface ConsentIo {
+  /** Starts the emulator with its window shown (the owner's step is done on it by hand). */
+  boot(): Promise<boolean>;
+  /** Root, the device listed, and a userdebug image (the page is driven through devtools). */
+  prepare(): void;
+  /** Whether the tests app is installed for user 0, the user the step runs in. */
+  installed(): boolean;
+  /** Installs the current tests build (TESTS_APK) for user 0. */
+  install(): { readonly ok: boolean; readonly why: string };
+  /** Waits for the boot broadcasts to go idle: an overlay change right after boot recreates every activity. */
+  settle(): void;
+  /** Asks Google with the screen allowed and follows it until the owner answers or `ownerMs` passes. */
+  follow(ownerMs: number): Promise<ConsentEnd>;
+  /** Keeps the account Google gave in ACCOUNT_FILE (ignored; read only by run c, never printed). */
+  keep(account: string): void;
+  stopApp(): void;
+  stop(): Promise<boolean>;
+  say(line: string): void;
+}
+
 /**
- * sockets --consent: the owner's one step. The emulator starts with its window shown, the tests app opens and
- * asks Google with the screen allowed; the owner chooses the Google account and allows (5 minutes at most).
- * The account Google gives is kept in ACCOUNT_FILE (ignored) for run c; only whether one was kept is printed.
+ * sockets --consent: the owner's one step, one command. The emulator starts with its window shown; the current tests
+ * build is installed if the emulator doesn't hold it; the tests app opens and asks Google with the screen allowed; the
+ * owner chooses the Google test account and allows (5 minutes at most, or --owner-wait S). The account Google gives is
+ * kept in ACCOUNT_FILE (ignored) for run c; only whether one was kept is printed. Exit 0 with consent given, 3 when the
+ * owner did not answer in the time given (the owner's step is still to do), 1 on anything else. The emulator is always
+ * stopped once it was started.
  */
-async function consentStep(): Promise<number> {
+export async function consentStep(o: { readonly ownerWaitMs: number }, io: ConsentIo): Promise<number> {
   let booted = false;
   let code = 1;
   try {
-    booted = await startEmulator(undefined, { window: true });
+    io.say(`consent: the emulator starts with its window shown; the tests app will ask Google, and the owner picks the Google test account and allows (${waitWords(o.ownerWaitMs)} at most)`);
+    booted = await io.boot();
     if (!booted) throw new Error('the emulator did not start');
-    adbOnTestPhone(['root'], 60_000);
-    adbOnTestPhone(['wait-for-device'], 120_000);
-    if (uidNow() === undefined) throw new Error('the tests app is not installed on the emulator; run the socket checks once first');
-    // Right after boot the system is still sending its boot broadcasts and applying overlays; an overlay change
-    // recreates every activity. Wait for the broadcast queues to go idle first (the watch still restarts a page
-    // that is replaced before Google's screen is up).
-    sh('am wait-for-broadcast-idle', 180_000);
-    const r = await followConsent();
-    if (r.action === 'fail') throw new Error(r.why);
-    const outcome = consentOutcome(r.kind, r.account);
-    if (outcome.keep !== undefined) {
-      mkdirSync(join('.local', 'android'), { recursive: true });
-      writeFileSync(ACCOUNT_FILE, `${JSON.stringify({ account: outcome.keep })}\n`, { mode: 0o600 });
+    io.prepare();
+    if (!io.installed()) {
+      io.say('consent: the tests app is not on the emulator; installing the current tests build');
+      const r = io.install();
+      if (!r.ok) throw new Error(`the tests build could not be installed (${r.why})`);
+      if (!io.installed()) throw new Error('the tests build was installed, but the emulator does not list it for user 0');
     }
-    console.log(outcome.line);
-    code = outcome.code;
-    if (!leaveReport(r.leftAfter)) code = 1;
+    io.settle();
+    const r = await io.follow(o.ownerWaitMs);
+    if (r.action === 'fail') throw new Error(r.why);
+    if (r.action === 'timeout') {
+      io.say(`consent: waiting for the owner ran out: ${r.why}; nothing was chosen`);
+      io.say(`consent: owner step needed; run: ${CONSENT_COMMAND}`);
+      code = 3;
+    } else {
+      const outcome = consentOutcome(r.kind, r.account);
+      if (outcome.keep !== undefined) io.keep(outcome.keep);
+      io.say(outcome.line);
+      code = outcome.code;
+      if (!leaveReport(r.leftAfter, io.say)) code = 1;
+    }
   } catch (err) {
-    console.log(`consent: FAIL (${err instanceof Error ? err.message : 'failed'})`);
+    io.say(`consent: FAIL (${err instanceof Error ? err.message : 'failed'})`);
+    code = 1;
   } finally {
     if (booted) {
-      try { sh(`am force-stop ${APP_ID}`); } catch { /* gone */ }
-      if (!(await stopEmulator())) { console.log('consent: FAIL emulator stop'); code = 1; }
+      try { io.stopApp(); } catch { /* gone */ }
+      if (!(await io.stop())) { io.say('consent: FAIL emulator stop'); code = 1; }
     }
   }
   return code;
+}
+
+/** The consent step on the test emulator (emulator-5556, behind the memory gate). */
+function realConsentIo(): ConsentIo {
+  return {
+    boot: () => startEmulator(undefined, { window: true }),
+    prepare: () => {
+      adbOnTestPhone(['root'], 60_000);
+      adbOnTestPhone(['wait-for-device'], 120_000);
+      const image = sh('getprop ro.build.type').trim();
+      if (image !== 'userdebug') throw new Error(`the page is driven through devtools, which needs a userdebug image (this one: ${image || 'unknown'})`);
+    },
+    installed: () => uidNow() !== undefined,
+    install: () => installSignedRelease(TESTS_APK),
+    settle: () => { sh('am wait-for-broadcast-idle', 180_000); },
+    follow: ownerMs => followConsent(ownerMs),
+    keep: account => {
+      mkdirSync(join('.local', 'android'), { recursive: true });
+      writeFileSync(ACCOUNT_FILE, `${JSON.stringify({ account })}\n`, { mode: 0o600 });
+    },
+    stopApp: () => { sh(`am force-stop ${APP_ID}`); },
+    stop: () => stopEmulator(),
+    say: line => { console.log(line); },
+  };
 }

@@ -140,11 +140,20 @@ export function parseSamples(text: string): { readonly samples: Sample[]; readon
   return { samples, finished };
 }
 
-/** `pm list packages -U <id>`: the uid of exactly that id. */
-export function uidOf(pmOut: string, id: string): number | undefined {
+/** Android gives each user a range of this many uids: user N's uids are N * PER_USER_RANGE and up. */
+const PER_USER_RANGE = 100_000;
+
+/**
+ * `pm list packages -U <id>`: the uid of exactly that id for one Android user (0, the user every check runs in).
+ * With a second user holding the app (the pair check makes one), pm prints every user's uid, comma-separated
+ * (`uid:10174,1010174`); an app held only by another user is not installed for the checks.
+ */
+export function uidOf(pmOut: string, id: string, user = 0): number | undefined {
   for (const line of pmOut.split(/\r?\n/)) {
-    const m = /^package:(\S+)\s+uid:(\d+)\s*$/.exec(line.trim());
-    if (m !== null && m[1] === id) return Number(m[2]);
+    const m = /^package:(\S+)\s+uid:(\d+(?:,\d+)*)\s*$/.exec(line.trim());
+    if (m === null || m[1] !== id) continue;
+    const uid = m[2]!.split(',').map(Number).find(n => Math.floor(n / PER_USER_RANGE) === user);
+    if (uid !== undefined) return uid;
   }
   return undefined;
 }

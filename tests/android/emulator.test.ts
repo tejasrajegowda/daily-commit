@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { anrShown, emulatorArgs, emulatorStopped, homeReady, mayRemoveFill, PORT, QUIET_DIALOGS, SERIAL, shouldStopProcessTree, taskkillArgs } from '../../scripts/android/emulator.ts';
+import { anrShown, emulatorArgs, emulatorStopped, fillRemoved, homeReady, mayRemoveFill, PORT, QUIET_DIALOGS, SERIAL, shouldStopProcessTree, taskkillArgs } from '../../scripts/android/emulator.ts';
 
 test('the emulator is ready only once a real home screen has the focus, not the boot-time fallback', () => {
   // The focus lines a dc-api33 boot actually gave: the fallback first, then nothing, then the launcher.
@@ -69,4 +69,16 @@ test('the process tree is stopped only for the pid this script started, and only
 
 test('the fallback stop is taskkill of that pid, as an argument list', () => {
   assert.deepEqual(taskkillArgs(4242), ['/PID', '4242', '/T', '/F']);
+});
+
+// 6 Dec 2026: "removed a leftover fill file" was printed on every boot, file or no file (rm -f succeeds either way),
+// and read as the emulator coming up fresh each time. The line is printed only when rm -v named a file it removed.
+test('the fill file is reported removed only when there was one', () => {
+  assert.equal(fillRemoved(''), false);
+  assert.equal(fillRemoved('\r\n'), false);
+  assert.equal(fillRemoved("removed '/data/local/tmp/dc-fill'\n"), true);
+  assert.equal(fillRemoved("rm '/data/local/tmp/dc-fill'\n"), true);
+  const src = readFileSync(new URL('../../scripts/android/emulator.ts', import.meta.url), 'utf8');
+  assert.match(src, /'rm', '-fv', '\/data\/local\/tmp\/dc-fill'/);
+  assert.match(src, /if \(fillRemoved\(rm\.out\)\) console\.log\('emulator: removed a leftover fill file'\)/);
 });

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import {
-  consentMarkOf, consentOutcome, proxyFlowProblems, socketsArgs, PROXY_CLEAR, proxySetCommand, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, topActivity, type FlowResult,
+  CONSENT_COMMAND, CONSENT_OWNER_MS, consentStep, consentMarkOf, consentOutcome, proxyFlowProblems, type ConsentIo, type ConsentEnd, socketsArgs, PROXY_CLEAR, proxySetCommand, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, topActivity, type FlowResult,
 } from '../../scripts/android/checks/socketRuns.ts';
 
 /**
@@ -329,6 +329,9 @@ test('topActivity: the top resumed component, for the log when Google\'s screen 
   assert.equal(topActivity('  topResumedActivity=ActivityRecord{1a2b u0 com.google.android.gms/.auth.api.identity.ui.AuthorizationActivity t12}'),
     'com.google.android.gms/.auth.api.identity.ui.AuthorizationActivity');
   assert.equal(topActivity('nothing'), undefined);
+  // the record's closing brace right after the name is not part of it
+  assert.equal(topActivity('  topResumedActivity=ActivityRecord{2c3d u0 com.google.android.gms/.auth.api.credentials.authorization.ui.AuthorizationActivity}'),
+    'com.google.android.gms/.auth.api.credentials.authorization.ui.AuthorizationActivity');
 });
 
 test('consentOutcome: consent given is a success whether or not Google names the account; anything else fails (6.1 fix)', () => {
@@ -353,9 +356,91 @@ test('consentOutcome: consent given is a success whether or not Google names the
 
 test('socketsArgs: the three runs, the consent step, or one proxy run (6.1); anything else is a usage error', () => {
   assert.deepEqual(socketsArgs([]), { kind: 'runs' });
-  assert.deepEqual(socketsArgs(['--consent']), { kind: 'consent' });
+  assert.deepEqual(socketsArgs(['--consent']), { kind: 'consent', ownerWaitMs: CONSENT_OWNER_MS });
   for (const mode of ['plain', 'inspect', 'password'] as const) assert.deepEqual(socketsArgs(['--proxy', mode]), { kind: 'proxy', mode });
   for (const bad of [['--proxy'], ['--proxy', 'socks'], ['--consent', '--proxy', 'plain'], ['x']]) assert.equal(socketsArgs(bad), undefined, bad.join(' '));
+});
+
+test('socketsArgs: --owner-wait S shortens the wait for the owner (whole seconds, 1 to 300), for a run that only proves the step reaches Google\'s screen', () => {
+  assert.equal(CONSENT_OWNER_MS, 300_000);
+  assert.deepEqual(socketsArgs(['--consent', '--owner-wait', '20']), { kind: 'consent', ownerWaitMs: 20_000 });
+  assert.deepEqual(socketsArgs(['--consent', '--owner-wait', '300']), { kind: 'consent', ownerWaitMs: 300_000 });
+  for (const bad of [['--consent', '--owner-wait'], ['--consent', '--owner-wait', '0'], ['--consent', '--owner-wait', '301'], ['--consent', '--owner-wait', '2.5'],
+    ['--consent', '--owner-wait', 'x'], ['--owner-wait', '20'], ['--consent', '--owner-wait', '20', '--owner-wait', '20']]) assert.equal(socketsArgs(bad), undefined, bad.join(' '));
+});
+
+test('consentWatch: the owner\'s wait is its own limit, and running out of it is a timeout (the owner\'s step still to do), not a failure', () => {
+  const w = consentWatch('T1', 0, 2, 20_000);
+  w.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 10_000);
+  assert.equal(w.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 29_000).action, 'wait');
+  const out = w.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 31_000);
+  assert.equal(out.action, 'timeout');
+  assert.match((out as { why: string }).why, /20 s/);
+  // the default stays five minutes
+  const d = consentWatch('T1', 0);
+  d.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 0);
+  assert.equal(d.next({ target: 'T1', marker: ASKING, googleOnTop: true }, 301_000).action, 'timeout');
+});
+
+test('the owner\'s command is the one consent step, for the tests build', () => {
+  assert.equal(CONSENT_COMMAND, 'DC_TESTS_BUILD=1 node scripts/android/checks/run.ts sockets --consent');
+});
+
+/** A consent step's emulator, as the step sees it: what it was asked, in order. */
+function consentIo(o: { installed?: boolean; install?: { ok: boolean; why: string }; end?: ConsentEnd; boots?: boolean; stops?: boolean } = {}) {
+  const calls: string[] = [];
+  const lines: string[] = [];
+  const kept: string[] = [];
+  let installed = o.installed ?? false;
+  const io: ConsentIo = {
+    boot: async () => { calls.push('boot (window shown)'); return o.boots ?? true; },
+    prepare: () => { calls.push('prepare'); },
+    installed: () => { calls.push('installed?'); return installed; },
+    install: () => { calls.push('install'); const r = o.install ?? { ok: true, why: '' }; if (r.ok) installed = true; return r; },
+    settle: () => { calls.push('settle'); },
+    follow: async ownerMs => { calls.push(`follow ${ownerMs}`); return o.end ?? { action: 'timeout', why: 'no answer on Google\'s screen within 20 s' }; },
+    keep: account => { kept.push(account); },
+    stopApp: () => { calls.push('stop app'); },
+    stop: async () => { calls.push('stop emulator'); return o.stops ?? true; },
+    say: line => { lines.push(line); },
+  };
+  return { io, calls, lines, kept };
+}
+
+test('consentStep: an emulator without the tests app gets the current tests build installed, then the step goes on to Google\'s screen (6 Dec 2026 fix)', async () => {
+  const e = consentIo({ installed: false });
+  const code = await consentStep({ ownerWaitMs: 20_000 }, e.io);
+  assert.deepEqual(e.calls, ['boot (window shown)', 'prepare', 'installed?', 'install', 'installed?', 'settle', 'follow 20000', 'stop app', 'stop emulator']);
+  assert.match(e.lines.join('\n'), /installing the current tests build/);
+  // a wait that runs out is the owner's step still to do: exit 3, with the command to run again; never a 1
+  assert.equal(code, 3);
+  assert.match(e.lines.join('\n'), /consent: waiting for the owner ran out: no answer on Google's screen within 20 s/);
+  assert.ok(e.lines.some(l => l.includes(CONSENT_COMMAND)), 'the owner is told the command');
+  assert.doesNotMatch(e.lines.join('\n'), /run the socket checks once first/);
+});
+
+test('consentStep: an app already there is not installed again; consent given keeps the account and exits 0', async () => {
+  const e = consentIo({ installed: true, end: { action: 'done', kind: 'ready', account: 'someone@example.com', leftAfter: [] } });
+  assert.equal(await consentStep({ ownerWaitMs: CONSENT_OWNER_MS }, e.io), 0);
+  assert.ok(!e.calls.includes('install'));
+  assert.deepEqual(e.kept, ['someone@example.com']);
+  assert.doesNotMatch(e.lines.join('\n'), /someone/, 'the account is never printed');
+});
+
+test('consentStep: an install that fails, a boot that fails or a stop that fails ends with 1 and says why; the emulator is always stopped once booted', async () => {
+  const bad = consentIo({ installed: false, install: { ok: false, why: 'This APK\'s version code is 1, not 2.' } });
+  assert.equal(await consentStep({ ownerWaitMs: 20_000 }, bad.io), 1);
+  assert.ok(!bad.calls.some(c => c.startsWith('follow')), 'Google is never asked without the app');
+  assert.equal(bad.calls.at(-1), 'stop emulator');
+  assert.match(bad.lines.join('\n'), /consent: FAIL .*could not be installed.*version code/);
+  const noBoot = consentIo({ boots: false });
+  assert.equal(await consentStep({ ownerWaitMs: 20_000 }, noBoot.io), 1);
+  assert.ok(!noBoot.calls.includes('stop emulator'));
+  const noStop = consentIo({ installed: true, end: { action: 'done', kind: 'ready', account: null, leftAfter: [] }, stops: false });
+  assert.equal(await consentStep({ ownerWaitMs: 20_000 }, noStop.io), 1);
+  const refused = consentIo({ installed: true, end: { action: 'fail', why: 'Google\'s screen did not come up within 60 s' } });
+  assert.equal(await consentStep({ ownerWaitMs: 20_000 }, refused.io), 1);
+  assert.match(refused.lines.join('\n'), /did not come up/);
 });
 
 test('the emulator global proxy points at the relay through the host alias, and is cleared after', () => {

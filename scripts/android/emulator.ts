@@ -96,6 +96,11 @@ export function mayRemoveFill(avdNameOutput: string, code: number): boolean {
   return name.startsWith('dc-');
 }
 
+/** Whether `rm -fv` removed a file: it names each one it removed, and says nothing when there was none (-f). */
+export function fillRemoved(rmOut: string): boolean {
+  return rmOut.trim() !== '';
+}
+
 /**
  * True once a window other than the boot-time FallbackHome has the focus. sys.boot_completed comes
  * first: an app started then loses the focus to the launcher a few seconds later.
@@ -173,11 +178,11 @@ export async function startEmulator(avd: string = AVD, opts: { readonly window?:
       const readable = named.status === 0 && named.out.trim() !== '';
       if (readable) { known = true; ours = mayRemoveFill(named.out, named.status); }
       if (readable && ours) {
-        const rm = adb(['-s', SERIAL, 'shell', 'rm', '-f', '/data/local/tmp/dc-fill', `${dataDir(APP_ID)}/dc-fill`], 60_000);
+        const rm = adb(['-s', SERIAL, 'shell', 'rm', '-fv', '/data/local/tmp/dc-fill', `${dataDir(APP_ID)}/dc-fill`], 60_000);
         if (rm.status === 0) {
           adb(['-s', SERIAL, 'shell', 'sync'], 30_000);
           freed = true;
-          console.log('emulator: removed a leftover fill file');
+          if (fillRemoved(rm.out)) console.log('emulator: removed a leftover fill file');
         }
       } else if (readable) {
         freed = true;

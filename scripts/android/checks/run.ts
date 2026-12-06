@@ -298,7 +298,7 @@ async function main(): Promise<number> {
   if (argv[0] === 'sync') return runSyncCheck(argv.slice(1));
   if (argv[0] === 'pair') return runPairCheck(argv.slice(1));
   if (argv[0] !== '8a') {
-    console.log('usage: node scripts/android/checks/run.ts 8a [--from A0] | 8b [--from B0] | sockets [--consent | --proxy plain|inspect|password] | sync [--dry]');
+    console.log('usage: node scripts/android/checks/run.ts 8a [--from A0] | 8b [--from B0] | sockets [--consent [--owner-wait S] | --proxy plain|inspect|password] | sync [--dry]');
     return 2;
   }
   const rest = argv.slice(1);
