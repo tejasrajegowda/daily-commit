@@ -9,7 +9,7 @@ import { captureTo } from '../../scripts/android/checks/b.ts';
 import { DRY_RUN_SERIAL } from '../../scripts/android/checks/guard.ts';
 import {
   APP, CLEAR_TESTS_DATA, DUMP_COMMAND, FOCUS_READ, LONG_REMOTE, NOT_TESTS_USER, NotTestsUser, Refused, SCAN_LONG,
-  TESTS_IME_READ, TESTS_LONG_INTO_DOWNLOADS, TESTS_LONG_REMOTE, TESTS_LONG_TMP, TESTS_SCREEN_DUMP, TESTS_WAKE, TESTS_WAKEFULNESS, forTestsUser, inTestsUser, onlyInFront,
+  TESTS_IME_READ, TESTS_LONG_INTO_DOWNLOADS, TESTS_LONG_REMOTE, TESTS_LONG_TMP, TESTS_SCREEN_DUMP, TESTS_WAKE, TESTS_WAKEFULNESS, TESTS_WINDOWS_DUMP, forTestsUser, inTestsUser, onlyInFront,
 } from '../../scripts/android/checks/shellAllow.ts';
 import { inputTextArg, TEST_SERIAL } from '../../scripts/android/drive.ts';
 import { SERIAL } from '../../scripts/android/emulator.ts';
@@ -183,6 +183,11 @@ const ROWS: readonly Row[] = [
   { lane: 'tablet', args: on(TAB, ['shell', 'input keyevent KEYCODE_APP_SWITCH']), ok: true },
   { lane: 'tablet', args: on(TAB, ['shell', TESTS_SCREEN_DUMP]), ok: true },
   { lane: 'tablet', args: on(TAB, ['shell', TESTS_IME_READ]), ok: true },
+  // every window of the Tests user's screen (the keyboard, Android's copy preview), read and removed in one call
+  { lane: 'tablet', args: on(TAB, ['shell', TESTS_WINDOWS_DUMP]), ok: true },
+  { lane: 'tablet', args: on(TAB, ['shell', 'uiautomator dump --windows /sdcard/dc-screen.xml']), ok: false },
+  { lane: 'phoneChecks', args: on(PHONE, ['shell', TESTS_WINDOWS_DUMP]), ok: false },
+  { lane: 'emulator', args: on(PHONE, ['shell', TESTS_WINDOWS_DUMP]), ok: false },
   { lane: 'tablet', args: on(TAB, ['exec-out', 'screencap']), ok: true },
   { lane: 'tablet', args: on(TAB, ['exec-out', 'screencap', '-p']), ok: false },
   { lane: 'tablet', args: on(TAB, ['exec-out', 'cat', TESTS_LONG_REMOTE]), ok: false },
@@ -392,4 +397,8 @@ test('D-36: the tablet lane captures nothing to a file', () => {
 test('D-36: the tablet\'s wake key is its power key, pressed only when the screen reads as asleep in the same call', () => {
   assert.equal(forTestsUser('input keyevent KEYCODE_WAKEUP'), TESTS_WAKE);
   assert.match(TESTS_WAKE, /^if dumpsys power .*grep -qE 'Asleep\|Dozing'; then input keyevent KEYCODE_POWER; fi$/);
+});
+
+test("D-50 Q1: the Tests user's every-window read keeps nothing on the device: it reads one file in the shell's folder and removes it", () => {
+  assert.match(TESTS_WINDOWS_DUMP, /^uiautomator dump --windows \/data\/local\/tmp\/dc-windows\.xml >\/dev\/null && cat \/data\/local\/tmp\/dc-windows\.xml; rm -f \/data\/local\/tmp\/dc-windows\.xml$/);
 });

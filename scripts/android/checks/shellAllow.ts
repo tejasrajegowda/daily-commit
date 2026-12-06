@@ -135,6 +135,13 @@ export function forTestsUser(command: string): string {
 const SCREEN_FILE = '/data/local/tmp/dc-screen.xml';
 /** The whole screen of the Tests user, read and removed in one call. On the tablet lane only. */
 export const TESTS_SCREEN_DUMP = `uiautomator dump ${SCREEN_FILE} >/dev/null && cat ${SCREEN_FILE}; rm -f ${SCREEN_FILE}`;
+const WINDOWS_FILE = '/data/local/tmp/dc-windows.xml';
+/**
+ * Every window on the Tests user's screen (the keyboard, Android's copy preview, the system bars), read and removed in
+ * one call. A screenshot can't show the keyboard over the app's secure window, so this read is how a check sees what
+ * the keyboard offers there (D-50 Q1). On the tablet lane only.
+ */
+export const TESTS_WINDOWS_DUMP = `uiautomator dump --windows ${WINDOWS_FILE} >/dev/null && cat ${WINDOWS_FILE}; rm -f ${WINDOWS_FILE}`;
 /**
  * The log lines of the tests app's own process, by its pid. Only the Tests user has the tests app, so the pid is
  * the Tests user's. On the tablet lane only.
@@ -152,7 +159,7 @@ export const TESTS_IME_READ = "dumpsys input_method | grep -E 'mCurEditorInfo|mC
 export function testsShellKind(command: string): ShellKind {
   const c = command.trim();
   if (c === CLEAR_TESTS_DATA || c === TESTS_LONG_INTO_DOWNLOADS) return 'anywhere';
-  if (c === TESTS_SCREEN_DUMP || c === TESTS_IME_READ || c === TESTS_WAKEFULNESS || c === TESTS_APP_LOG) return 'read';
+  if (c === TESTS_SCREEN_DUMP || c === TESTS_WINDOWS_DUMP || c === TESTS_IME_READ || c === TESTS_WAKEFULNESS || c === TESTS_APP_LOG) return 'read';
   if (c === 'input keyevent KEYCODE_APP_SWITCH') return 'anywhere';
   const base = FROM_TESTS_FORM.get(c);
   if (base !== undefined) return shellKind(base, TABLET_APP);
