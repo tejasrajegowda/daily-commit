@@ -3,6 +3,7 @@ import { pull as pullOnce, type PullCtx, type PullResult } from './pull.ts';
 import { push as pushOnce, type PushResult } from './push.ts';
 import type { EngineCtx } from './state.ts';
 import { statusOf, SyncNotes, type RunEnd, type SyncNote, type SyncStatus } from './status.ts';
+import { lockGated } from './transport.ts';
 
 // When sync runs (design §6.1, D-4; plan Task 5.3, P12): only while the record is unlocked.
 // - On unlock: a pull, then this device's own files brought up to date (the vault file after its copies of M or its
@@ -14,6 +15,9 @@ import { statusOf, SyncNotes, type RunEnd, type SyncNote, type SyncStatus } from
 // - While locked nothing runs and nothing is held: no timer, no keys, no Drive.
 // - Once a pull finds this device removed, the session ends: nothing more of it reaches Drive (R5-5); an unlock that
 //   begins removed runs nothing and says so.
+// - Once a pull meets a removed list this app can't read (a newer format), this session seals and sends nothing more:
+//   no publish, push or tidy, now, after writes, after a network move or at lock (R6-1). The status says update the
+//   app; the next unlock's pull looks again.
 // - Work that changes what runs seal under or upload (turning sync on, removing a device) is queued as an exclusive job
 //   between runs, with a signal a lock aborts at once (R5-2).
 // - D-52a: while unlocked with sync on, the phone's network changes are heard; a move to a new network (or the same one
@@ -124,6 +128,8 @@ interface Session {
   pulled: boolean;
   /** a pull found this device removed: nothing more runs in this session */
   off: boolean;
+  /** a pull met a removed list this app can't read: nothing more of this device is sealed or sent in this session (R6-1) */
+  sendNothing: boolean;
   /** the network watch's way to stop, while it runs */
   stopWatch?: (() => void) | undefined;
   /** the key of the network the phone is on, once heard */
@@ -190,12 +196,14 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
     return next;
   };
 
-  const ctxOf = (s: Session): PullCtx => ({ ...s.ctx, notes: s.notes, signal: s.controller.signal });
+  // every call of a run is closed by the session's signal: one under way at the lock is let go of at once, so the run
+  // and the keys it holds don't wait in memory for Drive's answer (R6-5, D-4)
+  const ctxOf = (s: Session): PullCtx => ({ ...s.ctx, drive: lockGated(s.ctx.drive, s.controller.signal), notes: s.notes, signal: s.controller.signal });
 
   /** Google's token for this session, once: a failure is the status, and the next run asks again. */
   async function authorized(s: Session): Promise<'ready' | RunEnd> {
     if (s.authorized) return 'ready';
-    const answer = await s.ctx.drive.authorize(false);
+    const answer = await lockGated(s.ctx.drive, s.controller.signal).authorize(false);
     if (answer === 'ready') {
       s.authorized = true;
       return 'ready';
@@ -229,7 +237,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   /** A run for session `s`: a pull first when asked or when the last one didn't read through (never at lock), then a push. */
   async function run(s: Session, withPull: boolean, atLock = false): Promise<void> {
     const signal = s.controller.signal;
-    if (signal.aborted || s.off) return;
+    if (signal.aborted || s.off || s.sendNothing) return;
     const refresh = async (): Promise<void> => {
       if (s.ctx.refresh === undefined) return;
       const keys = await s.ctx.refresh();
@@ -255,6 +263,16 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
           stopTimer();
           stopWatching(s);
           show({ status: 'off', notes: [...view.notes, ...r.notes] });
+          return;
+        }
+        if (r.sendNothing === true) {
+          // a removal this app can't read may name a device that holds the S this one seals under, or this device itself:
+          // nothing of it goes up until the update (R6-1); what it holds stays here and goes up after
+          s.sendNothing = true;
+          stopTimer();
+          stopWatching(s);
+          end = r.end;
+          show({ status: 'update-app', notes: [...view.notes, ...r.notes] });
           return;
         }
         await refresh();
@@ -328,7 +346,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
 
   /** The phone's network changed (D-52a): the first heard is the one it is on; each later one runs sync again by itself. */
   function networkChanged(s: Session, network: string): void {
-    if (session !== s || s.off || s.controller.signal.aborted) return;
+    if (session !== s || s.off || s.sendNothing || s.controller.signal.aborted) return;
     const first = s.network === undefined;
     s.network = network;
     if (first) {
@@ -371,7 +389,7 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
         show({ status: 'off', notes: [{ kind: 'removed-here' }] });
         return;
       }
-      const s: Session = { ctx, controller: new AbortController(), notes: new SyncNotes(), authorized: false, pulled: false, off: false };
+      const s: Session = { ctx, controller: new AbortController(), notes: new SyncNotes(), authorized: false, pulled: false, off: false, sendNothing: false };
       session = s;
       show({ status: 'catching-up', notes: [] });
       void enqueue(() => run(s, true));

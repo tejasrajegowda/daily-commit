@@ -26,6 +26,7 @@ import { writeVaultFile } from '../../src/sync/format/vaultFile.ts';
 import type { EngineCtx, SyncStore } from '../../src/sync/engine/state.ts';
 import { push } from '../../src/sync/engine/push.ts';
 import { pull, type PullCtx, type PullResult } from '../../src/sync/engine/pull.ts';
+import { acceptedThrough } from '../../src/sync/engine/removeDevice.ts';
 import { statusOf, SyncNotes } from '../../src/sync/engine/status.ts';
 import { openedRecord } from '../record/helpers.ts';
 import { VAULT } from '../record/fixtures.ts';
@@ -245,7 +246,7 @@ test('a pull applies another device\'s pushed lines once; the next pull reads on
   assert.ok(has(b, 'h-a1'));
   const stateA = await a.store.state();
   const peer = (await b.store.state())!.peers[NAME_A];
-  assert.deepEqual(peer, { manifestId: stateA!.manifestId, seq: stateA!.seq, serial: 1, applied: { seg: stateA!.entries.length, relay: 0 } });
+  assert.deepEqual(peer, { manifestId: stateA!.manifestId, seq: stateA!.seq, serial: 1, applied: { seg: stateA!.entries.length, relay: 0 }, through: stateA!.seq });
   assert.equal((await b.store.state())!.listed, false, 'a peer\'s new sequence goes into this device\'s next manifest (seen)');
 
   drive.reads.length = 0;
@@ -641,6 +642,39 @@ test('a passphrase change on another full device: its copies of M are adopted, t
   assert.equal((await pulled(ctxOf(b, drive, new SyncNotes(), 'device-canary-a'))).vaultChanged, false);
 });
 
+test('R6-3: another device\'s vault file in a newer format says update the app, and its copies of M are not adopted', async () => {
+  const drive = new FakeDrive();
+  const pass: Secret = { method: 'passphrase', text: GOLDEN_PASSPHRASE };
+  const { vault, wrappers: [passphrase, recovery] } = await goldenVault();
+  const made = await enableSync({ vault, passphrase, recovery }, pass, 'device-canary-a', counterRandom(1000), GOLDEN_MADE);
+  if (made.kind !== 'Saved') throw new Error('sync did not turn on');
+  const row = made.value;
+  const { base } = await importMaster(Uint8Array.from({ length: 32 }, (_, i) => i));
+  const tag = await vaultTag(row.vault_id);
+  const rec = await openedRecord();
+  await rec.db.vault.put(row);
+  await rec.db.wrappers.bulkPut([passphrase, recovery]);
+  const b = await dev(NAME_B, { rec });
+  const changed = await changePassphrase({ vault: row, passphrase, recovery }, pass, 'CANARY changed passphrase', counterRandom(11_000), GOLDEN_MADE + 1000);
+  if (changed.kind !== 'Done') throw new Error('no change');
+  const rowA = { ...row, generation: row.generation + 1, updated_at: GOLDEN_MADE + 1000 };
+  const file = await writeVaultFile(rowA, [changed.value, recovery], NAME_A, tag, base, { t: GOLDEN_MADE + 1000, c: 0 }, []);
+  // the same file as a newer app writes it: its plain header says a higher format version
+  const hlen = new DataView(file.buffer, file.byteOffset).getUint32(0);
+  const header = JSON.parse(new TextDecoder().decode(file.slice(4, 4 + hlen))) as Record<string, unknown>;
+  const edited = new TextEncoder().encode(sortedJson({ ...header, f: 2 }));
+  const out = new Uint8Array(4 + edited.length + file.length - 4 - hlen);
+  new DataView(out.buffer).setUint32(0, edited.length);
+  out.set(edited, 4);
+  out.set(file.slice(4 + hlen), 4 + edited.length);
+  drive.plant(fileName({ tag, kind: 'vault', nameId: NAME_A }), out);
+  const r = await pulled(ctxOf(b, drive, new SyncNotes(), 'device-canary-a', { master: base }));
+  assert.equal(r.status, 'update-app', 'a newer app\'s vault file is never passed over in silence');
+  assert.deepEqual(r.notes, []);
+  assert.equal(r.vaultChanged, false);
+  assert.deepEqual(await rec.db.wrappers.get('passphrase'), passphrase, 'its copies of M are not adopted');
+});
+
 test('sync off (no name id): a pull touches nothing and says off; Drive failures become calm statuses', async () => {
   const drive = new FakeDrive();
   const plain = await openedRecord();
@@ -766,6 +800,62 @@ test('6.3: a removed list in a newer format says update the app and stops the pu
   assert.deepEqual(r.notes, []);
   assert.equal(has(b, 'h-a1'), false, 'nothing applied while a removal may be unknown');
   assert.equal((await b.store.state())!.peers[NAME_A], undefined);
+  // R6-1: nor is anything of this device sealed or sent: the removed device may still hold the S it would seal under
+  assert.equal(r.sendNothing, true, 'the run that follows must not publish or push');
+});
+
+test('R6-6: a second manifest of the same device in a newer format stops that device, even while its older one still opens', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const w = new Writer(drive, a);
+  await w.seg(await habitLines(a, 'h-first'));
+  await w.publish();
+  const ctx = ctxOf(b, drive, new SyncNotes(), a.id);
+  assert.equal((await pulled(ctx)).status, 'in-step');
+  const before = (await b.store.state())!.peers[NAME_A];
+  // a later writer keeps the old file and writes its manifest to a new one, in its own format
+  await w.seg(await habitLines(a, 'h-later'));
+  drive.plant(w.manifestName, await reseal(await w.manifestBytes(2), keys, newer));
+  const r = await pulled(ctx);
+  assert.equal(r.status, 'update-app');
+  assert.deepEqual(r.notes, []);
+  assert.equal(has(b, 'h-later'), false, 'nothing past the newer file is applied');
+  assert.deepEqual((await b.store.state())!.peers[NAME_A], before, 'its place kept');
+});
+
+test('R6-2: "applied through" moves only once every file a manifest names is applied; a removal takes that as its watermark, never the sequence only seen', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const w = new Writer(drive, a);
+  await w.seg(await habitLines(a, 'h-one'));
+  await w.publish();
+  const ctx = ctxOf(b, drive, new SyncNotes(), a.id);
+  assert.equal((await pulled(ctx)).status, 'in-step');
+  assert.deepEqual((await b.store.state())!.peers[NAME_A], { manifestId: w.manifestId, seq: 1, serial: 1, applied: { seg: 1, relay: 0 }, through: 1 });
+  // sequence 2 names a file this app can't open yet: seen, not applied through
+  await w.seg(await habitLines(a, 'h-two'), 'seg', newer);
+  await w.publish();
+  assert.equal((await pulled(ctx)).status, 'update-app');
+  const peer = (await b.store.state())!.peers[NAME_A]!;
+  assert.equal(peer.seq, 2, 'the sequence seen still guards against a rollback');
+  assert.equal(peer.through, 1, 'applied through stays at the last manifest read whole');
+  assert.deepEqual(acceptedThrough((await b.store.state())!), { [NAME_A]: 1 }, 'what a removal of A records as its watermark');
+  // the state kept on the device reads back with it
+  assert.deepEqual((await syncStore(b.core).state())!.peers[NAME_A], peer);
+});
+
+test('R6-1: only a removed list this app can\'t read stops sending; a newer segment, manifest, certificate or skey file stops reading alone', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const w = new Writer(drive, a);
+  await w.seg(await habitLines(a, 'h-a1'), 'seg', newer);
+  await w.publish();
+  const r = await pulled(ctxOf(b, drive, new SyncNotes(), a.id));
+  assert.equal(r.status, 'update-app');
+  assert.equal(r.sendNothing, undefined, 'this device\'s own lines still go up');
 });
 
 test('6.4: an event of a type this app doesn\'t know, and a known event with a field it doesn\'t know, between two habit lines: kept, sync goes on, nothing said', async () => {

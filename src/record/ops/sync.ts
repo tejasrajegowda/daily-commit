@@ -244,6 +244,12 @@ export interface PeerState {
   readonly seq: number;
   readonly serial: number;
   readonly applied: { readonly seg: number; readonly relay: number };
+  /**
+   * the highest manifest sequence every file of which this device has applied (or passed as refused whole): what a
+   * removal of that device records as its watermark, "its last accepted signed sequence" (design §3.5, R6-2). `seq`
+   * can run ahead of it (a manifest read whose files are not all applied yet); absent until one manifest is read whole.
+   */
+  readonly through?: number;
 }
 
 /** Where sync stands on this device, for this vault and this device's name id. */
@@ -414,7 +420,9 @@ function isPending(v: unknown): v is PendingFile {
 }
 
 function isPeer(v: unknown): v is PeerState {
-  return isObj(v) && Object.keys(v).length === 4 && isFileId(v.manifestId) && isCountValue(v.seq)
+  const n = Object.keys(isObj(v) ? v : {}).length;
+  return isObj(v) && (n === 4 || (n === 5 && isCountValue(v.through) && (v.through as number) <= (v.seq as number)))
+    && isFileId(v.manifestId) && isCountValue(v.seq)
     && Number.isSafeInteger(v.serial) && (v.serial as number) >= 1
     && isObj(v.applied) && Object.keys(v.applied).length === 2 && isCountValue(v.applied.seg) && isCountValue(v.applied.relay);
 }

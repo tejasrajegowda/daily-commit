@@ -383,6 +383,61 @@ test('R5-6: a device without the words confirms a new sync key into its copy wit
   assert.deepEqual(await b.sync.confirmNewKey({ mode: 'own-code', code: CODE }), { kind: 'Nothing' });
 });
 
+for (const at of ['status', 'enrol'] as const) test(`R6-4: a lock while a new sync key is being confirmed (the phone's ${at} under way) zero-fills every raw key the confirmation holds, and never stores a copy of zeros`, async () => {
+  const w = world();
+  const a = await first(w);
+  const b = newDevice(w);
+  await approveJoin(w, a, b, false);
+  await openJoined(b);
+  await closeJoined(b);
+  const c = newDevice(w);
+  await approveJoin(w, a, c, true);
+  await openJoined(c);
+  await closeJoined(c);
+  await openFull(a);
+  const listed = await a.sync.devices();
+  assert.ok(Array.isArray(listed));
+  const target = (listed as readonly { device: string; wordsOn: boolean; me: boolean }[]).find(x => !x.me && x.wordsOn)!;
+  assert.equal((await a.sync.remove(target.device)).kind, 'Removed');
+  await closeFull(a);
+  await openJoined(b);
+  assert.ok(b.sync.view().notes.some(n => n.kind === 'new-key-waits'));
+
+  // the phone's call waits, as a real one does while it reads or writes its copies; the 32-byte buffers made meanwhile
+  // are noted
+  let enrolling!: () => void;
+  const inEnrol = new Promise<void>(r => { enrolling = r; });
+  let letGo!: () => void;
+  const held = new Promise<void>(r => { letGo = r; });
+  const plugin = b.phone.plugin as unknown as Record<typeof at, (...args: unknown[]) => Promise<unknown>>;
+  const call = plugin[at].bind(plugin);
+  plugin[at] = async (...args: unknown[]) => { enrolling(); await held; return call(...args); };
+  const made: Uint8Array[] = [];
+  const slice = Uint8Array.prototype.slice;
+  Uint8Array.prototype.slice = function (this: Uint8Array, ...args: [number?, number?]) {
+    const out = slice.apply(this, args) as Uint8Array;
+    if (out.length === 32) made.push(out);
+    return out;
+  } as typeof slice;
+  let confirming: Promise<unknown>;
+  try {
+    confirming = b.sync.confirmNewKey({ mode: 'own-code', code: CODE });
+    await inEnrol;
+  } finally {
+    Uint8Array.prototype.slice = slice;
+  }
+  assert.ok(made.length >= 2, 'the confirmation made raw key copies (the copy\'s keys, the new key)');
+  b.sync.locking(Promise.resolve());
+  assert.deepEqual(made.filter(x => x.some(v => v !== 0)).length, 0, 'every raw key the confirmation holds is zeros once the lock returns');
+  letGo();
+  assert.deepEqual(await confirming, { kind: 'Off' }, 'locked meanwhile');
+  // what the phone keeps is the copy as it was made before the lock: the new key beside the old, never zeros
+  const copy = decodeDataCopy(fromBase64url(b.phone.copies.get('own-code')!));
+  assert.equal(copy.s.length, 2);
+  assert.ok(copy.s.every(s => s.key.some(v => v !== 0)) && copy.r.key.some(v => v !== 0));
+  await b.machine.leave();
+});
+
 // ---- the devices list and the D-53 remove words ----
 
 test('D-53: the devices list names each device by kind; the remove words say what removing it does and does not do', async () => {

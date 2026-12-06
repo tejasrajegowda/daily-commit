@@ -15,7 +15,7 @@ import { enableSync, openSyncKeys } from '../../src/sync/keys/syncKeys.ts';
 import { startSync, QUIET_MS, type LifecycleDeps, type RunContext, type Timers } from '../../src/sync/engine/lifecycle.ts';
 import type { PullResult } from '../../src/sync/engine/pull.ts';
 import type { PushResult } from '../../src/sync/engine/push.ts';
-import type { DriveTransport } from '../../src/sync/engine/transport.ts';
+import { lockGated, type DriveTransport } from '../../src/sync/engine/transport.ts';
 import type { Secret } from '../../src/vault/cipher.ts';
 import { importMaster } from '../../src/vault/keys.ts';
 import { systemRandom } from '../../src/vault/random.ts';
@@ -438,6 +438,84 @@ test('R5-5: a pull that finds this device removed ends the session: no later wri
   await handle.settled();
   assert.deepEqual(ran, ['pull@0'], 'nothing after the pull that said removed');
   assert.equal(published, 0);
+});
+
+test('R6-1: a pull that met a removed list this app can\'t read sends nothing: no publish, push or tidy now, after writes, after a network move or at lock', async () => {
+  const sent: string[] = [];
+  let hear!: (network: string) => void;
+  const t = fakeTimers();
+  const ran: string[] = [];
+  const handle = startSync({
+    begin: async () => ({
+      drive: okDrive,
+      publish: async () => { sent.push('publish'); return 'done'; },
+      after: async () => { sent.push('after'); return 'done'; },
+    }) as unknown as RunContext,
+    pull: async () => { ran.push('pull'); return { ...done, status: 'update-app', sendNothing: true }; },
+    push: async () => { sent.push('push'); return 'done'; },
+    timers: t.timers,
+    watchNetwork: on => { hear = on; return () => {}; },
+  });
+  await handle.onUnlock();
+  await handle.settled();
+  assert.equal(handle.status().status, 'update-app');
+  handle.onWrite();
+  t.advance(QUIET_MS);
+  await handle.settled();
+  hear?.('net-1');
+  hear?.('net-2');
+  t.advance(60_000);
+  await handle.settled();
+  await handle.onLock(Promise.resolve());
+  await handle.settled();
+  assert.deepEqual(sent, [], 'nothing of this device is sealed or sent until the update');
+  assert.equal(handle.status().status, 'update-app');
+  // the next unlock pulls again (an update may have come): it is the pull that decides
+  await handle.onUnlock();
+  await handle.settled();
+  assert.equal(ran.length >= 2, true);
+  assert.deepEqual(sent, []);
+});
+
+/** Whether `p` settles within `ms` of real time. */
+const settlesWithin = (p: Promise<unknown>, ms: number): Promise<boolean> =>
+  Promise.race([p.then(() => true, () => true), new Promise<boolean>(r => setTimeout(() => r(false), ms))]);
+
+test('R6-5: a Drive call under way when the lock comes is let go of at once: the run ends without waiting for Drive\'s answer', async () => {
+  let calledRead = false;
+  const hanging = {
+    authorize: async () => 'ready' as const,
+    read: () => { calledRead = true; return new Promise<Uint8Array | undefined>(() => {}); },   // Drive never answers
+  } as unknown as DriveTransport;
+  const t = fakeTimers();
+  const handle = startSync({
+    begin: async () => ({ drive: hanging }) as unknown as RunContext,
+    pull: async ctx => { await ctx.drive.read('file-canary'); return done; },
+    push: async () => 'done',
+    timers: t.timers,
+  });
+  await handle.onUnlock();
+  await new Promise(r => setTimeout(r, 5));
+  assert.equal(calledRead, true, 'the pull is inside its Drive call');
+  await handle.onLock(Promise.resolve());
+  assert.equal(handle.holding(), false);
+  assert.equal(await settlesWithin(handle.settled(), 500), true, 'the run, and the keys its closure holds, are let go of at the lock');
+});
+
+test('R6-5: lockGated: a call under way rejects the moment the signal aborts, and a call after it never reaches Drive', async () => {
+  let reached = 0;
+  const drive = { read: () => { reached++; return new Promise<Uint8Array | undefined>(() => {}); }, list: async () => { reached++; return []; } } as unknown as DriveTransport;
+  const gate = new AbortController();
+  const gated = lockGated(drive, gate.signal);
+  const under = gated.read('file-canary');
+  gate.abort();
+  assert.equal(await settlesWithin(under, 500), true, 'rejected at the abort, not when Drive answers');
+  await assert.rejects(under);
+  await assert.rejects(gated.list());
+  assert.equal(reached, 1, 'nothing after the abort reached Drive');
+  // a call that ends before any abort answers as Drive did
+  const open = lockGated({ list: async () => [{ id: 'i', name: 'n', size: 1 }] } as unknown as DriveTransport, new AbortController().signal);
+  assert.deepEqual(await open.list(), [{ id: 'i', name: 'n', size: 1 }]);
 });
 
 test('R5-5: an unlock that begins removed says off and removed-here, and runs nothing', async () => {

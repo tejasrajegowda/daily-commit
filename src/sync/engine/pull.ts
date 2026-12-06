@@ -36,8 +36,10 @@ import { driveErrorOf, type DriveFile } from './transport.ts';
 //    the forward rule (Task 6.3): a file in a newer format (a header version above this app's) is never damage and is
 //    never passed over: a newer segment, relay or manifest stops that device in place, as a newer line does; a newer
 //    certificate or skey file says `update-app`; a newer removed list stops the pull before step 4 (a removal this
-//    app can't read must not let a removed device's lines in);
-// 7. on a full device, the other devices' vault files: newer copies of M adopted (adoptWraps), said once.
+//    app can't read must not let a removed device's lines in), and says `sendNothing`: the run seals and sends nothing
+//    either (R6-1), since the S held here may be one the device removed there holds;
+// 7. on a full device, the other devices' vault files: newer copies of M adopted (adoptWraps), said once; a vault file in
+//    a newer format says `update-app` and adopts nothing (R6-3).
 // A lock aborts the run between steps: nothing new starts, and every finished step is already kept.
 
 /** What one pull is handed, beyond what every run of the engine is. */
@@ -69,6 +71,12 @@ export interface PullResult {
   readonly notes: readonly SyncNote[];
   /** this device's keys or vault row changed (a new S, adopted copies of M): a full device's vault file goes up again */
   readonly vaultChanged: boolean;
+  /**
+   * a removed list this app can't read (a newer format, R6-1): nothing of this device may be sealed or sent until the
+   * update, because a device removed there may still hold the S it would seal under. Absent otherwise: a newer
+   * segment, manifest, certificate or skey file stops reading only, and this device's own lines still go up.
+   */
+  readonly sendNothing?: true;
 }
 
 /** Thrown between steps once the run is aborted (or the record locked under it). */
@@ -79,11 +87,12 @@ interface Seen {
   behind: boolean;
   vaultChanged: boolean;
   off: boolean;
+  sendNothing: boolean;
 }
 
 /** Pulls what the other devices published. Throws only for a fault that is no Drive answer. */
 export async function pull(ctx: PullCtx): Promise<PullResult> {
-  const seen: Seen = { updateApp: false, behind: false, vaultChanged: false, off: false };
+  const seen: Seen = { updateApp: false, behind: false, vaultChanged: false, off: false, sendNothing: false };
   let end: RunEnd;
   try {
     end = await run(ctx, seen);
@@ -96,7 +105,8 @@ export async function pull(ctx: PullCtx): Promise<PullResult> {
       end = kind;
     }
   }
-  return { end, status: seen.off ? 'off' : statusOf(end, seen), notes: ctx.notes.take(), vaultChanged: seen.vaultChanged };
+  const status = seen.off ? 'off' : statusOf(end, seen);
+  return { end, status, notes: ctx.notes.take(), vaultChanged: seen.vaultChanged, ...(seen.sendNothing && !seen.off ? { sendNothing: true as const } : {}) };
 }
 
 type Listed = DriveFile & { readonly p: ParsedName };
@@ -189,9 +199,12 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     return 'done';
   }
   // a removed list a newer app wrote may name a removal this app can't read: nothing more is read or applied until the
-  // update, so no line of a device removed there is taken here meanwhile (what the readable lists say is kept above)
+  // update, so no line of a device removed there is taken here meanwhile (what the readable lists say is kept above);
+  // and nothing of this device is sealed or sent either (R6-1): the S it holds may be one that removed device holds,
+  // and this device may itself be the one removed there
   if (newerRemoved) {
     seen.updateApp = true;
+    seen.sendNothing = true;
     return 'done';
   }
 
@@ -258,16 +271,19 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
       else if (best === undefined || m.seq > best.m.seq || (m.seq === best.m.seq && id > best.id)) best = { m, id };
       return true;
     };
-    // by the id kept once found (a fresh listing may lag); by name the first time, or when that file is gone
-    if (peer === undefined || !(await tryRead(peer.manifestId))) {
-      for (const f of ofKind('manifest').filter(f => f.p.nameId === peerName)) await tryRead(f.id);
+    // by the id kept once found (a fresh listing may lag), and every other file of that name listed: a newer app may
+    // write its manifest to a file of its own beside the one kept here, which still opens (R6-6)
+    const keptId = peer?.manifestId;
+    if (keptId !== undefined) await tryRead(keptId);
+    for (const f of ofKind('manifest').filter(f => f.p.nameId === peerName && f.id !== keptId)) await tryRead(f.id);
+    if (refusals.includes('version')) {
+      // a newer app's manifest, whatever else of that name still opens: nothing of this device until the update, its
+      // place kept, no fault said (never applied past the newer file)
+      seen.updateApp = true;
+      return;
     }
     if (best === undefined) {
       if (refusals.length === 0) return;   // no manifest yet
-      if (refusals.includes('version')) {
-        seen.updateApp = true;   // a newer app's manifest: nothing of this device until the update, its place kept, no fault said
-        return;
-      }
       const rejoining = peer !== undefined && cert.serial > peer.serial && refusals.every(r => r === 'signature' || r === 'cert');
       // below the seen vector this device joined with: the folder hasn't caught up with what its approver had read
       const belowJoin = peer === undefined && floor !== undefined && refusals.every(r => r === 'rollback');
@@ -279,7 +295,10 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
       return;
     }
     const { m, id } = best;
-    let p: PeerState = { manifestId: id, seq: Math.max(m.seq, peer?.seq ?? 0), serial: m.serial, applied: peer?.applied ?? { seg: 0, relay: 0 } };
+    let p: PeerState = {
+      manifestId: id, seq: Math.max(m.seq, peer?.seq ?? 0), serial: m.serial, applied: peer?.applied ?? { seg: 0, relay: 0 },
+      ...(peer?.through !== undefined ? { through: peer.through } : {}),
+    };
     if (peer === undefined || peer.manifestId !== p.manifestId || peer.seq !== p.seq || peer.serial !== p.serial) await keepPeer(peerName, p);
     for (const kind of KINDS) {
       const authority = segmentAuthority(kind, m.device, held);
@@ -331,6 +350,8 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
         await keepPeer(peerName, (p = passed()));
       }
     }
+    // every file this manifest names is applied (or passed): applied through its sequence, what a removal takes (R6-2)
+    if (p.through !== m.seq) await keepPeer(peerName, (p = { ...p, through: m.seq }));
   };
 
   const peerNames = new Set([...ofKind('manifest').map(f => f.p.nameId!), ...Object.keys(state.peers)]);
@@ -358,7 +379,13 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
       const bytes = await read(f.id);
       if (bytes === undefined) continue;
       const r = await adoptWraps(row, ctx.master, bytes, copies, { removed, now: ctx.now() });
-      if ('refused' in r) continue;   // not of this master key, a removed writer, a newer app, or ahead of this clock
+      if ('refused' in r) {
+        // a newer app's vault file may carry a passphrase change or a copy of M this app can't read: said, never passed
+        // over in silence, and read again after the update (R6-3); not of this master key, a removed writer, or ahead of
+        // this clock: passed
+        if (r.refused === 'version') seen.updateApp = true;
+        continue;
+      }
       const sameAt = r.at === undefined ? copies.at === undefined : copies.at !== undefined && r.at.t === copies.at.t && r.at.c === copies.at.c;
       if (!r.changed && sameAt) continue;
       live();

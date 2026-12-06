@@ -56,7 +56,7 @@ export interface RemovalState {
   readonly certs: readonly Certificate[];
   /** every device already removed, as this device knows it (unionRemoved) */
   readonly removed: readonly RemovedEntry[];
-  /** by name id, the highest manifest sequence this device accepted */
+  /** by name id, the highest manifest sequence this device accepted: applied whole, never only seen (R6-2) */
   readonly seen: Readonly<Record<string, number>>;
   /** every line this device holds whose origin is the device being removed or one removed before (originLines) */
   readonly lines: readonly OriginLine[];

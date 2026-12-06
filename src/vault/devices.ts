@@ -92,10 +92,12 @@ export async function enrolData(plugin: VaultPlugin, mode: DeviceMode, copy: Dat
   let payload: Uint8Array<ArrayBuffer> | undefined;
   try {
     if (mode === 'own-code' && !codeOk(code)) return { kind: 'CodeTooShort' };
+    // the payload is made before the first await: whoever handed `copy` may zero-fill it at a lock meanwhile (R6-4), and
+    // what is kept is then still the copy as handed, never zeros
+    payload = encodeDataCopy(copy);
     const status = await plugin.status();
     if (mode === 'fingerprint' && !(status.modes.includes('own-code') && flavourOf(status, 'own-code') === 'data')) return { kind: 'NeedsOwnCode' };
     const again = status.modes.includes(mode) && flavourOf(status, mode) === 'data';
-    payload = encodeDataCopy(copy);
     await plugin.enrol(mode, toBase64url(payload), mode === 'own-code' ? code : undefined, 'data');
     const back = mode === 'own-code' ? await plugin.verifyCode(code ?? '') : await plugin.unwrap(mode);
     if (back.kind !== 'Data') {

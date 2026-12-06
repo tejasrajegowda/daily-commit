@@ -229,9 +229,13 @@ export function appSync(deps: AppSyncDeps): AppSync {
   const handles = new Set<{ drop(): void; shown(): string | undefined }>();
   /** R5-6: new versions of S boxed to this words-off device this session, raw, until confirmed; zero-filled at lock */
   const pending = new Map<string, SyncKeyVersion>();
+  /** R6-4: the raw copies a confirmation holds between its awaits (its copy's keys, the new keys beside them) */
+  const confirming = new Set<DataCopy>();
   const dropPending = (): void => {
     for (const v of pending.values()) v.key.fill(0);
     pending.clear();
+    for (const c of confirming) zeroDataCopy(c);
+    confirming.clear();
   };
   let made: Promise<DriveTransport | undefined> | undefined;
   const drive = (): Promise<DriveTransport | undefined> => (made ??= deps.drive());
@@ -623,41 +627,55 @@ export function appSync(deps: AppSyncDeps): AppSync {
       if (waiting.length === 0) return { kind: 'Nothing' };
       const back = auth.mode === 'own-code' ? await plugin.verifyCode(auth.code) : await plugin.unwrap(auth.mode);
       if (back.kind !== 'Data') return { kind: 'NotConfirmed', why: back.kind };
-      let copy: DataCopy;
-      const bytes = fromBase64url(back.payload);
+      const lockedSince = (): boolean => held !== keys || !core.session;
+      if (lockedSince()) return { kind: 'Off' };
+      // every raw copy below is where a lock zero-fills it the moment it comes (R6-4), and zero-filled here on every way
+      // out, a throw included; a step after an await checks the lock before it uses one
+      let copy: DataCopy | undefined;
+      let next: DataCopy | undefined;
       try {
-        copy = decodeDataCopy(bytes);
-      } catch {
-        return { kind: 'NotConfirmed', why: 'damaged' };
+        const bytes = fromBase64url(back.payload);
+        try {
+          copy = decodeDataCopy(bytes);
+        } catch {
+          return { kind: 'NotConfirmed', why: 'damaged' };
+        } finally {
+          bytes.fill(0);
+        }
+        confirming.add(copy);
+        const row = await readVaultRow(core.db);
+        if (row === undefined || lockedSince()) return { kind: 'Off' };
+        const had = copy;
+        const added = waiting.filter(v => !had.s.some(x => x.id === v.id)).map(v => ({ id: v.id, madeAt: v.madeAt, key: v.key.slice() }));
+        next = { ...had, s: [...had.s, ...added] };
+        confirming.add(next);
+        const encoded = encodeDataCopy(next);
+        let opened: WordsOffKeys;
+        try {
+          opened = await openDataCopy(encoded, row);
+        } catch {
+          return { kind: 'NotConfirmed', why: 'damaged' };
+        } finally {
+          encoded.fill(0);
+        }
+        if (lockedSince()) return { kind: 'Off' };   // locked meanwhile: the next unlock's pull hands the new key again
+        // the same mode made again with the new key added, opened back and compared; it makes its payload before its
+        // first await, so a lock zero-filling `next` under it changes nothing it keeps
+        const r = await enrolData(plugin, auth.mode, next, auth.mode === 'own-code' ? auth.code : undefined);
+        if (r.kind !== 'Enrolled') return { kind: 'NotConfirmed', why: r.kind };
+        if (lockedSince()) return { kind: 'Off' };   // locked meanwhile: the copy holds it for the next unlock
+        for (const v of waiting) {
+          v.key.fill(0);
+          pending.delete(v.id);
+        }
+        held = opened;
       } finally {
-        bytes.fill(0);
+        for (const c of [copy, next]) {
+          if (c === undefined) continue;
+          zeroDataCopy(c);
+          confirming.delete(c);
+        }
       }
-      const row = await readVaultRow(core.db);
-      if (row === undefined) {
-        zeroDataCopy(copy);
-        return { kind: 'Off' };
-      }
-      const added = waiting.filter(v => !copy.s.some(x => x.id === v.id)).map(v => ({ id: v.id, madeAt: v.madeAt, key: v.key.slice() }));
-      const next: DataCopy = { ...copy, s: [...copy.s, ...added] };
-      const encoded = encodeDataCopy(next);
-      let opened: WordsOffKeys;
-      try {
-        opened = await openDataCopy(encoded, row);
-      } catch {
-        zeroDataCopy(next);
-        return { kind: 'NotConfirmed', why: 'damaged' };
-      } finally {
-        encoded.fill(0);
-      }
-      // the same mode made again with the new key added, opened back and compared; every key byte zero-filled
-      const r = await enrolData(plugin, auth.mode, next, auth.mode === 'own-code' ? auth.code : undefined);
-      if (r.kind !== 'Enrolled') return { kind: 'NotConfirmed', why: r.kind };
-      if (held !== keys || !core.session) return { kind: 'Off' };   // locked meanwhile: the copy holds it for the next unlock
-      for (const v of waiting) {
-        v.key.fill(0);
-        pending.delete(v.id);
-      }
-      held = opened;
       await handle.onUnlock();                                       // a new session under the keys the copy holds now
       changed();
       return { kind: 'Confirmed' };

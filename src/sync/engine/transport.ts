@@ -40,22 +40,41 @@ export function driveErrorOf(e: unknown): DriveError | undefined {
 }
 
 /**
- * The same Drive, closed by `signal`: once it is aborted (the app locked) every call throws before it reaches Drive.
- * What sync hands work that runs outside a run's own steps (an approval spanning several screens, turning sync on, a
- * removal), so no call of theirs reaches Drive after a lock (R5-2).
+ * The same Drive, closed by `signal`: once it is aborted (the app locked) every call throws before it reaches Drive,
+ * and a call already under way rejects at that moment, without waiting for Drive's answer (R6-5). What sync hands
+ * every run and the work that runs outside a run's own steps (an approval spanning several screens, turning sync on, a
+ * removal), so no call of theirs reaches Drive after a lock (R5-2), and nothing waiting on a call keeps the run, and
+ * the keys its steps hold, in memory past the lock (D-4). What Drive answers later is dropped; a create or update it
+ * still carries out is one the next run meets as it would after a lost connection (an id made beforehand answers
+ * exists, an update in place is written again).
  */
 export function lockGated(drive: DriveTransport, signal: AbortSignal): DriveTransport {
-  const open = (): void => {
-    if (signal.aborted) throw new Error('the record locked: nothing more reaches Drive');
+  const locked = (): Error => new Error('the record locked: nothing more reaches Drive');
+  const gate = <T>(call: () => Promise<T>): Promise<T> => {
+    if (signal.aborted) return Promise.reject(locked());
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => reject(locked());
+      signal.addEventListener('abort', onAbort, { once: true });
+      const done = (): void => signal.removeEventListener('abort', onAbort);
+      let pending: Promise<T>;
+      try {
+        pending = call();
+      } catch (e) {
+        done();
+        reject(e);
+        return;
+      }
+      pending.then(v => { done(); resolve(v); }, (e: unknown) => { done(); reject(e); });
+    });
   };
   return {
-    authorize: async interactive => { open(); return drive.authorize(interactive); },
-    list: async () => { open(); return drive.list(); },
-    generateIds: async count => { open(); return drive.generateIds(count); },
-    create: async (id, name, bytes) => { open(); return drive.create(id, name, bytes); },
-    update: async (id, bytes) => { open(); return drive.update(id, bytes); },
-    read: async id => { open(); return drive.read(id); },
-    remove: async id => { open(); return drive.remove(id); },
-    forget: async () => { open(); return drive.forget(); },
+    authorize: interactive => gate(() => drive.authorize(interactive)),
+    list: () => gate(() => drive.list()),
+    generateIds: count => gate(() => drive.generateIds(count)),
+    create: (id, name, bytes) => gate(() => drive.create(id, name, bytes)),
+    update: (id, bytes) => gate(() => drive.update(id, bytes)),
+    read: id => gate(() => drive.read(id)),
+    remove: id => gate(() => drive.remove(id)),
+    forget: () => gate(() => drive.forget()),
   };
 }

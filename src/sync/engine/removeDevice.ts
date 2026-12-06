@@ -15,6 +15,7 @@ import { finishOwed, uploadRelays } from './recover.ts';
 import type { OwedWork } from '../../record/ops/sync.ts';
 import { toBase64url } from '../../vault/encoding.ts';
 import { keptBlob, type OwnCtx } from './turnOn.ts';
+import type { SyncState } from './state.ts';
 import { driveErrorOf, type DriveError } from './transport.ts';
 
 // Removing a device (design §3.5; plan Task 5.4): sync/keys/removal.ts plans it, this carries the plan out, in the
@@ -106,6 +107,15 @@ export async function rekeyAfterLoss(ctx: RekeyCtx): Promise<void> {
   });
 }
 
+/**
+ * By name id, the highest manifest sequence this device applied whole (R6-2): a removal's watermark is the last
+ * sequence accepted, never one only seen (a manifest read whose files are not all applied here: a newer format, a
+ * file not there, an S not held yet). A device never read whole is 0.
+ */
+export function acceptedThrough(state: Pick<SyncState, 'peers'>): Record<string, number> {
+  return Object.fromEntries(Object.entries(state.peers).map(([n, p]) => [n, p.through ?? 0]));
+}
+
 /** Removes the device `target` (its device id), as planned by planRemoval. Throws only for a fault that is no Drive answer. */
 export async function removeDevice(ctx: RemoveCtx, target: string): Promise<RemoveResult> {
   const state = await ctx.store.state();
@@ -125,7 +135,7 @@ export async function removeDevice(ctx: RemoveCtx, target: string): Promise<Remo
   }
   const removed = await ctx.store.removed();
   const { row } = await ctx.store.copies();
-  const seen = Object.fromEntries(Object.entries(state.peers).map(([n, p]) => [n, p.seq]));
+  const seen = acceptedThrough(state);
   const { lines, wiped } = await ctx.lines(new Set([target, ...removed.map(r => r.device)]));
   const plan = await planRemoval(target, {
     tag, row, master: ctx.master, sync: ctx.keys, me: { cert: ctx.cert, keys: ctx.me },
