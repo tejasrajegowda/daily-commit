@@ -69,7 +69,7 @@ test('a module that repeats its own ref is named the same way', () => {
 const arbEntries = fc.uniqueArray(
   fc.record({
     ref: fc.stringMatching(/^[a-z]{1,3}\|[a-z0-9]{1,4}$/),
-    at: fc.option(fc.integer({ min: 0, max: 1439 + 240 }), { nil: undefined }),
+    at: fc.option(fc.oneof({ weight: 9, arbitrary: fc.integer({ min: 0, max: 1439 + 240 }) }, { weight: 1, arbitrary: fc.constant(Number.NaN) }), { nil: undefined }),
     place: fc.constantFrom<DayEntry['place']>('plan', 'through', 'shelf'),
     kind: fc.constantFrom('row', 'commitment', 'entry', 'CANARY-kind'),
     module: fc.constantFrom('alpha', 'beta', 'gamma', 'delta'),
@@ -85,7 +85,8 @@ const bySource = (es: readonly DayEntry[]): DaySource[] => {
 const ordered = (es: readonly DayEntry[]) => es.every((e, i) => {
   const p = es[i - 1];
   if (!p) return true;
-  const pa = p.at ?? -1, ea = e.at ?? -1;
+  const hour = (x: DayEntry) => (typeof x.at === 'number' && Number.isFinite(x.at) ? x.at : -1);
+  const pa = hour(p), ea = hour(e);
   return pa < ea || (pa === ea && p.ref < e.ref);
 });
 
@@ -275,4 +276,73 @@ test('checkDeclared reports every problem once, points first, in the order given
     assert.deepEqual(checkDeclared(ps, cs, known), got, 'the same answer every time');
     for (const line of got) assert.match(line, /^(data point|chart|two data points|two charts) /);
   }), RUNS);
+});
+
+// ---------- review 030 (7 Dec 2026): what the core refuses to draw ----------
+
+test('collectDay names a row for another date and does not list it', () => {
+  const week: DaySource = { module: 'alpha', entries: () => [
+    entry('alpha', 'blocks|mon', { at: 60 }),
+    entry('alpha', 'blocks|tue', { at: 60, date: '2026-01-06', title: 'CANARY-TEST' }),
+  ] };
+  const got = collectDay([week], D);
+  assert.deepEqual(got.entries.map(e => e.ref), ['blocks|mon']);
+  assert.deepEqual(got.problems, ['alpha gave the row "blocks|tue" for 2026-01-06 when asked for 2026-01-05; it is not shown']);
+  assert.throws(() => dayEntries([week], D), /blocks\|tue/);
+});
+
+test('collectDay names a row that claims another module, by the source that gave it, and does not list it', () => {
+  const s: DaySource = { module: 'alpha', entries: () => [entry('beta', 'blocks|b'), entry('alpha', 'blocks|a')] };
+  const got = collectDay([s], D);
+  assert.deepEqual(got.entries.map(e => e.ref), ['blocks|a']);
+  assert.deepEqual(got.problems, ['alpha gave the row "blocks|b" as beta\'s; it is not shown']);
+});
+
+test('a source that throws is named, and every other source is still listed', () => {
+  const bad: DaySource = { module: 'beta', entries: () => { throw new TypeError('CANARY-TEST'); } };
+  const good = source('alpha', [entry('alpha', 'blocks|a')]);
+  const one = collectDay([bad, good], D), two = collectDay([good, bad], D);
+  assert.deepEqual(one, two);
+  assert.deepEqual(one.entries.map(e => e.ref), ['blocks|a']);
+  assert.deepEqual(one.problems, ['beta could not give its rows (TypeError); they are not shown']);
+  assert.ok(!one.problems.join('').includes('CANARY'), 'the error message is never copied into a problem');
+  assert.throws(() => dayEntries([bad, good], D), /beta/);
+});
+
+test('an hour that is not a number is treated as no hour, the same whatever the order', () => {
+  const a = source('alpha', [entry('alpha', 'x|nan', { at: Number.NaN }), entry('alpha', 'x|b', { at: 30 })]);
+  const b = source('beta', [entry('beta', 'x|a'), entry('beta', 'x|inf', { at: Number.POSITIVE_INFINITY })]);
+  const one = dayEntries([a, b], D).map(e => e.ref), two = dayEntries([b, a], D).map(e => e.ref);
+  assert.deepEqual(one, ['x|a', 'x|inf', 'x|nan', 'x|b']);
+  assert.deepEqual(two, one);
+  // one ref, a NaN hour against no hour: the same one is kept whatever the order
+  const p = source('alpha', [entry('alpha', 'x|same', { at: Number.NaN })]);
+  const q = source('beta', [entry('alpha', 'x|same')]);
+  const qq: DaySource = { module: 'alpha', entries: q.entries };
+  assert.deepEqual(collectDay([p, qq], D), collectDay([qq, p], D));
+  assert.deepEqual(byPlace([entry('a', 'x|n', { at: Number.NaN }), entry('a', 'x|1', { at: 1 })]).plan.map(e => e.ref), ['x|n', 'x|1']);
+});
+
+test('a repeated point or chart id is named, and the later one is still checked in full', () => {
+  assert.deepEqual(checkDeclared(
+    [point('a.x'), point('a.x', { from: { table: 'ghosts', field: 'value' } })],
+    [chart('C1', ['a.x']), chart('C1', ['a.nope'], { sentence: '' })], known), [
+    'two data points share the id "a.x"',
+    'data point "a.x" is kept in "ghosts", a table the record does not have',
+    'two charts share the id "C1"',
+    'chart "C1" has no sentence',
+    'chart "C1" reads "a.nope", which no data point declares',
+  ]);
+});
+
+test('checkDeclared names an onlyIn chart that does not exist, a bad opensAfterDays, and a point read twice', () => {
+  assert.deepEqual(checkDeclared(
+    [point('a.mood', { onlyIn: ['C99'] }), point('a.h', { shown: 'never' })],
+    [chart('C1', ['a.h', 'a.h']), chart('C2', [], { opensAfterDays: -1 }), chart('C3', [], { opensAfterDays: 1.5 })], known), [
+    'data point "a.mood" is kept for C99 only, and no chart has that id',
+    'chart "C1" reads "a.h" twice',
+    'chart "C1" reads "a.h", which is never shown',
+    'chart "C2" opens after -1 days, which is not a whole number of days from 0',
+    'chart "C3" opens after 1.5 days, which is not a whole number of days from 0',
+  ]);
 });

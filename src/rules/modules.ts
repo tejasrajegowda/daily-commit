@@ -31,7 +31,7 @@ export interface DayEntry {
   /** holds the owner's words: folded on past days, absent on a device without the words */
   readonly words: boolean;
   /** plan: the timetable list or grid · through: quiet rows counted through the day ·
-   *  shelf: things made that day, in the order they were started */
+   *  shelf: things made that day. Each part is drawn by hour, no hour first, then by ref (byPlace). */
   readonly place: 'plan' | 'through' | 'shelf';
   readonly state?: 'done' | 'partly' | 'open';
 }
@@ -100,40 +100,65 @@ export interface Known {
 
 // ---------- a day ----------
 
+/** An entry's hour for ordering: one that is not a finite number counts as "no hour". */
+const hourOf = (e: DayEntry): number => (typeof e.at === 'number' && Number.isFinite(e.at) ? e.at : -Infinity);
+
 /** By hour, "no hour" first; then by ref (code units, so the order never depends on a locale). */
 function byHourThenRef(a: DayEntry, b: DayEntry): number {
-  const ha = a.at ?? -Infinity, hb = b.at ?? -Infinity;
+  const ha = hourOf(a), hb = hourOf(b);
   if (ha !== hb) return ha < hb ? -1 : 1;
   return a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0;
 }
 
-/** A full order over entries, used only to choose which of two with one ref is shown, whatever the
- *  order the sources came in. */
-function tieBreak(a: DayEntry, b: DayEntry): number {
-  const c = byHourThenRef(a, b);
+interface Given { readonly from: string; readonly e: DayEntry }
+
+/** Every field, with undefined and the non-finite numbers kept apart, so two different rows never compare equal. */
+const fullKey = (g: Given): string => JSON.stringify([
+  g.from, g.e.module, g.e.kind, g.e.date, String(g.e.at), String(g.e.end),
+  g.e.title === undefined ? 0 : 1, g.e.title ?? '', g.e.words, g.e.place, String(g.e.state),
+]);
+
+/** A full order over what the sources gave, used only to choose which of two with one ref is shown,
+ *  whatever the order the sources came in. */
+function tieBreak(a: Given, b: Given): number {
+  const c = byHourThenRef(a.e, b.e);
   if (c !== 0) return c;
-  const ka = JSON.stringify([a.module, a.kind, a.date, a.end, a.title, a.words, a.place, a.state]);
-  const kb = JSON.stringify([b.module, b.kind, b.date, b.end, b.title, b.words, b.place, b.state]);
+  const ka = fullKey(a), kb = fullKey(b);
   return ka < kb ? -1 : ka > kb ? 1 : 0;
 }
 
 /**
- * Every module's entries for one date, in one order, with the problems named. Two entries with one
- * ref are a problem: the first in the full order is listed, the other is named in `problems`, never
- * dropped silently. The result is the same whatever order the sources come in.
+ * Every module's entries for one date, in one order, with the problems named. Never shown, and named
+ * in `problems` by the source that gave it: a source that throws (only the error's type is named, never
+ * its message), a row for another date, a row that claims another module, and the second of two rows
+ * with one ref (the first in the full order is listed). One source's bug never blanks the others. The
+ * result is the same whatever order the sources come in.
  */
 export function collectDay(sources: readonly DaySource[], date: LocalDate): { readonly entries: DayEntry[]; readonly problems: string[] } {
-  const all = sources.flatMap(s => s.entries(date)).sort(tieBreak);
-  const first = new Map<string, DayEntry>();
-  const entries: DayEntry[] = [];
-  const problems: string[] = [];
-  for (const e of all) {
-    const seen = first.get(e.ref);
-    if (seen) {
-      problems.push(`two entries share the ref "${e.ref}" (from ${seen.module} and ${e.module}); the first is shown`);
+  const thrown: string[] = [];
+  const all: Given[] = [];
+  for (const s of sources) {
+    let got: readonly DayEntry[];
+    try { got = s.entries(date); } catch (err) {
+      thrown.push(`${s.module} could not give its rows (${err instanceof Error ? err.name : typeof err}); they are not shown`);
       continue;
     }
-    first.set(e.ref, e);
+    for (const e of got) all.push({ from: s.module, e });
+  }
+  all.sort(tieBreak);
+  const first = new Map<string, Given>();
+  const entries: DayEntry[] = [];
+  const problems: string[] = thrown.sort();
+  for (const g of all) {
+    const e = g.e;
+    if (e.date !== date) { problems.push(`${g.from} gave the row "${e.ref}" for ${e.date} when asked for ${date}; it is not shown`); continue; }
+    if (e.module !== g.from) { problems.push(`${g.from} gave the row "${e.ref}" as ${e.module}'s; it is not shown`); continue; }
+    const seen = first.get(e.ref);
+    if (seen) {
+      problems.push(`two entries share the ref "${e.ref}" (from ${seen.from} and ${g.from}); the first is shown`);
+      continue;
+    }
+    first.set(e.ref, g);
     entries.push(e);
   }
   return { entries, problems };
@@ -170,10 +195,12 @@ const keptIn = (from: DataPoint['from']): 'table' | 'event' | 'log' =>
 export function checkDeclared(points: readonly DataPoint[], insights: readonly Insight[], known: Known): string[] {
   const problems: string[] = [];
   const byId = new Map<string, DataPoint>();
+  const chartIds = new Set(insights.map(c => c.id));
 
   for (const p of points) {
-    if (byId.has(p.id)) { problems.push(`two data points share the id "${p.id}"`); continue; }
-    byId.set(p.id, p);
+    // a repeated id is named, and the later declaration is still checked in full; the first is the one charts read
+    if (byId.has(p.id)) problems.push(`two data points share the id "${p.id}"`);
+    else byId.set(p.id, p);
     const from = p.from;
     if ('table' in from) {
       const fields = Object.hasOwn(known.tables, from.table) ? known.tables[from.table] : undefined;
@@ -185,14 +212,25 @@ export function checkDeclared(points: readonly DataPoint[], insights: readonly I
     } else if (p.shown !== 'never') {
       problems.push(`data point "${p.id}" is kept only in the log, so it must be declared shown: never`);
     }
+    for (const id of p.onlyIn ?? []) {
+      if (!chartIds.has(id)) problems.push(`data point "${p.id}" is kept for ${id} only, and no chart has that id`);
+    }
   }
 
-  const chartIds = new Set<string>();
+  const seenCharts = new Set<string>();
   for (const c of insights) {
-    if (chartIds.has(c.id)) { problems.push(`two charts share the id "${c.id}"`); continue; }
-    chartIds.add(c.id);
+    if (seenCharts.has(c.id)) problems.push(`two charts share the id "${c.id}"`);
+    seenCharts.add(c.id);
     if (typeof c.sentence !== 'string' || c.sentence.trim() === '') problems.push(`chart "${c.id}" has no sentence`);
+    if (!Number.isInteger(c.opensAfterDays) || c.opensAfterDays < 0) {
+      problems.push(`chart "${c.id}" opens after ${String(c.opensAfterDays)} days, which is not a whole number of days from 0`);
+    }
+    const readIds = new Set<string>();
     for (const id of c.reads) {
+      if (readIds.has(id)) { problems.push(`chart "${c.id}" reads "${id}" twice`); continue; }
+      readIds.add(id);
+    }
+    for (const id of readIds) {
       const p = byId.get(id);
       if (!p) { problems.push(`chart "${c.id}" reads "${id}", which no data point declares`); continue; }
       if (p.shown === 'never') problems.push(`chart "${c.id}" reads "${id}", which is never shown`);
