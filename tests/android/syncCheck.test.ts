@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
+import { readFileSync } from 'node:fs';
 import { CONSENT_COMMAND } from '../../scripts/android/checks/socketRuns.ts';
 import {
-  APPDATA_SCOPE, authorizeScopes, bulkUploadProblem, consentVerdict, syncEndLine, leaks, panelClick, panelRead, panelReadOf, panelTurnOn, pkcs8Probe, pkcs8Verdict, scopeVerdict, syncCheckArgs, SYNC_STEPS,
+  APPDATA_SCOPE, authorizeScopes, afterResetVerdict, bulkUploadProblem, consentVerdict, syncEndLine, leaks, panelClick, panelRead, panelReadOf, panelTurnOn, pkcs8Probe, pkcs8Verdict, scopeVerdict, syncCheckArgs, SYNC_STEPS,
 } from '../../scripts/android/checks/sync.ts';
 
 // Task 6.1: one emulator against the tests Drive. The check drives the tests panel (P10) through devtools and the
@@ -86,6 +87,42 @@ test('authorizeScopes: asks DriveSync without a screen and returns only the kind
   assert.deepEqual(JSON.parse(JSON.stringify(r)), { kind: 'ready', granted: [APPDATA_SCOPE] });
   assert.deepEqual(JSON.parse(JSON.stringify(asked)), [['DriveSync', 'authorize', { interactive: false, scopes: [APPDATA_SCOPE] }]]);
   assert.doesNotMatch(JSON.stringify(r), /example\.com/);
+});
+
+test('authorizeScopes(account): names the account in the silent ask when given, and still answers only the kind and the scope names', async () => {
+  const asked: unknown[] = [];
+  const Capacitor = {
+    nativePromise: async (plugin: string, method: string, o: unknown) => {
+      asked.push([plugin, method, o]);
+      return { kind: 'ready', account: null, granted: [APPDATA_SCOPE] };
+    },
+  };
+  const r = await runInNewContext(authorizeScopes('canary-owner@example.test'), { Capacitor });
+  assert.deepEqual(JSON.parse(JSON.stringify(r)), { kind: 'ready', granted: [APPDATA_SCOPE] });
+  assert.deepEqual(JSON.parse(JSON.stringify(asked)), [['DriveSync', 'authorize', { interactive: false, scopes: [APPDATA_SCOPE], account: 'canary-owner@example.test' }]]);
+  assert.throws(() => authorizeScopes('a"b'), /account/);
+});
+
+test('afterResetVerdict: after the first run\'s pm clear, the named silent ask sets the app\'s account choice again; auth there is the owner\'s step (6 Dec 2026)', () => {
+  const ok = afterResetVerdict({ kind: 'ready', granted: [APPDATA_SCOPE] });
+  assert.deepEqual(ok.problems, []);
+  assert.equal(ok.ownerNeeded, false);
+  assert.match(ok.line, /set again after the reset/);
+  const none = afterResetVerdict({ kind: 'auth' });
+  assert.equal(none.ownerNeeded, true);
+  assert.match(none.problems.join('\n'), /after the reset/);
+  const odd = afterResetVerdict({ kind: 'offline' });
+  assert.equal(odd.ownerNeeded, false);
+  assert.match(odd.problems.join('\n'), /authorize answered offline/);
+});
+
+test('sync.ts: the first run\'s pm clear is followed by the named silent ask, inside firstRun (6 Dec 2026)', () => {
+  const src = readFileSync(new URL('../../scripts/android/checks/sync.ts', import.meta.url), 'utf8');
+  const start = src.indexOf('const firstRun = async');
+  const body = src.slice(start, src.indexOf('say(`sync check (', start));
+  const clear = body.indexOf('pm clear');
+  const again = body.indexOf('await accountAgain(');
+  assert.ok(start > 0 && clear > 0 && again > clear, 'the named ask comes after the pm clear, inside firstRun');
 });
 
 test('scopeVerdict (0.3.0 ask A8): the token holds the app-folder scope and nothing else', () => {

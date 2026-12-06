@@ -377,14 +377,52 @@ export function keptAccount(text: string | undefined): string | undefined {
 /**
  * What the consent step ends with, from authorize's answer once Google's screen was answered. `ready` is consent
  * given: a success whether or not Google named the account (Task 6.1 fix: it used to exit 1 without one). A named
- * account that the file can hold is kept for run c; without one, run c names none and Google picks. Anything other
- * than `ready` fails. The account is never printed.
+ * account that the file can hold is kept for run c. Google names none for a drive.appdata-only grant (no email
+ * scope is asked), so the later runs name the emulator's one Google account (accountForRun). Anything other than
+ * `ready` fails. The account is never printed.
  */
 export function consentOutcome(kind: string, account: string | null): { readonly code: 0 | 1; readonly keep?: string; readonly line: string } {
   if (kind !== 'ready') return { code: 1, line: `consent: FAIL authorize answered ${kind}` };
   const keep = account === null ? undefined : keptAccount(JSON.stringify({ account }));
   if (keep !== undefined) return { code: 0, keep, line: 'consent: ready; the account Google gave is kept for run c (not shown)' };
-  return { code: 0, line: 'consent: ready; Google named no account to keep, so run c lets Google pick (the emulator holds one account)' };
+  return { code: 0, line: 'consent: ready; Google named no account (only drive.appdata is asked), so later runs name the emulator\'s one Google account (not shown)' };
+}
+
+/** The read of the emulator's accounts: names stay in this process, handed to the page, never printed. */
+export const ACCOUNTS_READ = 'dumpsys account';
+
+/**
+ * The Google accounts of one Android user, from `dumpsys account`, each once, in the order listed. A name the page
+ * could not be handed safely (keptAccount's rules) is left out.
+ */
+export function googleAccountsOf(dumpsys: string, user = 0): string[] {
+  const block = dumpsys.split(/\r?\n(?=User UserInfo\{)/).find(b => b.trimStart().startsWith(`User UserInfo{${user}:`)) ?? '';
+  const out: string[] = [];
+  for (const m of block.matchAll(/Account \{name=([^,}]+), type=com\.google\}/g)) {
+    const name = keptAccount(JSON.stringify({ account: m[1] }));
+    if (name !== undefined && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * The account a live run names in its silent authorize (6 Dec 2026, token after consent). Google names no account for
+ * a drive.appdata-only grant, and resetting the tests app (pm clear, as the sync check's first run does) makes Play
+ * services forget the account the app chose: an authorize naming none then answers auth although the grant is still
+ * Google's, and naming the account gets the token again. So: the account kept by the consent step if there is one,
+ * else the emulator's one Google account on user 0, else none (Google picks, or asks). The line never shows it.
+ */
+export function accountForRun(keptText: string | undefined, deviceAccounts: readonly string[]): { readonly account?: string; readonly line: string } {
+  const kept = keptAccount(keptText);
+  if (kept !== undefined) return { account: kept, line: 'account: the one kept by the consent step (not shown)' };
+  const only = deviceAccounts.length === 1 ? deviceAccounts[0] : undefined;
+  if (only !== undefined) return { account: only, line: 'account: the emulator\'s one Google account, named (not shown)' };
+  return { line: `account: none named (${deviceAccounts.length} Google accounts on user 0; Google picks, or asks)` };
+}
+
+/** accountForRun on the emulator now: the kept file, then the device's accounts. */
+export function runAccount(): { readonly account?: string; readonly line: string } {
+  return accountForRun(existsSync(ACCOUNT_FILE) ? readFileSync(ACCOUNT_FILE, 'utf8') : undefined, googleAccountsOf(sh(ACCOUNTS_READ)));
 }
 
 /** What is wrong with a page flow's result: the fetch must fail and every other way out be closed; dry and live must get a token and finish every call. */
@@ -660,7 +698,8 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       if (before.kind === 'fixed' && before.host === '10.0.2.2' && before.port === RELAY_PORT) sh(PROXY_CLEAR);
       else if (before.kind !== 'none') throw new Error(`a system proxy is already set on the emulator (${before.kind}); clear it first`);
       await launchFresh();
-      const account = keptAccount(existsSync(ACCOUNT_FILE) ? readFileSync(ACCOUNT_FILE, 'utf8') : undefined);
+      const { account, line } = runAccount();
+      say(`  ${line}`);
       const warm = await flow('live', runId, account);
       say(`  before the relay (no proxy): authorize ${warm.authorize || 'nothing'}; steps: ${warm.steps.join(', ') || 'none'}`);
       const warmProblems = flowProblems('live', warm);
@@ -676,7 +715,7 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
       const mode = proxyMode;
       const t0 = Date.now();
       await launchFresh();
-      const account = keptAccount(existsSync(ACCOUNT_FILE) ? readFileSync(ACCOUNT_FILE, 'utf8') : undefined);
+      const { account } = runAccount();
       const r = await flow('live', runId, account);
       say(`  through the ${mode} relay: page fetch ${r.fetch}; authorize ${r.authorize || 'nothing'}; steps: ${r.steps.join(', ') || 'none'}; ended ${r.problem || 'without a failure'}`);
       pause(2_000);
@@ -731,8 +770,8 @@ export async function runSockets(rest: readonly string[]): Promise<number> {
         return [`a system proxy the check can't judge is set (${setting.kind}): clear it, or set a fixed host:port, and run again`];
       }
       await launchFresh();
-      const account = keptAccount(existsSync(ACCOUNT_FILE) ? readFileSync(ACCOUNT_FILE, 'utf8') : undefined);
-      say(`  account: ${account === undefined ? 'none kept (Google picks, or asks)' : 'the one kept by the consent step (not shown)'}`);
+      const { account, line } = runAccount();
+      say(`  ${line}`);
       const r = await flow('live', runId, account);
       say(`  page fetch: ${r.fetch}; authorize ${r.authorize || 'nothing'}; steps: ${r.steps.join(', ') || 'none'}`);
       say(`  ways out: ${waysLine(r)}`);

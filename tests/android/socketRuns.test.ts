@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import { readFileSync } from 'node:fs';
 import {
-  CONSENT_COMMAND, CONSENT_OWNER_MS, consentStep, consentMarkOf, consentOutcome, proxyFlowProblems, type ConsentIo, type ConsentEnd, socketsArgs, PROXY_CLEAR, proxySetCommand, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, pageFlow, topActivity, type FlowResult,
+  CONSENT_COMMAND, CONSENT_OWNER_MS, consentStep, consentMarkOf, consentOutcome, proxyFlowProblems, type ConsentIo, type ConsentEnd, socketsArgs, PROXY_CLEAR, proxySetCommand, consentPoll, consentStart, consentWatch, earlyLeaves, flowProblems, googleOnTop, HAND_OFF_LIMIT_S, keptAccount, googleAccountsOf, accountForRun, ACCOUNTS_READ, pageFlow, topActivity, type FlowResult,
 } from '../../scripts/android/checks/socketRuns.ts';
 
 /**
@@ -342,7 +342,8 @@ test('consentOutcome: consent given is a success whether or not Google names the
   const unnamed = consentOutcome('ready', null);
   assert.equal(unnamed.code, 0, 'ready with no account to keep: consent was given');
   assert.equal(unnamed.keep, undefined);
-  assert.match(unnamed.line, /run c lets Google pick/);
+  assert.match(unnamed.line, /later runs name the emulator's one Google account/);
+  assert.doesNotMatch(unnamed.line, /lets Google pick/, 'with no account named, Play services forgets the choice at the next pm clear (6 Dec 2026)');
   const odd = consentOutcome('ready', 'a b');
   assert.equal(odd.code, 0, 'an account the file cannot hold is not kept, and consent still counts');
   assert.equal(odd.keep, undefined);
@@ -460,4 +461,48 @@ test('proxyFlowProblems: an inspecting relay must stop the first Drive call as i
   assert.ok(proxyFlowProblems('inspect', flowOf({ ok: true, problem: '', steps: ['dry', 'authorize', 'generateIds'] })).length > 0, 'a call that went through is a fail');
   assert.ok(proxyFlowProblems('inspect', flowOf({ authorize: 'auth', steps: ['dry'] })).some(p => /authorize/.test(p)), 'no token: the owner consent step first');
   assert.ok(proxyFlowProblems('inspect', flowOf({ fetch: 'answered 200', problem: 'rejected inspected' })).some(p => /fetch/.test(p)), 'the page own fetch must still fail');
+});
+
+// 6 Dec 2026, token after consent: Google names no account with a drive.appdata-only grant, and a reset of the tests
+// app (pm clear, as the sync check's first run does) makes Play services forget which account the app chose. A silent
+// authorize naming no account then answers auth although Google still holds the grant; naming the emulator's one
+// Google account gets the token (proven on the emulator). So the live runs name it.
+const DUMPSYS_ACCOUNT = [
+  'User UserInfo{0:Owner:c13} isRunning:true',
+  '  Accounts: 2',
+  '    Account {name=canary-owner@example.test, type=com.google}',
+  '    Account {name=CANARY-other, type=com.example.other}',
+  '',
+  '  AccountId, Action_type, timestamp, UID, TableName, Key',
+  '    Account {name=canary-owner@example.test, type=com.google}',
+  'User UserInfo{10:Tests:410} isRunning:false',
+  '  Accounts: 1',
+  '    Account {name=canary-tests@example.test, type=com.google}',
+].join('\n');
+
+test('googleAccountsOf: the Google accounts of one Android user from dumpsys account, each once; other users and types are left out', () => {
+  assert.equal(ACCOUNTS_READ, 'dumpsys account');
+  assert.deepEqual(googleAccountsOf(DUMPSYS_ACCOUNT), ['canary-owner@example.test']);
+  assert.deepEqual(googleAccountsOf(DUMPSYS_ACCOUNT, 10), ['canary-tests@example.test']);
+  assert.deepEqual(googleAccountsOf(DUMPSYS_ACCOUNT.replace(/\n {4}Account \{name=canary-owner@example\.test, type=com\.google\}/g, '')), []);
+  assert.deepEqual(googleAccountsOf(''), []);
+  const two = DUMPSYS_ACCOUNT.replace('  Accounts: 2', '  Accounts: 3\n    Account {name=canary-second@example.test, type=com.google}');
+  assert.deepEqual(googleAccountsOf(two), ['canary-second@example.test', 'canary-owner@example.test']);
+  assert.deepEqual(googleAccountsOf(DUMPSYS_ACCOUNT.replaceAll('canary-owner@example.test', 'a b')), [], 'a name the page cannot be handed safely is not taken');
+  assert.deepEqual(googleAccountsOf(DUMPSYS_ACCOUNT.replaceAll('\n', '\r\n')), ['canary-owner@example.test'], 'adb on Windows may hand back CRLF lines');
+});
+
+test('accountForRun: the kept account first, else the emulator\'s one Google account on user 0, else none; the account is never in the line', () => {
+  const kept = accountForRun('{"account":"canary-kept@example.test"}', ['canary-owner@example.test']);
+  assert.equal(kept.account, 'canary-kept@example.test');
+  assert.match(kept.line, /kept by the consent step/);
+  const device = accountForRun(undefined, ['canary-owner@example.test']);
+  assert.equal(device.account, 'canary-owner@example.test');
+  assert.match(device.line, /the emulator's one Google account/);
+  for (const accounts of [[], ['canary-a@example.test', 'canary-b@example.test']]) {
+    const none = accountForRun('not json', accounts);
+    assert.equal(none.account, undefined, String(accounts.length));
+    assert.match(none.line, new RegExp(`${accounts.length} Google account`), String(accounts.length));
+  }
+  for (const r of [kept, device]) assert.doesNotMatch(r.line, /canary|@/i, 'never printed');
 });

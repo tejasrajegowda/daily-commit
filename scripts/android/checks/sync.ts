@@ -8,6 +8,9 @@
 // --dry runs every step against DriveSync's stand-in Drive (the tests app's dry switch): no Google, no network, no
 // owner. Live needs the owner's one consent step first (sockets --consent): right after the install, the live check asks
 // Google for the grant without a screen, and with none yet it stops at once with exit 3 and the owner's command.
+// Every silent ask names the emulator's one Google account (accountForRun): Google names none for a drive.appdata-only
+// grant, and the first run's pm clear makes Play services forget the app's choice, so right after it the check asks
+// once more, named, before Turn sync on (afterResetVerdict).
 // What it keeps and prints: step names, statuses, counts and timings. Never a passphrase, a canary, an account, a
 // file name or anything of the record: every line passes `leaks` first, and a line that fails it is held back.
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -21,7 +24,7 @@ import { GB } from '../memory.ts';
 import { smokeSteps } from '../smoke.ts';
 import { launch, openSettings, pastLock, pushSeed, restoreSeed, unlock, type RunCtx } from './a.ts';
 import { seed, type Seed } from './seed.ts';
-import { CONSENT_COMMAND, googleOnTop, launchFresh, pageCall } from './socketRuns.ts';
+import { CONSENT_COMMAND, googleOnTop, keptAccount, launchFresh, pageCall, runAccount } from './socketRuns.ts';
 
 export const APPDATA_SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
 
@@ -99,11 +102,16 @@ export function panelTurnOn(secret: string): string {
 })()`;
 }
 
-/** Asks DriveSync for the grant without a screen; answers only the kind and the scope names Google gave, never the account. */
-export function authorizeScopes(): string {
+/**
+ * Asks DriveSync for the grant without a screen, naming `account` when given (the emulator's one Google account:
+ * accountForRun); answers only the kind and the scope names Google gave, never the account.
+ */
+export function authorizeScopes(account?: string): string {
+  if (account !== undefined && keptAccount(JSON.stringify({ account })) !== account) throw new Error('an account the page cannot be handed');
+  const named = account === undefined ? '' : `, account: ${JSON.stringify(account)}`;
   return `(async () => {
   try {
-    const a = await Capacitor.nativePromise('DriveSync', 'authorize', { interactive: false, scopes: [${JSON.stringify(APPDATA_SCOPE)}] });
+    const a = await Capacitor.nativePromise('DriveSync', 'authorize', { interactive: false, scopes: [${JSON.stringify(APPDATA_SCOPE)}]${named} });
     const out = { kind: String((a && a.kind) || 'nothing') };
     if (a && Array.isArray(a.granted)) out.granted = a.granted.filter(s => typeof s === 'string');
     return out;
@@ -123,6 +131,20 @@ export function consentVerdict(v: unknown): { readonly ownerNeeded: boolean; rea
   if (kind === 'ready') return { ownerNeeded: false, problems: [], line: 'consent: Google holds a grant for the tests app' };
   if (kind === 'auth') return { ownerNeeded: true, problems: ['Google holds no grant for the tests app yet (the owner\'s consent step first)'], line: 'consent: no grant yet' };
   return { ownerNeeded: false, problems: [`authorize answered ${kind ?? 'nothing'}`], line: 'consent: unknown' };
+}
+
+/**
+ * The first run's reset (pm clear) makes Play services forget which account the tests app chose, and Google names
+ * none for a drive.appdata-only grant, so the app cannot name it either: Turn sync on then got Google's account screen
+ * although the grant was still Google's (6 Dec 2026). Right after the reset the check asks once without a screen,
+ * naming the emulator's one Google account, which sets the app's choice again. `ready` passes; `auth` is the owner's
+ * step; anything else is a failure.
+ */
+export function afterResetVerdict(v: unknown): { readonly ownerNeeded: boolean; readonly problems: string[]; readonly line: string } {
+  const kind = typeof v === 'object' && v !== null && typeof (v as { kind?: unknown }).kind === 'string' ? (v as { kind: string }).kind : undefined;
+  if (kind === 'ready') return { ownerNeeded: false, problems: [], line: 'consent: the tests app\'s account choice is set again after the reset (pm clear)' };
+  if (kind === 'auth') return { ownerNeeded: true, problems: ['Google gave no token after the reset, with the account named (the owner\'s consent step first)'], line: 'consent: no token after the reset' };
+  return { ownerNeeded: false, problems: [`after the reset: authorize answered ${kind ?? 'nothing'}`], line: 'consent: unknown after the reset' };
 }
 
 /** The check's last line; when the owner's step is needed it names the one command for it. */
@@ -429,6 +451,18 @@ export async function runSyncCheck(rest: readonly string[]): Promise<number> {
     }
     target = '';
     await dryOn('a fresh first run');
+    await accountAgain();
+  };
+
+  /** Live only: right after the reset, one silent ask naming the emulator's one Google account (afterResetVerdict). */
+  const accountAgain = async (): Promise<void> => {
+    if (args.dry) return;
+    const { account, line } = runAccount();
+    say(`  ${line}`);
+    const v = afterResetVerdict((await page(authorizeScopes(account))).value);
+    say(`  ${v.line}`);
+    if (v.ownerNeeded) ownerNeeded = true;
+    if (v.problems.length > 0) throw new Error(v.problems.join('; '));
   };
 
   try {
@@ -451,7 +485,9 @@ export async function runSyncCheck(rest: readonly string[]): Promise<number> {
     if (!(await step('Google consent', async () => {
       if (args.dry) { say('  consent: dry (no Google): not asked'); return []; }
       await launchFresh();
-      const v = consentVerdict((await page(authorizeScopes())).value);
+      const { account, line } = runAccount();
+      say(`  ${line}`);
+      const v = consentVerdict((await page(authorizeScopes(account))).value);
       say(`  ${v.line}`);
       if (v.ownerNeeded) ownerNeeded = true;
       return v.problems;
