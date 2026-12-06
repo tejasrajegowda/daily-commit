@@ -7,7 +7,8 @@ import type { Certificate } from '../../src/sync/keys/cert.ts';
 import { devicePublicJwks, makeDeviceKeys } from '../../src/sync/keys/deviceKeys.ts';
 import type { SyncKeys } from '../../src/sync/keys/syncKeys.ts';
 import { vaultTag } from '../../src/sync/format/names.ts';
-import { BUCKETS, MAX_CONTENT, contentLength, openFile, sealFile, type FileHeader } from '../../src/sync/format/sealed.ts';
+import { BUCKETS, FORMAT_V, MAX_CONTENT, contentLength, openFile, sealFile, type FileHeader } from '../../src/sync/format/sealed.ts';
+import { READS_LINE_VERSION, READS_PAYLOAD_VERSION } from '../../src/sync/merge/lineV2.ts';
 import {
   readManifest, writeManifest, type Manifest, type ManifestEntry, type ManifestRefusal,
 } from '../../src/sync/format/manifest.ts';
@@ -202,6 +203,73 @@ test('a validly signed body that is not exactly a manifest is refused as shape',
     const bytes = await sealFile(header, body, S, phone.sign);
     assert.equal(refusal(await readManifest(bytes, ctx())), 'shape', JSON.stringify(body));
   }
+});
+
+// ---- the ignorable part `x` (Task 6.3): what an older reader may safely ignore; anything it must understand bumps f ----
+
+/** The gzip of sorted JSON, as the layout writes it. */
+async function gz(content: unknown): Promise<Uint8Array> {
+  const stream = new Blob([new TextEncoder().encode(sortedJson(content))]).stream().pipeThrough(new CompressionStream('gzip'));
+  const out = new Uint8Array(await new Response(stream).arrayBuffer());
+  out[9] = 0xff;
+  return out;
+}
+
+const SORTED = [...ENTRIES].sort((a, b) => a.kind.localeCompare(b.kind) || a.n - b.n);
+const GOOD_BODY = { device: PHONE, serial: 1, entries: SORTED, seen: { [TABLET_NAME]: 4 } };
+const HEADER: FileHeader = { f: 1, kind: 'manifest', tag: TAG, name: PHONE_NAME, seq: 7, s: S_ID };
+
+test('6.3: writeManifest always writes x.reads, the versions this app reads, from the constants the readers use', async () => {
+  const bytes = await writeManifest(MANIFEST, PHONE_NAME, TAG, keys, phone.sign);
+  const verifier = await crypto.subtle.importKey('jwk', phone.cert.signPub, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+  const opened = await openFile(bytes, { s: id => keys.s.get(id), verifier: () => verifier });
+  const x = (opened.content as { x?: unknown }).x;
+  assert.deepEqual(x, { reads: { f: FORMAT_V, line: READS_LINE_VERSION, payload: READS_PAYLOAD_VERSION } });
+  assert.deepEqual(x, { reads: { f: 1, line: 2, payload: 1 } });
+  assert.deepEqual(Object.keys(opened.content as object).sort(), ['device', 'entries', 'seen', 'serial', 'x']);
+});
+
+test('6.3: a manifest with an x part reads and x is ignored; one without x reads too', async () => {
+  const later = { x: { reads: { f: 3, line: 4, payload: 2, attachments: 1 }, later: { index: ['CANARY-TEST'], nested: { any: true } } } };
+  for (const body of [{ ...GOOD_BODY, ...later }, GOOD_BODY, { ...GOOD_BODY, x: {} }]) {
+    const bytes = await sealFile(HEADER, body, S, phone.sign);
+    assert.deepEqual(await readManifest(bytes, ctx()), { ...MANIFEST, entries: SORTED }, JSON.stringify(body).slice(0, 80));
+  }
+});
+
+test('6.3: an x that is not a JSON object, or is over 16 KiB as sorted JSON, is refused as shape', async () => {
+  for (const x of [[], 'later', 5, null, true, [{ reads: {} }]]) {
+    const bytes = await sealFile(HEADER, { ...GOOD_BODY, x }, S, phone.sign);
+    assert.equal(refusal(await readManifest(bytes, ctx())), 'shape', JSON.stringify(x));
+  }
+  // `{"p":"…"}` is 8 bytes around the string: exactly 16 KiB reads, one byte more is shape
+  const at = { p: 'a'.repeat(16 * 1024 - 8) };
+  assert.equal(sortedJson(at).length, 16 * 1024);
+  assert.equal((await readManifest(await sealFile(HEADER, { ...GOOD_BODY, x: at }, S, phone.sign), ctx()) as Manifest).seq, 7);
+  const over = { p: 'a'.repeat(16 * 1024 - 7) };
+  assert.equal(refusal(await readManifest(await sealFile(HEADER, { ...GOOD_BODY, x: over }, S, phone.sign), ctx())), 'shape');
+  // counted in UTF-8 bytes, not characters
+  const wide = { p: 'é'.repeat(8 * 1024) };
+  assert.equal(refusal(await readManifest(await sealFile(HEADER, { ...GOOD_BODY, x: wide }, S, phone.sign), ctx())), 'shape');
+});
+
+test('6.3: x is signed with the rest: one changed byte in it fails the signature', async () => {
+  const body = { ...GOOD_BODY, x: { reads: { f: 1, line: 2, payload: 1 } } };
+  const bytes = await sealFile(HEADER, body, S, phone.sign);
+  const hlen = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);
+  const header = bytes.slice(4, 4 + hlen);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(4 + hlen, 16 + hlen), additionalData: header }, S, bytes.slice(16 + hlen)));
+  // the same signature, over a body whose x says payload 2
+  const changed = await gz({ ...body, x: { reads: { f: 1, line: 2, payload: 2 } } });
+  const next = new Uint8Array(plain.length);
+  next.set(plain.subarray(0, 64));
+  next.set(u32(changed.length), 64);
+  next.set(changed, 68);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: header }, S, next));
+  assert.equal(refusal(await readManifest(cat(u32(hlen), header, iv, ct), ctx())), 'signature');
+  // and the untouched file reads
+  assert.equal((await readManifest(bytes, ctx()) as Manifest).seq, 7);
 });
 
 test('writeManifest refuses a manifest it would refuse to read', async () => {

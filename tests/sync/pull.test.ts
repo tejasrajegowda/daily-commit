@@ -19,7 +19,8 @@ import { writeCertFile } from '../../src/sync/format/certFile.ts';
 import { writeManifest, type ManifestEntry } from '../../src/sync/format/manifest.ts';
 import { fileName, vaultTag } from '../../src/sync/format/names.ts';
 import { signRemoved, writeRemovedFile, type RemovedEntry } from '../../src/sync/format/removed.ts';
-import { writeSegment, type SegmentKind } from '../../src/sync/format/segment.ts';
+import { fileDigest, writeSegment, type SegmentKind } from '../../src/sync/format/segment.ts';
+import { sortedJson } from '../../src/vault/aad.ts';
 import { sealSkey } from '../../src/sync/format/skey.ts';
 import { writeVaultFile } from '../../src/sync/format/vaultFile.ts';
 import type { EngineCtx, SyncStore } from '../../src/sync/engine/state.ts';
@@ -119,6 +120,28 @@ async function plantCert(drive: FakeDrive, cert: Certificate, s: SyncKeys = keys
   return drive.plant(fileName({ tag: TAG, kind: 'cert', nameId: cert.nameId }), await writeCertFile(await signCert(cert, vk.privateKey), cert.nameId, TAG, s));
 }
 
+type HeaderEdit = (h: Record<string, unknown>) => Record<string, unknown>;
+/** A header a newer app writes: the same file, a higher format version. */
+const newer: HeaderEdit = h => ({ ...h, f: 2 });
+
+/** What any holder of S can do (and a newer app does): the same sealed plain, sealed again under another header. */
+async function reseal(file: Uint8Array, s: SyncKeys, edit: HeaderEdit): Promise<Uint8Array> {
+  const hlen = new DataView(file.buffer, file.byteOffset).getUint32(0);
+  const header = file.slice(4, 4 + hlen);
+  const parsed = JSON.parse(new TextDecoder().decode(header)) as Record<string, unknown>;
+  const key = s.s.get(parsed.s as string)!;
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: file.slice(4 + hlen, 16 + hlen), additionalData: header }, key, file.slice(16 + hlen)));
+  const edited = new TextEncoder().encode(sortedJson(edit(parsed)));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: edited }, key, plain));
+  const out = new Uint8Array(4 + edited.length + 12 + ct.length);
+  new DataView(out.buffer).setUint32(0, edited.length);
+  out.set(edited, 4);
+  out.set(iv, 4 + edited.length);
+  out.set(ct, 16 + edited.length);
+  return out;
+}
+
 /** Another device publishing straight into the folder, file by file, as its push would (or as a test needs it not to). */
 class Writer {
   entries: ManifestEntry[] = [];
@@ -134,9 +157,12 @@ class Writer {
     this.s = s;
   }
 
-  async seg(rows: readonly ChangeRow[], kind: SegmentKind = 'seg'): Promise<ManifestEntry> {
+  /** The next segment of this kind; `edit` re-seals it under another header (a newer app's file), its digest the new bytes'. */
+  async seg(rows: readonly ChangeRow[], kind: SegmentKind = 'seg', edit?: HeaderEdit): Promise<ManifestEntry> {
     const n = ++this.next[kind];
-    const { bytes, digest } = await writeSegment(rows, kind, this.d.nameId, n, TAG, this.s);
+    const written = await writeSegment(rows, kind, this.d.nameId, n, TAG, this.s);
+    const bytes = edit === undefined ? written.bytes : await reseal(written.bytes, this.s, edit);
+    const digest = edit === undefined ? written.digest : await fileDigest(bytes);
     const fileId = this.drive.plant(fileName({ tag: TAG, kind, nameId: this.d.nameId, n }), bytes);
     const entry: ManifestEntry = { n, kind, fileId, digest, lines: rows.length };
     this.entries.push(entry);
@@ -631,4 +657,135 @@ test('sync off (no name id): a pull touches nothing and says off; Drive failures
     assert.equal(r.end, kind);
     assert.equal(r.status, status);
   }
+});
+
+// ---- room for later releases (Task 6.3): a file in a newer format stops its writer for an update, in place ----
+
+test('6.3: a segment in a newer format stops that device for an update; the cursor stays before it, it is read again next time, and other devices go on', async () => {
+  for (const kind of ['seg', 'relay'] as const) {
+    const drive = new Watched();
+    const a = await dev(NAME_A), b = await dev(NAME_B), c = await dev(NAME_C);
+    await plantCert(drive, a.cert);
+    await plantCert(drive, c.cert);
+    const wa = new Writer(drive, a), wc = new Writer(drive, c);
+    await wa.seg(await habitLines(a, 'h-one'), kind);
+    const later = await wa.seg(await habitLines(a, 'h-two'), kind, newer);
+    await wa.seg(await habitLines(a, 'h-three'), kind);
+    await wa.publish();
+    await wc.seg(await habitLines(c, 'h-other'));
+    await wc.publish();
+    const ctx = ctxOf(b, drive, new SyncNotes(), a.id);
+    const r = await pulled(ctx);
+    assert.equal(r.status, 'update-app', kind);
+    assert.deepEqual(r.notes, [], `${kind}: a newer file is no damage: no refused note`);
+    assert.ok(has(b, 'h-one'), `${kind}: what came before it is kept`);
+    assert.equal(has(b, 'h-two'), false, kind);
+    assert.equal(has(b, 'h-three'), false, `${kind}: nothing after it is applied`);
+    assert.ok(has(b, 'h-other'), `${kind}: another device's lines go on`);
+    const peers = (await b.store.state())!.peers;
+    assert.deepEqual(peers[NAME_A]?.applied, { seg: kind === 'seg' ? 1 : 0, relay: kind === 'relay' ? 1 : 0 }, `${kind}: the cursor stays before the newer file`);
+    drive.reads.length = 0;
+    const again = await pulled(ctx);
+    assert.equal(again.status, 'update-app', kind);
+    assert.deepEqual(again.notes, [], kind);
+    assert.ok(drive.reads.includes(later.fileId), `${kind}: the newer file is read again, never passed over`);
+    assert.deepEqual((await b.store.state())!.peers[NAME_A]?.applied, peers[NAME_A]?.applied, kind);
+  }
+});
+
+test('6.3: a manifest in a newer format stops that device for an update: nothing of it applied, no refused note, other devices go on', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B), c = await dev(NAME_C);
+  await plantCert(drive, a.cert);
+  await plantCert(drive, c.cert);
+  const wa = new Writer(drive, a), wc = new Writer(drive, c);
+  await wa.seg(await habitLines(a, 'h-a1'));
+  drive.plant(wa.manifestName, await reseal(await wa.manifestBytes(1), keys, newer));
+  await wc.seg(await habitLines(c, 'h-other'));
+  await wc.publish();
+  const r = await pulled(ctxOf(b, drive, new SyncNotes(), a.id));
+  assert.equal(r.status, 'update-app');
+  assert.deepEqual(r.notes, []);
+  assert.equal(has(b, 'h-a1'), false);
+  assert.ok(has(b, 'h-other'));
+  assert.equal((await b.store.state())!.peers[NAME_A], undefined, 'nothing of A kept');
+  // a device already read: its manifest replaced by a newer app's stops it in place too
+  const drive2 = new FakeDrive();
+  const b2 = await dev(NAME_B);
+  await plantCert(drive2, a.cert);
+  const w2 = new Writer(drive2, a);
+  await w2.seg(await habitLines(a, 'h-first'));
+  await w2.publish();
+  const ctx2 = ctxOf(b2, drive2, new SyncNotes(), a.id);
+  assert.equal((await pulled(ctx2)).status, 'in-step');
+  const before = (await b2.store.state())!.peers[NAME_A];
+  await w2.seg(await habitLines(a, 'h-later'));
+  drive2.overwrite(w2.manifestId!, await reseal(await w2.manifestBytes(2), keys, newer));
+  const stopped = await pulled(ctx2);
+  assert.equal(stopped.status, 'update-app');
+  assert.deepEqual(stopped.notes, []);
+  assert.equal(has(b2, 'h-later'), false);
+  assert.deepEqual((await b2.store.state())!.peers[NAME_A], before, 'its place kept');
+});
+
+test('6.3: a certificate or an skey file in a newer format says update the app, never a silent catching up', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  const w = new Writer(drive, a);
+  await w.seg(await habitLines(a, 'h-a1'));
+  await w.publish();
+  const certBytes = await writeCertFile(await signCert(a.cert, vk.privateKey), a.cert.nameId, TAG, keys);
+  drive.plant(fileName({ tag: TAG, kind: 'cert', nameId: NAME_A }), await reseal(certBytes, keys, newer));
+  const r = await pulled(ctxOf(b, drive, new SyncNotes(), a.id));
+  assert.equal(r.status, 'update-app');
+  assert.deepEqual(r.notes, []);
+  assert.equal(has(b, 'h-a1'), false);
+
+  const drive2 = new FakeDrive();
+  const b2 = await dev(NAME_B);
+  await plantCert(drive2, a.cert);
+  const skeyHeader: HeaderEdit = h => ({ f: 2, kind: 'skey', tag: h.tag, name: NAME_A, s: h.s });
+  drive2.plant(fileName({ tag: TAG, kind: 'skey', nameId: NAME_A, sId: S2_ID }), await reseal(certBytes, keys, skeyHeader));
+  const r2 = await pulled(ctxOf(b2, drive2, new SyncNotes(), a.id));
+  assert.equal(r2.status, 'update-app');
+  assert.deepEqual(r2.notes, []);
+});
+
+test('6.3: a removed list in a newer format says update the app and stops the pull before anything is applied (a removal may be unknown)', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const w = new Writer(drive, a);
+  await w.seg(await habitLines(a, 'h-a1'));
+  await w.publish();
+  const entryC: RemovedEntry = { device: 'device-canary-gone', nameId: NAME_C, watermark: 0, lineWatermark: 0, at: [b.clock.now(), 0] };
+  const list = await writeRemovedFile(await signRemoved([entryC], vk.privateKey), TAG, keys);
+  drive.plant(fileName({ tag: TAG, kind: 'removed' }), await reseal(list, keys, newer));
+  const r = await pulled(ctxOf(b, drive, new SyncNotes(), a.id));
+  assert.equal(r.status, 'update-app');
+  assert.deepEqual(r.notes, []);
+  assert.equal(has(b, 'h-a1'), false, 'nothing applied while a removal may be unknown');
+  assert.equal((await b.store.state())!.peers[NAME_A], undefined);
+});
+
+test('6.3: a line about a setting this app doesn\'t know is kept, never stops or waits, and leaves every known setting as it was', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const w = new Writer(drive, a);
+  const settingsBefore = structuredClone(b.core.session!.model.settings);
+  a.clock.advance(60_000);
+  const t = a.clock.now();
+  const line = { v: 2, kind: 'create', ref: 'settings|future_key', table: 'settings', field_changes: { value: { new: 'CANARY-TEST later' } }, changed_at: t, device: a.id, hlc: [t, 0], pv: 1, base: {} } as unknown as ChangeLine;
+  const future: ChangeRow = { id: 'line-future-setting', at: t, ref: 'settings|future_key', r: await sealLine(stubCipher(), 'line-future-setting', 'r', line) };
+  const after = await habitLines(a, 'h-after');
+  await w.seg([future, ...after]);
+  await w.publish();
+  const r = await pulled(ctxOf(b, drive, new SyncNotes(), a.id));
+  assert.equal(r.status, 'in-step');
+  assert.deepEqual(r.notes, [], 'no stop, no waiting');
+  assert.ok(has(b, 'h-after'));
+  assert.ok(await b.db.settings.get('future_key'), 'stored');
+  assert.deepEqual(b.core.session!.model.settings, settingsBefore, 'not in the model; every known setting unchanged');
+  assert.deepEqual((await b.store.state())!.peers[NAME_A]?.applied, { seg: 1, relay: 0 });
 });

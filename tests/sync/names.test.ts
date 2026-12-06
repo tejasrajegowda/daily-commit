@@ -94,3 +94,15 @@ test('the join names are the same names, read by the same parser', () => {
   assert.equal(parseJoinFileName(`dc1.${TAG}.join.${JOIN}.ans`, '1'.repeat(20)), undefined);
   assert.equal(parseJoinFileName(`dc1.${TAG}.${NAME}.manifest`, TAG), undefined);
 });
+
+// Task 6.3: names a later release may put in the folder (an attachment lane's pieces and index, any new kind) are
+// none of this app's: parseName gives undefined, so no reader opens them and no delete path names them.
+const futureNames = (tag: string, nameId: string): string[] => [
+  `dc1.${tag}.${nameId}.att.${'e'.repeat(32)}.0001`,
+  `dc1.${tag}.${nameId}.att.${'e'.repeat(32)}`,
+  `dc1.${tag}.blobs`,
+];
+
+test('6.3: a later release\'s names (attachment pieces, a new kind) parse to nothing', () => {
+  for (const name of [...futureNames(TAG, NAME), ...futureNames(TAG, OTHER)]) assert.equal(parseName(name), undefined, name);
+});

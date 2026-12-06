@@ -33,6 +33,10 @@ import { driveErrorOf, type DriveFile } from './transport.ts';
 //    never become readable); a file not there, or under an S not held yet, is read again next time. Lines a newer app
 //    wrote stop that device only (`update-app`), keeping what came before; lines about a table with no rules here wait
 //    (0.3.0 ask A1), never pausing sync;
+//    the forward rule (Task 6.3): a file in a newer format (a header version above this app's) is never damage and is
+//    never passed over: a newer segment, relay or manifest stops that device in place, as a newer line does; a newer
+//    certificate or skey file says `update-app`; a newer removed list stops the pull before step 4 (a removal this
+//    app can't read must not let a removed device's lines in);
 // 7. on a full device, the other devices' vault files: newer copies of M adopted (adoptWraps), said once.
 // A lock aborts the run between steps: nothing new starts, and every finished step is already kept.
 
@@ -143,6 +147,7 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
         certs.push(r.cert);
         certBlobs.set(r.cert, r.blob);
       } else if (r.refused === 'key') notYet.push(f);
+      else if (r.refused === 'version') seen.updateApp = true;   // a newer app's certificate: never shown as catching up
     }
   };
   await readCerts(ofKind('cert'));
@@ -159,11 +164,13 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
 
   // 3. removed lists: VK-signed only, joined with the one kept here, which only grows
   const blobs: SignedBlob[] = [];
+  let newerRemoved = false;
   for (const f of ofKind('removed')) {
     const bytes = await read(f.id);
     if (bytes === undefined) continue;
     const r = await readRemovedFile(bytes, { tag, s: keys, vkPub: keys.vkPub });
     if (!('refused' in r)) blobs.push(r.blob);
+    else if (r.refused === 'version') newerRemoved = true;
   }
   const local = await store.removed();
   let removed: RemovedEntry[] = await unionRemoved(blobs, keys.vkPub, local);
@@ -181,6 +188,12 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     seen.off = true;
     return 'done';
   }
+  // a removed list a newer app wrote may name a removal this app can't read: nothing more is read or applied until the
+  // update, so no line of a device removed there is taken here meanwhile (what the readable lists say is kept above)
+  if (newerRemoved) {
+    seen.updateApp = true;
+    return 'done';
+  }
 
   // 4. a new S boxed to this device; and what every skey file says (who holds each version), which currentS needs
   const infos = new Set((await store.skeys()).map(i => `${i.sId}|${i.writer.nameId}`));
@@ -191,7 +204,10 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     if (bytes === undefined) continue;
     const r = await openSkey(bytes, { tag, nameIdFromFile: f.p.nameId!, sIdFromFile: sId, s: keys, certByName, removed, now: ctx.now() },
       { device: ctx.cert.device, nameId, keys: ctx.me });
-    if ('refused' in r) continue;   // 'time' and 'key' are read again next time
+    if ('refused' in r) {
+      if (r.refused === 'version') seen.updateApp = true;   // a newer app's skey file: read again after the update
+      continue;   // 'time' and 'key' are read again next time
+    }
     live();
     await store.keepSkeys([r.info]);
     infos.add(`${sId}|${f.p.nameId!}`);
@@ -248,6 +264,10 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
     }
     if (best === undefined) {
       if (refusals.length === 0) return;   // no manifest yet
+      if (refusals.includes('version')) {
+        seen.updateApp = true;   // a newer app's manifest: nothing of this device until the update, its place kept, no fault said
+        return;
+      }
       const rejoining = peer !== undefined && cert.serial > peer.serial && refusals.every(r => r === 'signature' || r === 'cert');
       // below the seen vector this device joined with: the folder hasn't caught up with what its approver had read
       const belowJoin = peer === undefined && floor !== undefined && refusals.every(r => r === 'rollback');
@@ -281,6 +301,12 @@ async function run(ctx: PullCtx, seen: Seen): Promise<RunEnd> {
         if ('refused' in rows) {
           if (rows.refused === 'key') {
             seen.behind = true;   // under an S this device doesn't hold yet
+            return;
+          }
+          if (rows.refused === 'version') {
+            // a newer app's file, as a newer app's line below: the cursor stays here and it is read again after the update,
+            // never passed over (passed, its lines would be missed for good)
+            seen.updateApp = true;
             return;
           }
           notes.refusedOnce({ device: m.device });

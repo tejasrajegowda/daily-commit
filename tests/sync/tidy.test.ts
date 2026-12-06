@@ -60,3 +60,14 @@ test('R5-3/R5-4: while anything is owed, no file of a removed device is deleted 
     assert.deepEqual(s.left(), ['gone cert', 'gone manifest', 'gone seg 1', 'me manifest', 'me seg 1'], JSON.stringify(owed));
   }
 });
+
+test('6.3: a later release\'s files (attachment pieces, a new kind), this device\'s or a removed device\'s, are never deleted by the tidy', async () => {
+  const s = setup(NOTHING_OWED);
+  const future = [ME, GONE].flatMap(n => [`dc1.${TAG}.${n}.att.${'e'.repeat(32)}.0001`, `dc1.${TAG}.${n}.att.${'e'.repeat(32)}`]).concat(`dc1.${TAG}.blobs`);
+  for (const name of future) s.drive.plant(name, new Uint8Array([7]));
+  assert.equal(await tidy(s.ctx), 'done');
+  const names = [...s.drive.files().values()].map(f => f.name);
+  for (const name of future) assert.ok(names.includes(name), name);
+  // the tidy itself still ran: a removed device's segment and this device's stale one are gone
+  assert.deepEqual(names.filter(n => parseName(n) !== undefined).map(n => parseName(n)!).map(p => `${p.nameId === ME ? 'me' : 'gone'} ${p.kind}`).sort(), ['gone cert', 'me manifest', 'me seg']);
+});

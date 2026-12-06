@@ -20,6 +20,12 @@ import { isFileNumber, isNameId, isSyncKeyId, isVaultTag, type FileKind } from '
 // least never names the writing system; the compressed bytes themselves may still differ between zlib
 // builds (Node's, Chromium's), so nothing may rely on two systems making the same file (R3-11): a digest
 // covers the exact bytes one writer made.
+//
+// The forward rule (Task 6.3): any change to a sealed kind's header, padding sizes or body keys bumps
+// `f`. A reader meeting a higher `f` refuses the file as 'version' before using any key, and the engine
+// stops that writer's files for an update and keeps its place (pull.ts): a newer file is never taken
+// for damage and never passed over. The one exception is the manifest's `x` part (manifest.ts), which
+// holds only what an older reader may safely ignore.
 
 export type SealedKind = Exclude<FileKind, 'vault' | 'join'>;
 

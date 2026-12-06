@@ -533,6 +533,34 @@ test('a removed device\'s lines survive a lost folder: a full device relays them
   assert.equal(e.sync.view().status, 'in-step');
 });
 
+test('6.3: a later release\'s files in the folder (attachment pieces, a new kind) survive a removal, the tidies after it and a lost-folder recovery', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await visit(b);
+  const tag = files(w, 'cert')[0]!.tag;
+  const aName = (await readSetup(a.db))!.nameId, bName = (await readSetup(b.db))!.nameId;
+  const future = [aName, bName].flatMap(n => [`dc1.${tag}.${n}.att.${'e'.repeat(32)}.0001`, `dc1.${tag}.${n}.att.${'e'.repeat(32)}`]).concat(`dc1.${tag}.blobs`);
+  for (const name of future) w.drive.plant(name, new Uint8Array([7]));
+  const left = () => [...w.drive.files().values()].map(f => f.name);
+  await open(a);
+  assert.equal((await a.sync.remove(await deviceId(b))).kind, 'Removed');
+  await close(a);
+  await visit(a);
+  assert.equal(files(w).filter(f => f.nameId === bName && f.kind !== 'cert' && f.kind !== undefined).length, 0, 'the removed device\'s own files went');
+  for (const name of future) assert.ok(left().includes(name), `after the removal: ${name}`);
+  // the folder lost, but for the later release's files: A puts its own files up again and touches nothing else
+  for (const [id, f] of w.drive.files()) if (parseName(f.name) !== undefined) await w.drive.remove(id);
+  await visit(a);
+  await visit(a);
+  assert.equal(files(w, 'manifest').filter(f => f.nameId === aName).length, 1, 'A recovered');
+  for (const name of future) assert.ok(left().includes(name), `after the recovery: ${name}`);
+  await open(a);
+  assert.equal(a.sync.view().status, 'in-step', 'a later release\'s files alone never make a status');
+  await close(a);
+});
+
 // ---- a restore on a synced device ----
 
 test('an in-app restore on a synced device: new ids, certified again by passphrase, and its lost lines come back', async () => {

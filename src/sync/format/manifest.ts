@@ -1,7 +1,10 @@
+import { sortedJson } from '../../vault/aad.ts';
+import { utf8Bytes } from '../../vault/encoding.ts';
 import type { Certificate } from '../keys/cert.ts';
 import { sealingVersion, type SyncKeys } from '../keys/syncKeys.ts';
+import { READS_LINE_VERSION, READS_PAYLOAD_VERSION } from '../merge/lineV2.ts';
 import { isFileNumber, isNameId, isVaultTag, vaultTag } from './names.ts';
-import { FileRefused, openFile, sealFile, type FileHeader, type FileRefusal } from './sealed.ts';
+import { FileRefused, FORMAT_V, openFile, sealFile, type FileHeader, type FileRefusal } from './sealed.ts';
 
 // A device's manifest: the index of its files in Drive (design §3.6, §4.1, §4.2). It lists every
 // segment and relay segment the device has published, each bound by the SHA-256 of its bytes, and
@@ -16,6 +19,12 @@ import { FileRefused, openFile, sealFile, type FileHeader, type FileRefusal } fr
 // id is uuid v7, whose first bits are when the install was made), and must be the certificate's.
 // A sequence below the one a reader already holds is a rollback (F20); a removed device's manifest
 // past its watermark is refused (§3.5).
+//
+// Room for later releases (Task 6.3): the body may carry one more part, `x`, a JSON object of at most
+// 16 KiB as sorted JSON, signed with the rest. This app always writes `x.reads` (the file format, line
+// and payload versions it reads, so a newer device can tell when every device reads a new format) and
+// otherwise never reads `x`. `x` holds only what an older reader may safely ignore; anything it must
+// understand bumps `f` (sealed.ts), and an older reader then stops this writer's files for an update.
 
 export interface ManifestEntry {
   readonly n: number;
@@ -58,6 +67,11 @@ export interface ManifestContext {
 
 const ENTRY_KEYS = ['digest', 'fileId', 'kind', 'lines', 'n'];
 const BODY_KEYS = ['device', 'entries', 'seen', 'serial'];
+/** The ignorable part's key, and the most bytes its sorted JSON may take. */
+const EXTRA = 'x';
+export const MAX_EXTRA_BYTES = 16 * 1024;
+/** What this app writes in `x`: the versions it reads, from the constants its readers check against, so they can't drift. */
+export const READS = Object.freeze({ f: FORMAT_V, line: READS_LINE_VERSION, payload: READS_PAYLOAD_VERSION });
 /** Drive file ids are URL-safe letters, digits, '-' and '_'. */
 const FILE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
@@ -77,9 +91,22 @@ function isEntry(v: unknown): v is ManifestEntry {
     && typeof v.digest === 'string' && DIGEST.test(v.digest) && isCount(v.lines) && v.lines >= 1;
 }
 
-/** Whether a value is exactly a manifest body: these fields, each of its kind, no file named twice. */
+/** Whether a value may be the ignorable part: a plain JSON object, at most MAX_EXTRA_BYTES as sorted JSON (UTF-8). */
+function isExtra(v: unknown): boolean {
+  return isObject(v) && utf8Bytes(sortedJson(v)).length <= MAX_EXTRA_BYTES;
+}
+
+/**
+ * Whether a value is exactly a manifest body: these fields, each of its kind, no file named twice; and `x`, if there,
+ * an object within its size, never read beyond that.
+ */
 function isBody(v: unknown): v is Omit<Manifest, 'seq'> {
-  if (!isObject(v) || !exactKeys(v, BODY_KEYS)) return false;
+  if (!isObject(v)) return false;
+  if (Object.hasOwn(v, EXTRA)) {
+    const { [EXTRA]: extra, ...rest } = v;
+    return isExtra(extra) && isBody(rest);
+  }
+  if (!exactKeys(v, BODY_KEYS)) return false;
   if (typeof v.device !== 'string' || v.device === '' || v.device.length > MAX_DEVICE_ID) return false;
   if (!Number.isSafeInteger(v.serial) || (v.serial as number) < 1) return false;
   if (!Array.isArray(v.entries) || !v.entries.every(isEntry)) return false;
@@ -100,7 +127,7 @@ const byKindThenN = (a: ManifestEntry, b: ManifestEntry): number => (a.kind === 
  */
 export async function writeManifest(m: Manifest, nameId: string, tag: string, s: SyncKeys, sign: CryptoKey): Promise<Uint8Array> {
   if (!isNameId(nameId) || !isVaultTag(tag) || !isCount(m.seq)) throw new TypeError('a manifest needs a name id, a vault tag and a sequence');
-  const body = { device: m.device, serial: m.serial, entries: [...m.entries].sort(byKindThenN), seen: m.seen };
+  const body = { device: m.device, serial: m.serial, entries: [...m.entries].sort(byKindThenN), seen: m.seen, [EXTRA]: { reads: READS } };
   if (!isBody(body)) throw new TypeError('not a manifest');
   const { id, key } = sealingVersion(s);
   const header: FileHeader = { f: 1, kind: 'manifest', tag, name: nameId, seq: m.seq, s: id };

@@ -143,6 +143,15 @@ test('another vault\'s files in the folder are none of this one\'s: ignored, lef
   await readBack(d);
 });
 
+test('6.3: a later release\'s files of this vault alone (attachment pieces, a new kind) don\'t say "join instead": turn-on goes on and leaves them', async () => {
+  const d = await device();
+  const future = [`dc1.${TAG}.${'ab'.repeat(16)}.att.${'e'.repeat(32)}.0001`, `dc1.${TAG}.${'ab'.repeat(16)}.att.${'e'.repeat(32)}`, `dc1.${TAG}.blobs`];
+  const ids = future.map(name => d.drive.plant(name, new Uint8Array([7])));
+  assert.equal(on(await turnOn(d.deps, pass)).status, 'in-step');
+  for (const [i, id] of ids.entries()) assert.equal(d.drive.files().get(id)?.name, future[i]);
+  await readBack(d);
+});
+
 test('Google\'s screen backed out of: sync stays off and nothing is made, in Drive or here', async () => {
   const d = await device();
   // the plugin answers a cancel (resultCode not OK) as `auth` (DriveSync.java)

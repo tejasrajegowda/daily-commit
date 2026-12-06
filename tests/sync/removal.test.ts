@@ -583,3 +583,12 @@ test('two full devices each remove a device while apart: the union holds both, a
     assert.ok('info' in got && got.key === undefined);
   }
 });
+
+test('6.3: a removal never names a later release\'s files of the removed device (attachment pieces, a new kind) among its deletes', async () => {
+  const v = await realVault();
+  const a = await member(v, 'device-canary-a', nameOf(0xa)), r = await member(v, 'device-canary-r', nameOf(0xd));
+  const future = [`dc1.${v.tag}.${r.cert.nameId}.att.${'e'.repeat(32)}.0001`, `dc1.${v.tag}.${r.cert.nameId}.att.${'e'.repeat(32)}`, `dc1.${v.tag}.blobs`];
+  const seg = fileName({ tag: v.tag, kind: 'seg', nameId: r.cert.nameId, n: 1 });
+  const plan = planned(await planRemoval(r.cert.device, stateOf(v, a, [a.cert, r.cert], { folder: [...future, seg] })));
+  assert.deepEqual(plan.deletes, [seg], 'its own files go; nothing it can\'t name');
+});
