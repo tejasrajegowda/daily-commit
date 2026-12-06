@@ -392,6 +392,48 @@ test('a line from a newer app stops the batch there: what came before is kept, n
   assert.deepEqual(r3.kind === 'Saved' && r3.value, { kind: 'stopped', stop: { kind: 'newer-line', line: 'line-v3-test' }, stored: 0, skipped: 0, refused: 0 });
 });
 
+/** A usage event as another device's app writes it (record/changes.ts eventRows): sealed under `r`, a random id, no plain time or ref. */
+async function eventRow(device: string, at: number, event: object): Promise<ChangeRow> {
+  const id = crypto.randomUUID();
+  const line: ChangeLine = { v: 2, kind: 'event', changed_at: at, device, hlc: [at, 0], pv: 1, event };
+  return { id, r: await sealLine(stubCipher(), id, 'r', line) };
+}
+
+test('6.4: an event of a type this app doesn\'t know, and a known event carrying a field it doesn\'t know, are kept as they are and never stop the batch', async () => {
+  const a = await openedRecord(), b = await openedRecord();
+  const lines = await aWorks(a);
+  const at = a.clock.now() + 1;
+  // a later release's events: a new type, and a known type with a field added (a reminder event naming its row)
+  const unknownType = { type: 'timer-started', length: 25 };
+  const extraField = { type: 'reminder-shown', due: at, in_tray: true, ref: 'reminders|r-later' };
+  const e1 = await eventRow(idOf(a), at, unknownType);
+  const e2 = await eventRow(idOf(a), at + 1, extraField);
+  const k = Math.floor(lines.length / 2);
+  const batch = [e1, ...lines.slice(0, k), e2, ...lines.slice(k)];
+  const before = await lastSeq(b.core);
+  const out = await applied(b.core, batch, trusting(idOf(a)));
+  assert.deepEqual(out, { kind: 'applied', stored: batch.length, skipped: 0, refused: 0 }, 'no stop, nothing refused');
+  assert.deepEqual((await linesAfter(b.core, before)).map(r => r.id), batch.map(r => r.id), 'every line stored, in order');
+  // kept whole, the unknown parts included, so a later app (and every relay) reads them as they were written
+  for (const [row, event] of [[e1, unknownType], [e2, extraField]] as const) {
+    const stored = await b.core.db.changes.get(row.id);
+    assert.ok(stored, 'stored');
+    const { seq: _seq, ...plain } = stored;
+    assert.deepEqual(plain, row, 'stored as it came: no plain time or ref added');
+    assert.deepEqual((await openLine(b.core.session!.cipher, stored)).event, event);
+  }
+  // the lines on either side apply as if the events weren't there
+  assert.equal(b.core.session!.model.habits.get('h-walk')?.name, 'CANARY-TEST walk');
+  assert.equal(b.core.session!.model.observations.get('h-walk|2026-01-05')?.value, 'did');
+  // and the next unlock, which reads the log with them in it, opens the same record
+  const model = structuredClone({ habits: [...b.core.session!.model.habits], observations: [...b.core.session!.model.observations] });
+  await b.core.lock();
+  await openSession(b.core, guarded(stubCipher()), guardedBackup(stubBackup()));
+  assert.deepEqual({ habits: [...b.core.session!.model.habits], observations: [...b.core.session!.model.observations] }, model);
+  // received again: skipped, not stored twice
+  assert.deepEqual(await applied(b.core, [e1, e2], trusting(idOf(a))), { kind: 'applied', stored: 0, skipped: 2, refused: 0 });
+});
+
 test('received lines never move this device\'s own clock, "today", or whether it changed; the order clock follows them, capped (F7)', async () => {
   const a = await openedRecord('2026-01-15T09:00:00Z');                 // a device ten days ahead
   const b = await openedRecord();

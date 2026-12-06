@@ -768,6 +768,34 @@ test('6.3: a removed list in a newer format says update the app and stops the pu
   assert.equal((await b.store.state())!.peers[NAME_A], undefined);
 });
 
+test('6.4: an event of a type this app doesn\'t know, and a known event with a field it doesn\'t know, between two habit lines: kept, sync goes on, nothing said', async () => {
+  const drive = new FakeDrive();
+  const a = await dev(NAME_A), b = await dev(NAME_B);
+  await plantCert(drive, a.cert);
+  const w = new Writer(drive, a);
+  const one = await habitLines(a, 'h-one');
+  a.clock.advance(60_000);
+  const t = a.clock.now();
+  const event = async (id: string, at: number, body: object): Promise<ChangeRow> => {
+    const line = { v: 2, kind: 'event', changed_at: at, device: a.id, hlc: [at, 0], pv: 1, event: body } as ChangeLine;
+    return { id, r: await sealLine(stubCipher(), id, 'r', line) };
+  };
+  const later = await event('0b7c6f3e-9d41-4f2a-8c55-2e1d0a9b6c01', t, { type: 'timer-started', length: 25 });
+  const withRef = await event('5e2a1c9d-7b34-4e86-a0f1-3c8d2b6e9a02', t + 1, { type: 'reminder-shown', due: t, ref: 'reminders|r-later' });
+  const two = await habitLines(a, 'h-two');
+  await w.seg([...one, later, withRef, ...two]);
+  await w.publish();
+  const notes = new SyncNotes();
+  const ctx = ctxOf(b, drive, notes, a.id);
+  const r = await pulled(ctx);
+  assert.equal(r.status, 'in-step', 'never a pause, never "update the app"');
+  assert.deepEqual(r.notes, [], 'nothing waits, nothing refused');
+  assert.ok(has(b, 'h-one') && has(b, 'h-two'));
+  assert.ok(await b.db.changes.get(later.id) && await b.db.changes.get(withRef.id), 'both events stored');
+  assert.deepEqual((await b.store.state())!.peers[NAME_A]?.applied, { seg: 1, relay: 0 }, 'the cursor is past the whole segment');
+  assert.equal((await pulled(ctx)).status, 'in-step');
+});
+
 test('6.3: a line about a setting this app doesn\'t know is kept, never stops or waits, and leaves every known setting as it was', async () => {
   const drive = new FakeDrive();
   const a = await dev(NAME_A), b = await dev(NAME_B);
