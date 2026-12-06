@@ -4,7 +4,7 @@ import { INSPECTED_NOTICE } from './syncWords.ts';
 import { tick } from '../sync/merge/hlc.ts';
 import { Approver, cleanupJoins, type ApproverState, type JoinChannel, type MasterDoor, type Replaces } from '../sync/keys/joinFlow.ts';
 import { approverVault, driveChannel, type FinishJoinDeps } from '../sync/engine/joinOverDrive.ts';
-import { rekeyAfterLoss, removeDevice, type RemoveResult } from '../sync/engine/removeDevice.ts';
+import { behindHere, rekeyAfterLoss, removeDevice, type RemoveAsk, type RemoveResult } from '../sync/engine/removeDevice.ts';
 import { vaultRows } from '../record/ops/vault.ts';
 import { currentCerts, verifyCert, type Certificate } from '../sync/keys/cert.ts';
 import { openDeviceKeys } from '../sync/keys/deviceKeys.ts';
@@ -115,6 +115,8 @@ export interface DeviceListed {
   readonly serial: number;
   readonly me: boolean;
   readonly removed: boolean;
+  /** C-1: a manifest of it was read here whose files were not all applied: removing it leaves its last changes out */
+  readonly behind: boolean;
 }
 
 /** How confirming a new sync key into a words-off device's copy ended (R5-6). */
@@ -166,8 +168,11 @@ export interface AppSync {
    * or the passphrase asked again).
    */
   approval(door: MasterDoor): Promise<Approver | undefined>;
-  /** Removes another device (design §3.5); this device must be a full one with sync on and unlocked. */
-  remove(target: string): Promise<RemoveResult | { readonly kind: 'Off' }>;
+  /**
+   * Removes another device (design §3.5); this device must be a full one with sync on and unlocked. It pulls first
+   * (C-1); `Behind` (nothing changed) until the screen has said that device's last changes never reached here.
+   */
+  remove(target: string, ask?: RemoveAsk): Promise<RemoveResult | { readonly kind: 'Off' }>;
   /**
    * Runs `job` with the way to Drive as one job between runs (never beside a run), authorized without a screen and
    * closed by the next lock: 'Off' while sync isn't on here or the record is locked, a Drive failure as its kind.
@@ -509,15 +514,22 @@ export function appSync(deps: AppSyncDeps): AppSync {
       if ((await gated.drive.authorize(false)) !== 'ready') return undefined;
       return new Approver({ channel: driveChannel(gated.drive), clock: core.now, random: deps.random, nameId: state.nameId, vault: await approverVault(gated, row), openMaster: door });
     },
-    async remove(target) {
+    async remove(target, ask = {}) {
       const keys = held;
       if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return { kind: 'Off' };
       const m = keys.sync;
       // between runs (no run seals under the old S once S′ is kept, no two pushes overlap), stopped by a lock (R5-2)
-      const r = await handle.exclusive(async (signal): Promise<RemoveResult | { readonly kind: 'Off' }> => {
+      const r = await handle.exclusive(async (signal, pullFirst): Promise<RemoveResult | { readonly kind: 'Off' }> => {
+        // C-1: a pull first, so what that device published is taken as far as this app can read it, and "behind" means a
+        // file this app truly can't read; C-2: one that meets a removed list this app can't read refuses, for an update
+        const first = await pullFirst();
+        if (first === 'off') return { kind: 'Off' };
+        // the context after the pull: a new S it kept is the one the removal knows
         const ctx = await context();
         const setup = await syncStore(core).setup();
         if (ctx === undefined || setup === undefined || signal.aborted) return { kind: 'Off' };
+        if (first === 'send-nothing') return { kind: 'Refused', reason: 'update-app' };
+        if (first !== 'done') return { kind: 'Unfinished', reason: first, keys: ctx.keys };   // nothing kept: as if never asked
         const gated = { ...ctx, drive: lockGated(ctx.drive, signal), signal };
         const auth = await gated.drive.authorize(false);
         if (auth !== 'ready') return { kind: 'Unfinished', reason: auth, keys: ctx.keys };
@@ -526,7 +538,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
           lines: devices => originLines(core, devices),
           keep: rows => keepRemoval(core, rows),
           clock: () => tick(core.session?.hlc, core.now()),
-        }, target);
+        }, target, ask);
       });
       changed();
       return r;
@@ -611,10 +623,12 @@ export function appSync(deps: AppSyncDeps): AppSync {
           if (!('refused' in c)) certs.push(c);
         }
         const removed = await ctx.store.removed();
+        const state = await ctx.store.state();
         return [...currentCerts(certs).values()]
           .map((c): DeviceListed => ({
             device: c.device, nameId: c.nameId, wordsOn: c.wordsOn, serial: c.serial, me: c.device === ctx.cert.device,
             removed: isRemoved(removed, { device: c.device, nameId: c.nameId }),
+            behind: c.device !== ctx.cert.device && state !== undefined && behindHere(state, c.nameId),
           }))
           .sort((x, y) => Number(y.me) - Number(x.me) || (x.nameId < y.nameId ? -1 : x.nameId > y.nameId ? 1 : 0));
       });

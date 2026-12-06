@@ -477,6 +477,54 @@ test('R6-1: a pull that met a removed list this app can\'t read sends nothing: n
   assert.deepEqual(sent, []);
 });
 
+test('C-1 (R6-2): an exclusive job\'s pull first is the session\'s own pull, taken as a run takes it: notes shown, a removed list this app can\'t read stops the session\'s sending, a device found removed ends it', async () => {
+  let next: PullResult = done;
+  const { t, ran, handle } = stubbed({ pull: async () => next });
+  await handle.onUnlock();
+  await handle.settled();
+  ran.splice(0);
+  const first = () => handle.exclusive(async (_signal, pullFirst) => pullFirst());
+
+  next = { ...done, notes: [{ kind: 'passphrase-changed' }] };
+  assert.equal(await first(), 'done');
+  assert.deepEqual(ran, ['pull@0'], 'one pull, and nothing sent by it');
+  assert.deepEqual(handle.status().notes, [{ kind: 'passphrase-changed' }], 'what it said is shown');
+
+  next = { ...done, end: 'offline', status: 'offline' };
+  assert.equal(await first(), 'offline', 'a pull Drive stopped answers how it ended');
+  assert.equal(handle.status().status, 'offline');
+
+  next = { ...done, status: 'update-app', sendNothing: true };
+  assert.equal(await first(), 'send-nothing');
+  assert.equal(handle.status().status, 'update-app');
+  ran.splice(0);
+  handle.onWrite();
+  t.advance(QUIET_MS);
+  await handle.settled();
+  assert.deepEqual(ran, [], 'the session sends nothing more, as after a run\'s pull');
+  assert.equal(await first(), 'send-nothing', 'asked again in that session: so, without pulling');
+  assert.deepEqual(ran, []);
+  await handle.onLock(Promise.resolve());
+  assert.equal(await first(), 'stopped', 'after the lock: nothing pulled');
+  assert.deepEqual(ran, []);
+});
+
+test('C-1: a pull first that finds this device removed ends the session; with sync off there is none to pull', async () => {
+  const { ran, handle } = stubbed({ pull: async () => ({ ...done, status: 'off', notes: [{ kind: 'removed-here' }] }) });
+  await handle.onUnlock();
+  await handle.settled();
+  assert.equal(await handle.exclusive(async (_signal, pullFirst) => pullFirst()), 'off');
+  assert.equal(handle.status().status, 'off');
+  assert.equal(handle.holding(), true);
+  assert.equal(await handle.exclusive(async (_signal, pullFirst) => pullFirst()), 'off', 'nothing more is pulled in that session');
+  assert.deepEqual(ran.filter(r => r.startsWith('push')), []);
+
+  const off = stubbed({ begin: async () => undefined });
+  await off.handle.onUnlock();
+  assert.equal(await off.handle.exclusive(async (_signal, pullFirst) => pullFirst()), 'off');
+  assert.deepEqual(off.ran, []);
+});
+
 /** Whether `p` settles within `ms` of real time. */
 const settlesWithin = (p: Promise<unknown>, ms: number): Promise<boolean> =>
   Promise.race([p.then(() => true, () => true), new Promise<boolean>(r => setTimeout(() => r(false), ms))]);

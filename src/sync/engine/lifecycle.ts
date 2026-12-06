@@ -19,7 +19,9 @@ import { lockGated } from './transport.ts';
 //   no publish, push or tidy, now, after writes, after a network move or at lock (R6-1). The status says update the
 //   app; the next unlock's pull looks again.
 // - Work that changes what runs seal under or upload (turning sync on, removing a device) is queued as an exclusive job
-//   between runs, with a signal a lock aborts at once (R5-2).
+//   between runs, with a signal a lock aborts at once (R5-2). A job may pull first (a removal does, R6 ruling C-1): the
+//   session's own pull, taken as a run's is (its notes shown, a device found removed ends the session, a removed list
+//   this app can't read stops its sending), and nothing sent by it.
 // - D-52a: while unlocked with sync on, the phone's network changes are heard; a move to a new network (or the same one
 //   joined again) runs sync again by itself, a pull then a push, once the network has settled. The first network heard
 //   is the one the phone is on (the unlock's run covers it). Nothing is heard while locked: the watch starts with the
@@ -87,6 +89,13 @@ export interface LifecycleDeps {
 }
 
 /** What sync shows: one calm status, and the notes said this unlock (none with a count). */
+/**
+ * How an exclusive job's pull first ended (C-1): read through; 'off' when no session syncs (sync off, locked before it
+ * opened, this device found removed); 'send-nothing' when a removed list this app can't read stops this session's
+ * sending (R6-1); otherwise how it stopped.
+ */
+export type PulledFirst = 'done' | 'off' | 'send-nothing' | Exclude<RunEnd, 'done'>;
+
 export interface SyncView {
   readonly status: SyncStatus;
   readonly notes: readonly SyncNote[];
@@ -106,9 +115,10 @@ export interface SyncHandle {
   settled(): Promise<void>;
   /**
    * Runs `job` alone, between runs: after the run under way, and before any run asked for after it. Its signal is
-   * aborted by the next lock, at once (and is aborted already when the record locked since the last unlock).
+   * aborted by the next lock, at once (and is aborted already when the record locked since the last unlock). The job
+   * may call `pullFirst` for the session's own pull, taken as a run's pull is and closed by the same lock.
    */
-  exclusive<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T>;
+  exclusive<T>(job: (signal: AbortSignal, pullFirst: () => Promise<PulledFirst>) => Promise<T>): Promise<T>;
 }
 
 const realTimers: Timers = { set: (fn, ms) => setTimeout(fn, ms), clear: h => clearTimeout(h as ReturnType<typeof setTimeout>) };
@@ -201,15 +211,78 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
   const ctxOf = (s: Session): PullCtx => ({ ...s.ctx, drive: lockGated(s.ctx.drive, s.controller.signal), notes: s.notes, signal: s.controller.signal });
 
   /** Google's token for this session, once: a failure is the status, and the next run asks again. */
-  async function authorized(s: Session): Promise<'ready' | RunEnd> {
+  async function authorized(s: Session, signal: AbortSignal = s.controller.signal): Promise<'ready' | RunEnd> {
     if (s.authorized) return 'ready';
-    const answer = await lockGated(s.ctx.drive, s.controller.signal).authorize(false);
+    const answer = await lockGated(s.ctx.drive, signal).authorize(false);
     if (answer === 'ready') {
       s.authorized = true;
       return 'ready';
     }
-    if (!s.controller.signal.aborted) show({ status: statusOf(answer) });
+    if (!signal.aborted) show({ status: statusOf(answer) });
     return answer;
+  }
+
+  /**
+   * What a pull's answer means for session `s`, the same after a run's pull and a job's pull first: a device found
+   * removed ends the session (R5-5); a removed list this app can't read stops its sending (R6-1). True when either did.
+   */
+  function stoppedBy(s: Session, r: PullResult): boolean {
+    if (r.status === 'off') {
+      // removed on another device (or sync turned off here): the session ends, nothing more reaches Drive
+      s.off = true;
+      stopTimer();
+      stopWatching(s);
+      show({ status: 'off', notes: [...view.notes, ...r.notes] });
+      return true;
+    }
+    if (r.sendNothing === true) {
+      // a removal this app can't read may name a device that holds the S this one seals under, or this device itself:
+      // nothing of it goes up until the update (R6-1); what it holds stays here and goes up after
+      s.sendNothing = true;
+      stopTimer();
+      stopWatching(s);
+      show({ status: 'update-app', notes: [...view.notes, ...r.notes] });
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * An exclusive job's pull first (C-1): the session's own pull with its notes, closed by the job's signal and the
+   * session's, both of which a lock aborts. Nothing is published, pushed or tidied by it.
+   */
+  async function pullFirst(job: AbortSignal): Promise<PulledFirst> {
+    await opening;   // an unlock still working out what it syncs with
+    const s = session;
+    if (job.aborted) return 'stopped';
+    if (s === undefined || s.off) return 'off';
+    if (s.sendNothing) return 'send-nothing';
+    const gate = new AbortController();
+    const close = (): void => gate.abort();
+    job.addEventListener('abort', close);
+    s.controller.signal.addEventListener('abort', close);
+    if (s.controller.signal.aborted) gate.abort();
+    const signal = gate.signal;
+    try {
+      const auth = await authorized(s, signal);
+      if (signal.aborted) return 'stopped';
+      if (auth !== 'ready') return auth === 'done' ? 'stopped' : auth;
+      const r = await pull({ ...s.ctx, drive: lockGated(s.ctx.drive, signal), notes: s.notes, signal });
+      if (signal.aborted) return 'stopped';
+      if (stoppedBy(s, r)) return s.off ? 'off' : 'send-nothing';
+      s.pulled = r.end === 'done';
+      show({ notes: [...view.notes, ...r.notes] });
+      // a pull alone is never "in step" (this device's own lines may wait for a push); anything else it says stands
+      if (r.end !== 'done' || r.status !== 'in-step') show({ status: r.status });
+      settle(s, r.end);
+      return r.end;
+    } catch (e) {
+      if (signal.aborted) return 'stopped';
+      throw e;
+    } finally {
+      job.removeEventListener('abort', close);
+      s.controller.signal.removeEventListener('abort', close);
+    }
   }
 
   /**
@@ -257,22 +330,8 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       if (withPull || (!s.pulled && !atLock)) {
         const r = await pull(ctxOf(s));
         if (signal.aborted) return;
-        if (r.status === 'off') {
-          // removed on another device (or sync turned off here): the session ends, nothing more reaches Drive
-          s.off = true;
-          stopTimer();
-          stopWatching(s);
-          show({ status: 'off', notes: [...view.notes, ...r.notes] });
-          return;
-        }
-        if (r.sendNothing === true) {
-          // a removal this app can't read may name a device that holds the S this one seals under, or this device itself:
-          // nothing of it goes up until the update (R6-1); what it holds stays here and goes up after
-          s.sendNothing = true;
-          stopTimer();
-          stopWatching(s);
-          end = r.end;
-          show({ status: 'update-app', notes: [...view.notes, ...r.notes] });
+        if (stoppedBy(s, r)) {
+          if (!s.off) end = r.end;
           return;
         }
         await refresh();
@@ -429,14 +488,14 @@ export function startSync(deps: LifecycleDeps): SyncHandle {
       s.controller.abort();
     },
 
-    exclusive<T>(job: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    exclusive<T>(job: (signal: AbortSignal, pullFirst: () => Promise<PulledFirst>) => Promise<T>): Promise<T> {
       const controller = new AbortController();
       if (locked) controller.abort();
       jobs.add(controller);
       return new Promise<T>((resolve, reject) => {
         void enqueue(async () => {
           try {
-            resolve(await job(controller.signal));
+            resolve(await job(controller.signal, () => pullFirst(controller.signal)));
           } catch (e) {
             reject(e);
           } finally {

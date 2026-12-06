@@ -73,11 +73,24 @@ export const LOST_DEVICE_STEPS: readonly string[] = [
 ];
 
 /**
- * D-53: what the remove screen says before its confirm, for the device it would remove: the words for every device, then
- * those for its kind (its certificate's words on or off).
+ * C-1 (R6 ruling, 7 Dec 2026): added when the device to remove is behind here: a manifest of it was read here whose
+ * files were not all applied (a file gone, a newer format, an S not held), so the removal's watermark is the sequence
+ * applied whole and the lines past it are left out (design §3.5).
  */
-export function removeWords(wordsOn: boolean): readonly string[] {
-  return [REMOVE_EXPLAIN, wordsOn ? REMOVE_FULL_EXPLAIN : REMOVE_WORDS_OFF_EXPLAIN];
+export const REMOVE_BEHIND_WORDS = "Some of this device's last changes never reached here, so they won't be kept.";
+
+/**
+ * C-2 (R6 ruling, 7 Dec 2026): a removal refused because the folder holds a removed list in a newer format: this app
+ * can't read every removal there, so it can't sign a whole list or know who must not get the new sync key.
+ */
+export const REMOVE_UPDATE_APP_WORDS = 'Update the app on this device before removing another one.';
+
+/**
+ * D-53: what the remove screen says before its confirm, for the device it would remove: the words for every device, then
+ * those for its kind (its certificate's words on or off), then (C-1) that its last changes never reached here, when so.
+ */
+export function removeWords(wordsOn: boolean, behind = false): readonly string[] {
+  return [REMOVE_EXPLAIN, wordsOn ? REMOVE_FULL_EXPLAIN : REMOVE_WORDS_OFF_EXPLAIN, ...(behind ? [REMOVE_BEHIND_WORDS] : [])];
 }
 
 /** R5-6: a device without the words confirms a new sync key into its own unlock (the tests panel's words until the screens). */
@@ -86,14 +99,21 @@ export const CONFIRM_KEY_WORDS = 'Confirm this device with its own unlock, so it
 /** K2 part 3: asked before approving a re-join of a device that was active lately. */
 export const SURE_LOST_WORDS = 'This device was active in the last 7 days. Is it really lost?';
 
-/** What the remove screen says once it is done. */
-export const REMOVE_RESULT_WORDS: Readonly<Record<RemoveResult['kind'] | 'Off', string>> = {
+/** What the remove screen says once it is done (a `Behind` answer asks again instead, with REMOVE_BEHIND_WORDS). */
+export const REMOVE_RESULT_WORDS: Readonly<Record<Exclude<RemoveResult['kind'], 'Behind'> | 'Off', string>> = {
   Removed: 'Removed. It no longer syncs with your devices.',
   Unfinished: 'Removed here. The rest finishes the next time this device syncs.',
   Refused: 'That device can\'t be removed from here.',
   NotKept: 'Nothing changed. Try again.',
   Off: 'Sync is not on here.',
 };
+
+/** The words for how a removal ended: a refusal for an update says so (C-2); a device behind here, the line C-1 adds. */
+export function removeResultWords(r: RemoveResult | { readonly kind: 'Off' }): string {
+  if (r.kind === 'Behind') return REMOVE_BEHIND_WORDS;
+  if (r.kind === 'Refused' && r.reason === 'update-app') return REMOVE_UPDATE_APP_WORDS;
+  return REMOVE_RESULT_WORDS[r.kind];
+}
 
 /** A device that has just joined, before its first pull has brought the record: said once, calmly. */
 export const FIRST_PULL_WORDS = {

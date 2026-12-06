@@ -3,7 +3,7 @@ import type { Result } from '../../record/results.ts';
 import type { Random } from '../../vault/random.ts';
 import { readCertFile } from '../format/certFile.ts';
 import { fileName, parseName } from '../format/names.ts';
-import { isRemoved, type OriginLine } from '../format/removed.ts';
+import { isRemoved, readRemovedFile, type OriginLine } from '../format/removed.ts';
 import type { Hlc } from '../merge/hlc.ts';
 import type { Certificate, SignedBlob } from '../keys/cert.ts';
 import { planRekey, planRemoval, type RemovalRefusal } from '../keys/removal.ts';
@@ -30,6 +30,11 @@ import { driveErrorOf, type DriveError } from './transport.ts';
 // the account): the removed device is cut off by the list and by S′, never by Google.
 // Said plainly (R3-1): a words-off device removed reads nothing new; a full device keeps M and can always come back
 // by passphrase as a new device. The screen says so.
+// The R6 ruling (7 Dec 2026): the app pulls once first (app/sync.ts, through the lifecycle), so what the device to
+// remove published is taken as far as this app can read it (C-1). Its watermark is the sequence applied whole here
+// (`through`), never one only seen; when the two differ its last lines are left out, and the screen must have said so
+// first (`Behind` until it has). A removed list in the folder this app can't read (a newer format) refuses the removal
+// for an update (C-2): a list signed here would leave its removals out, and S′ could be boxed to a device removed there.
 
 /** Whether the run was stopped (the app locked); read each time, never narrowed. */
 const stopped = (ctx: { readonly signal?: AbortSignal | undefined }): boolean => ctx.signal?.aborted === true;
@@ -47,10 +52,15 @@ export interface RemoveCtx extends OwnCtx {
   readonly random?: Random;
 }
 
+/** Why a removal is refused: planRemoval's reasons, and a removed list this app can't read in the folder (C-2). */
+export type RemoveRefusal = RemovalRefusal | 'update-app';
+
 export type RemoveResult =
   /** done: `keys` = the keys to seal under from now on (S′) */
   | { readonly kind: 'Removed'; readonly keys: SyncKeys }
-  | { readonly kind: 'Refused'; readonly reason: RemovalRefusal }
+  | { readonly kind: 'Refused'; readonly reason: RemoveRefusal }
+  /** C-1: its last changes never reached here and the screen hasn't said so yet: nothing changed; asked again with the line */
+  | { readonly kind: 'Behind' }
   /** the record didn't keep it (locked, changed meanwhile): nothing went to Drive */
   | { readonly kind: 'NotKept'; readonly result: Exclude<Result<void>, { kind: 'Saved' }> }
   /** kept here, but Drive stopped it part-way: `keys` as for Removed */
@@ -116,12 +126,38 @@ export function acceptedThrough(state: Pick<SyncState, 'peers'>): Record<string,
   return Object.fromEntries(Object.entries(state.peers).map(([n, p]) => [n, p.through ?? 0]));
 }
 
+/**
+ * C-1: whether a manifest of `nameId` was read here whose files were not all applied (a file gone, a newer format, an S
+ * not held): its lines past the sequence applied whole never reached here, and a removal now leaves them out.
+ */
+export function behindHere(state: Pick<SyncState, 'peers'>, nameId: string): boolean {
+  const p = state.peers[nameId];
+  return p !== undefined && (p.through ?? 0) < p.seq;
+}
+
+/** What a removal is told by the screen that asked for it. */
+export interface RemoveAsk {
+  /** the screen said that this device's last changes never reached here (REMOVE_BEHIND_WORDS): it may go on (C-1) */
+  readonly behindShown?: boolean;
+}
+
 /** Removes the device `target` (its device id), as planned by planRemoval. Throws only for a fault that is no Drive answer. */
-export async function removeDevice(ctx: RemoveCtx, target: string): Promise<RemoveResult> {
+export async function removeDevice(ctx: RemoveCtx, target: string, ask: RemoveAsk = {}): Promise<RemoveResult> {
   const state = await ctx.store.state();
   if (state === undefined) throw new Error('sync is not on here');
   const { tag } = state;
   const listed = await ctx.drive.list();
+
+  // C-2: every removed list in the folder is read before anything is kept; one in a newer format may name removals this
+  // app can't read, so the list signed here would leave them out and S′ could be boxed to a device removed there
+  for (const f of listed) {
+    const p = parseName(f.name);
+    if (p?.kind !== 'removed' || p.tag !== tag) continue;
+    const bytes = await ctx.drive.read(f.id);
+    if (bytes === undefined) continue;
+    const r = await readRemovedFile(bytes, { tag, s: ctx.keys, vkPub: ctx.keys.vkPub });
+    if ('refused' in r && r.refused === 'version') return { kind: 'Refused', reason: 'update-app' };
+  }
 
   // every certificate of this vault in the folder, each checked against VK, with the blob as signed
   const certs: { readonly cert: Certificate; readonly blob: SignedBlob }[] = [];
@@ -143,6 +179,8 @@ export async function removeDevice(ctx: RemoveCtx, target: string): Promise<Remo
     folder: listed.map(f => f.name), clock: ctx.clock(), now: ctx.now(), ...(ctx.random !== undefined ? { random: ctx.random } : {}),
   });
   if ('refused' in plan) return { kind: 'Refused', reason: plan.refused };
+  // C-1: lines past the watermark never reached here: removed only once the screen has said so
+  if (behindHere(state, plan.entry.nameId) && ask.behindShown !== true) return { kind: 'Behind' };
 
   // 1. kept here first, in one write, with everything it owes Drive (R5-3): every removed device's lines as relays, and
   // the removed list's file and S′'s skey file under ids made now. A removal cut off anywhere after this is finished by

@@ -1,7 +1,7 @@
 import { CheckTag } from '../ui/CheckTag.tsx';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  CONFIRM_KEY_WORDS, LOST_DEVICE_STEPS, noteWords, passphraseDoor, REMOVE_RESULT_WORDS, removeWords, STATUS_WORDS, SURE_LOST_WORDS, useApp,
+  CONFIRM_KEY_WORDS, LOST_DEVICE_STEPS, noteWords, passphraseDoor, removeResultWords, removeWords, STATUS_WORDS, SURE_LOST_WORDS, useApp,
   type ApprovalHandle, type AppSync, type DeviceListed, type SyncView,
 } from '../app/context.ts';
 import { countDriveFiles, deleteDriveFiles, forceDeleteLine, modelDigests, sweepWithTestClock } from './syncTestsActions.ts';
@@ -237,8 +237,13 @@ function Devices({ sync, canRemove }: { readonly sync: AppSync; readonly canRemo
     setBusy(true);
     setSaid(undefined);
     try {
-      const r = await sync.remove(d.device);
-      setSaid({ words: REMOVE_RESULT_WORDS[r.kind], mark: `removed:${r.kind}` });
+      const r = await sync.remove(d.device, { behindShown: d.behind });
+      if (r.kind === 'Behind') {
+        // C-1: its last changes never reached here and the ask didn't say so yet: asked again, with the line
+        setAsking({ ...d, behind: true });
+        return;
+      }
+      setSaid({ words: removeResultWords(r), mark: `removed:${r.kind === 'Refused' ? `Refused:${r.reason}` : r.kind}` });
       setAsking(undefined);
       await show();
     } finally {
@@ -260,7 +265,8 @@ function Devices({ sync, canRemove }: { readonly sync: AppSync; readonly canRemo
       {asking !== undefined && (
         <div className="li" data-a="remove-ask" data-x={asking.wordsOn ? 'full' : 'words-off'}>
           <CheckTag a="remove-ask" x={asking.wordsOn ? 'full' : 'words-off'} />
-          <span>{removeWords(asking.wordsOn).map((w, i) => <span key={i} className="sub" data-a="remove-words" style={{ display: 'block' }}>{w}</span>)}</span>
+          {asking.behind && <CheckTag a="remove-behind" x="yes" />}
+          <span>{removeWords(asking.wordsOn, asking.behind).map((w, i) => <span key={i} className="sub" data-a="remove-words" style={{ display: 'block' }}>{w}</span>)}</span>
           <button type="button" className="btn" data-a="remove-confirm" disabled={busy} onClick={() => void remove(asking)}>Remove it</button>
           <button type="button" className="btn" data-a="remove-keep" disabled={busy} onClick={() => setAsking(undefined)}>Keep it</button>
         </div>

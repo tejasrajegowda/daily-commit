@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appSync, joinDeps, type AppSync } from '../../src/app/sync.ts';
+import { appSync, joinDeps, type AppSync, type DeviceListed } from '../../src/app/sync.ts';
 import { openRecord, type RecordCore } from '../../src/record/core.ts';
 import type { RecordDb } from '../../src/record/db.ts';
 import { exportBackup } from '../../src/record/backup/export.ts';
@@ -17,7 +17,9 @@ import { vaultRows } from '../../src/record/ops/vault.ts';
 import { saveEntry, sweepTrash, trashEntry, TRASH_MS } from '../../src/record/ops/words.ts';
 import { uuidv7 } from '../../src/record/ids.ts';
 import { finishJoin, folderView, localIdentity, vaultTagsIn, driveChannel, cleanJoins } from '../../src/sync/engine/joinOverDrive.ts';
-import { parseName, type ParsedName } from '../../src/sync/format/names.ts';
+import { fileName, parseName, type ParsedName } from '../../src/sync/format/names.ts';
+import { signRemoved, writeRemovedFile, type RemovedEntry } from '../../src/sync/format/removed.ts';
+import { sortedJson } from '../../src/vault/aad.ts';
 import { openFile } from '../../src/sync/format/sealed.ts';
 import { Joiner, type Approver, type JoinResult, type KeysAtRest, type LocalIdentity } from '../../src/sync/keys/joinFlow.ts';
 import { passphraseJoin } from '../../src/sync/keys/passphraseJoin.ts';
@@ -968,6 +970,127 @@ test('R5-5: a device that learnt it was removed writes nothing to Drive again: n
   assert.equal(b2.sync.view().status, 'off');
   assert.ok(b2.sync.view().notes.some(n => n.kind === 'removed-here'), 'it says why, at every unlock');
   await close(b2);
+});
+
+// ---- removing: the R6 ruling (C-1: a pull first, the honest watermark, the screen says when behind; C-2) ----
+
+/** What a newer app does: the same sealed plain under a header with a higher format version. */
+async function resealNewer(file: Uint8Array, s: SyncKeys): Promise<Uint8Array> {
+  const hlen = new DataView(file.buffer, file.byteOffset).getUint32(0);
+  const header = file.slice(4, 4 + hlen);
+  const parsed = JSON.parse(new TextDecoder().decode(header)) as Record<string, unknown>;
+  const key = s.s.get(parsed.s as string)!;
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: file.slice(4 + hlen, 16 + hlen), additionalData: header }, key, file.slice(16 + hlen)));
+  const edited = new TextEncoder().encode(sortedJson({ ...parsed, f: 2 }));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: edited }, key, plain));
+  const out = new Uint8Array(4 + edited.length + 12 + ct.length);
+  new DataView(out.buffer).setUint32(0, edited.length);
+  out.set(edited, 4);
+  out.set(iv, 4 + edited.length);
+  out.set(ct, 16 + edited.length);
+  return out;
+}
+
+/** A removed list a newer app wrote (signed with VK, as any full device of the vault can), put in the folder. */
+async function plantNewerRemoved(w: World, d: Dev): Promise<string> {
+  const keys = await keysOf(d);
+  const tag = files(w, 'cert')[0]!.tag;
+  const entry: RemovedEntry = { device: 'device-canary-gone', nameId: 'c'.repeat(32), watermark: 0, lineWatermark: 0, at: [w.clock.now(), 0] };
+  const list = await writeRemovedFile(await signRemoved([entry], keys.vkPriv!), tag, keys, [...keys.s.keys()][0]!);
+  return w.drive.plant(fileName({ tag, kind: 'removed' }), await resealNewer(list, keys));
+}
+
+test('C-1 (R6-2): a removal pulls first: what the removed device published since this device last pulled is taken and relayed, and its watermark is that sequence', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await open(a);
+  await open(b);
+  await habit(w, b, 'h-b1');
+  await close(b);
+  assert.ok(!habits(a).includes('h-b1'), 'A has not pulled since B wrote');
+  const bName = (await readSetup(b.db))!.nameId;
+  assert.equal((await a.sync.remove(await deviceId(b))).kind, 'Removed');
+  assert.ok(habits(a).includes('h-b1'), 'the removal pulled first');
+  const peer = (await syncStore(a.core).state())!.peers[bName]!;
+  const entry = (await syncStore(a.core).removed()).find(e => e.nameId === bName)!;
+  assert.equal(peer.through, peer.seq, 'every manifest of B read here was applied whole');
+  assert.equal(entry.watermark, peer.seq);
+  await close(a);
+  const e = w.device('E');
+  await approveJoin(w, a, e, true);
+  await open(e);
+  assert.ok(habits(e).includes('h-b1'), 'B\'s last line reached a device that joined afterwards, through A\'s relay');
+  await close(e);
+});
+
+test('C-1 (R6-2): a device whose last changes never reached here (a file its newest manifest names is gone): the list says so, the removal first asks again with the line, then removes it at the sequence applied whole', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await visit(b);
+  await visit(a);
+  const bName = (await readSetup(b.db))!.nameId;
+  const bId = await deviceId(b);
+  const segsBefore = new Set(files(w, 'seg').filter(f => f.nameId === bName).map(f => f.id));
+  await open(b);
+  await habit(w, b, 'h-b1');
+  await close(b);
+  const gone = files(w, 'seg').filter(f => f.nameId === bName && !segsBefore.has(f.id));
+  assert.ok(gone.length > 0);
+  for (const f of gone) await w.drive.remove(f.id);
+  await open(a);
+  const peer = (await syncStore(a.core).state())!.peers[bName]!;
+  assert.ok((peer.through ?? 0) < peer.seq, 'A read B\'s newest manifest and could not apply it whole');
+  const listed = await a.sync.devices() as readonly DeviceListed[];
+  assert.equal(listed.find(d => d.device === bId)!.behind, true, 'the remove screen knows to say so');
+  assert.equal(listed.find(d => d.me)!.behind, false);
+
+  const sBefore = (await a.db.vault.get('main'))!.keys.s!.length;
+  const folder = [...w.drive.files().keys()].sort();
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'Behind' }, 'not said yet: asked again, with the line');
+  assert.deepEqual([...w.drive.files().keys()].sort(), folder, 'nothing written or deleted');
+  assert.equal((await a.db.vault.get('main'))!.keys.s!.length, sBefore, 'no S′ kept');
+  assert.deepEqual(await syncStore(a.core).removed(), []);
+
+  assert.equal((await a.sync.remove(bId, { behindShown: true })).kind, 'Removed');
+  const entry = (await syncStore(a.core).removed()).find(e => e.nameId === bName)!;
+  assert.equal(entry.watermark, peer.through ?? 0, 'the sequence applied whole, never the one only seen');
+  assert.ok(entry.watermark < peer.seq);
+  await close(a);
+});
+
+test('C-2: a removal on a device that can\'t read a removed list in the folder (a newer format) is refused for an update, whether its pull first or its own read of the folder meets it: nothing kept or written', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = w.device('B');
+  await approveJoin(w, a, b, true);
+  await visit(b);
+  await open(a);
+  const bId = await deviceId(b);
+  const planted = await plantNewerRemoved(w, a);
+  const sBefore = (await a.db.vault.get('main'))!.keys.s!.length;
+  const folder = [...w.drive.files().keys()].sort();
+  const writes = (from: number) => w.drive.calls.slice(from).filter(c => c === 'generateIds' || c === 'create' || c === 'update' || c === 'remove');
+
+  // listed only after the pull first: the removal's own read of the folder meets it
+  w.drive.hide(planted, 1);
+  let from = w.drive.calls.length;
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'Refused', reason: 'update-app' });
+  assert.deepEqual(writes(from), []);
+  // listed at once: the pull first meets it (and this session then sends nothing)
+  from = w.drive.calls.length;
+  assert.deepEqual(await a.sync.remove(bId), { kind: 'Refused', reason: 'update-app' });
+  assert.deepEqual(writes(from), []);
+  assert.equal(a.sync.view().status, 'update-app');
+
+  assert.deepEqual([...w.drive.files().keys()].sort(), folder, 'nothing written or deleted');
+  assert.equal((await a.db.vault.get('main'))!.keys.s!.length, sBefore, 'no S′ kept');
+  assert.deepEqual(await syncStore(a.core).removed(), [], 'no removal kept here');
+  await close(a);
 });
 
 test('R5-6: a words-off device that remains after another device\'s removal says it needs its full unlock, never only "catching up"', async () => {

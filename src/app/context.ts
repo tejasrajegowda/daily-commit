@@ -157,7 +157,7 @@ export type ScreenId = 'today' | 'look' | 'habit' | 'week' | 'month' | 'diary' |
   | 'restore' | 'secret' | 'reminders';
 
 export { startReminders, readNotifAsked, writeNotifAsked } from './reminders.ts';
-export { CONFIRM_KEY_WORDS, INSPECTED_NOTICE, LOST_DEVICE_STEPS, noteWords, REMOVE_EXPLAIN, REMOVE_FULL_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_WORDS_OFF_EXPLAIN, removeWords, STATUS_WORDS, SURE_LOST_WORDS } from './syncWords.ts';
+export { CONFIRM_KEY_WORDS, INSPECTED_NOTICE, LOST_DEVICE_STEPS, noteWords, REMOVE_BEHIND_WORDS, REMOVE_EXPLAIN, REMOVE_FULL_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_UPDATE_APP_WORDS, REMOVE_WORDS_OFF_EXPLAIN, removeResultWords, removeWords, STATUS_WORDS, SURE_LOST_WORDS } from './syncWords.ts';
 
 export interface Nav {
   readonly screen: ScreenId;

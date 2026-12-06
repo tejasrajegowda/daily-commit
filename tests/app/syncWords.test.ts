@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { INSPECTED_NOTICE, PROXY_PASSWORD_WORDS, LOST_DEVICE_STEPS, NOTE_WORDS, REMOVE_FULL_EXPLAIN, REMOVE_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_WORDS_OFF_EXPLAIN, STATUS_WORDS, SYNC_NOTICE_ID } from '../../src/app/syncWords.ts';
+import { INSPECTED_NOTICE, PROXY_PASSWORD_WORDS, LOST_DEVICE_STEPS, NOTE_WORDS, REMOVE_BEHIND_WORDS, REMOVE_FULL_EXPLAIN, REMOVE_EXPLAIN, REMOVE_RESULT_WORDS, REMOVE_UPDATE_APP_WORDS, REMOVE_WORDS_OFF_EXPLAIN, removeResultWords, removeWords, STATUS_WORDS, SYNC_NOTICE_ID } from '../../src/app/syncWords.ts';
 import { alarmId } from '../../src/app/reminders.ts';
 
 // What sync says (design §6.2, §8): calm words, never a count, never alarm. D-52a: a network that inspects secure
 // traffic. D-53: what removing a device does and does not do, and the steps after a lost or stolen device.
 
 const all = (): string[] => [
-  INSPECTED_NOTICE, REMOVE_EXPLAIN, REMOVE_FULL_EXPLAIN, REMOVE_WORDS_OFF_EXPLAIN, ...LOST_DEVICE_STEPS,
+  INSPECTED_NOTICE, REMOVE_EXPLAIN, REMOVE_FULL_EXPLAIN, REMOVE_WORDS_OFF_EXPLAIN, REMOVE_BEHIND_WORDS, REMOVE_UPDATE_APP_WORDS, ...LOST_DEVICE_STEPS,
   ...Object.values(STATUS_WORDS), ...Object.values(REMOVE_RESULT_WORDS),
   ...NOTE_WORDS.map(([, w]) => w),
 ];
@@ -37,6 +37,23 @@ test('D-53: removing a device is said honestly: it stops future sync for that de
   assert.match(REMOVE_RESULT_WORDS.Unfinished, /finishes the next time this device syncs/);
   assert.doesNotMatch(REMOVE_RESULT_WORDS.Removed, /erase|wipe|delete/i, 'never claims the device was wiped');
   for (const kind of ['Removed', 'Refused', 'NotKept', 'Unfinished', 'Off'] as const) assert.ok(REMOVE_RESULT_WORDS[kind].length > 0, kind);
+});
+
+test('C-1, C-2 (R6 ruling, 7 Dec): a device whose last changes never reached here, and a removal this app cannot judge, are said in the ruling words', () => {
+  assert.equal(REMOVE_BEHIND_WORDS, "Some of this device's last changes never reached here, so they won't be kept.");
+  assert.equal(REMOVE_UPDATE_APP_WORDS, 'Update the app on this device before removing another one.');
+  // the remove screen adds the line only when that device is behind, after the words for its kind
+  for (const wordsOn of [true, false]) {
+    assert.deepEqual(removeWords(wordsOn, true), [...removeWords(wordsOn), REMOVE_BEHIND_WORDS]);
+    assert.ok(!removeWords(wordsOn).includes(REMOVE_BEHIND_WORDS));
+    assert.deepEqual(removeWords(wordsOn, false), removeWords(wordsOn));
+  }
+  // a refusal for an update says so; any other refusal keeps the plain words
+  assert.equal(removeResultWords({ kind: 'Refused', reason: 'update-app' }), REMOVE_UPDATE_APP_WORDS);
+  for (const reason of ['not-full', 'self', 'unknown', 'already'] as const) assert.equal(removeResultWords({ kind: 'Refused', reason }), REMOVE_RESULT_WORDS.Refused);
+  assert.equal(removeResultWords({ kind: 'Behind' }), REMOVE_BEHIND_WORDS);
+  assert.equal(removeResultWords({ kind: 'Off' }), REMOVE_RESULT_WORDS.Off);
+  assert.equal(removeResultWords({ kind: 'NotKept', result: { kind: 'Locked' } }), REMOVE_RESULT_WORDS.NotKept);
 });
 
 test('D-53: the lost-device steps, in order: remove it here, remove its Google access and change the password, then a new master key once it ships', () => {
