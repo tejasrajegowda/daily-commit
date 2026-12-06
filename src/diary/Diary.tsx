@@ -4,7 +4,7 @@ import type { RecordCore } from '../record/core.ts';
 import type { Result } from '../record/results.ts';
 import { restoreEntry, saveEntry, trashEntry } from '../record/ops/words.ts';
 import { I } from '../ui/icons.tsx';
-import { BACK_POCKET_WORDS, DIARY_WORDS, dayLabel, dayOf, firstLine, freshStill, inTrash, longDate, pages, todaysPage, writtenAt } from './diaryView.ts';
+import { BACK_POCKET_WORDS, DIARY_WORDS, dayLabel, dayOf, fieldText, firstLine, freshStill, inTrash, longDate, pages, todaysPage, writtenAt } from './diaryView.ts';
 
 // The diary: today's page, and the pages before it, newest first. A page is saved when you leave
 // it, and kept as typed until the save is confirmed: words whose save didn't go through are held
@@ -50,7 +50,8 @@ export function Diary() {
   // a page's words go to that page, even when it is no longer the one on screen
   const save = (page: string, body: string | undefined, text: string) => {
     const key = heldKey(page, body !== undefined);
-    if (text === (body ?? '') || (body === undefined && !text.trim())) { held.drop(key); return; }
+    // words the field shows the same as the page already holds are not a change (the field cannot hold a trailing line break or a CR, so a page that has them is never rewritten by being opened)
+    if (text === (body ?? '') || (body !== undefined && text === fieldText(body)) || (body === undefined && !text.trim())) { held.drop(key); return; }
     if (sending.current.get(page) === text) return;
     sending.current.set(page, text);
     void held.keep(key, text, () => store.run(c => saveEntry(c, { id: page, body: text }))).finally(() => {
@@ -134,7 +135,7 @@ export function Diary() {
             </div>
           )}
           {earlier && <div className="phone-only" data-a="earlier-list" style={{ marginBottom: 18 }}>{indexBody}</div>}
-          <PageField key={id} text={kept?.text ?? shown?.body ?? ''} save={text => save(id, shown?.body, text)} />
+          <PageField key={id} text={kept?.text ?? shown?.body ?? ''} unsaved={kept !== undefined} save={text => save(id, shown?.body, text)} />
           {said && <div className="panel note" data-a="page-note" style={{ marginTop: 16 }}><p className="eb">{said.title}</p><p className="body" style={{ margin: '8px 0 0' }}>{said.text}</p></div>}
         </div>
       </main>
@@ -147,19 +148,21 @@ export function Diary() {
  * when it goes away (another page opened, the day moving on) are saved to that page: React never
  * calls a removed field's blur. Words in it when the app is left are saved before the lock.
  */
-function PageField(p: { readonly text: string; save(text: string): void }) {
+function PageField(p: { readonly text: string; readonly unsaved: boolean; save(text: string): void }) {
   const field = useRef<HTMLDivElement>(null);
   const latest = useRef(p);
   latest.current = p;
-  const typed = useRef<string | undefined>(undefined);       // what is in the field, once anything was typed in it
+  const typed = useRef<string | undefined>(p.unsaved ? p.text : undefined);       // what is in the field, once anything was typed in it (or it came back holding words that were not saved)
   useEffect(() => {
     if (field.current && document.activeElement !== field.current) field.current.innerText = p.text;
   }, [p.text]);
   useEffect(() => () => { if (typed.current !== undefined) latest.current.save(typed.current); }, []);
   const read = () => (typed.current = field.current?.innerText.replace(/\n+$/, '') ?? '');
-  useSaveAtLeave(field, () => latest.current.save(read()));
+  // only words typed in the field are saved: a page opened and left with no edit is never written back
+  const flush = () => { if (typed.current !== undefined) latest.current.save(read()); };
+  useSaveAtLeave(field, flush);
   return (
     <div ref={field} className="page" contentEditable suppressContentEditableWarning spellCheck data-ph="Today was…" data-a="page-text"
-      role="textbox" aria-multiline="true" aria-label="Diary page" onInput={read} onBlur={() => p.save(read())} />
+      role="textbox" aria-multiline="true" aria-label="Diary page" onInput={read} onBlur={flush} />
   );
 }

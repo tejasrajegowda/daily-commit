@@ -28,6 +28,7 @@ import { seedFixture } from './fixture.ts';
 import { HARNESS_CODE, HARNESS_PASSPHRASE, seedRecord } from './seed.ts';
 import { dateOfDay, nowOf, readState, type HarnessState } from './state.ts';
 import { closeDay } from '../../../src/record/ops/days.ts';
+import { saveEntry } from '../../../src/record/ops/words.ts';
 
 const DB_NAME = 'daily-commit-harness';
 const SCREENS: readonly ScreenId[] = ['today', 'look', 'habit', 'week', 'month', 'diary', 'notyet', 'plan', 'settings', 'support', 'restore', 'secret', 'reminders'];
@@ -70,6 +71,8 @@ export interface HarnessControls {
   failRemove(): void;
   /** the invented record's diary pages: their day, their words, and whether they are in the trash */
   pages(): readonly { readonly date: string; readonly body: string; readonly trashed: boolean }[];
+  /** writes today's page with exactly these words (a new page), as the record would hold them, and says whether it was saved */
+  putPage(body: string): Promise<boolean>;
   /** the invented record's reviews: their key, their answers, and whether they are closed */
   reviews(): readonly { readonly key: string; readonly answers: Readonly<Record<string, string>>; readonly closed: boolean }[];
   /** the clock moves on by this many minutes, and the screens draw again as they do at each new minute */
@@ -402,6 +405,7 @@ async function start(): Promise<void> {
     failDisplay: () => { failingDisplay = true; },
     failRemove: () => { refusingRemove = true; },
     pages: () => [...(core.session?.model.entries.values() ?? [])].map(e => ({ date: e.date, body: e.body, trashed: e.trashedAt !== undefined })),
+    putPage: async body => (await deps.store.run(c => saveEntry(c, { id: core.newId(), body }))).kind === 'Saved',
     reviews: () => [...(core.session?.model.reviews.values() ?? [])].map(r => ({ key: r.key, answers: { ...r.answers }, closed: r.closedAt !== undefined })),
     moveClock: minutes => {
       if (!setNow) throw new Error('harness: this state has no clock to move');

@@ -60,6 +60,12 @@ export function dayOf(ms: number, tz: string): string {
   return `${p.day} ${MON[Number(p.month) - 1]}`;
 }
 
+/**
+ * What the page field holds for a page's saved words: the same characters, as the field keeps them (line breaks as
+ * plain line feeds, none at the very end). Words typed that equal this are the page as it already is.
+ */
+export const fieldText = (body: string) => body.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+
 /** The first line of a page, for the index. */
 export const firstLine = (body: string) => body.trim().split('\n')[0]?.slice(0, 80) ?? '';
 

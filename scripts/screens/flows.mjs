@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 // node scripts/screens/flows.mjs (after npm run screens:build) → PASS/FAIL lists, exit 1 on any FAIL.
 import { harness } from './page.mjs';
 import { runTask5aReview } from './review5a.mjs';
+import { runMarkdownPin } from './markdownPin.mjs';
 import { SIZES } from './states.mjs';
 import { screenProblems } from './rules.mjs';
 
@@ -17,6 +18,14 @@ const check = (name, cond) => (cond ? ok : errors).push(name);
 const [PHONE, LAPTOP] = SIZES;
 const CODE = '24681357';
 const PASSPHRASE = 'CANARY harness passphrase';
+
+if (process.env.DC_ONLY === 'markdown-pin') {
+  await runMarkdownPin(h, check, errors, PHONE);
+  await h.close();
+  console.log(`PASS ${ok.length}\n  ${ok.join('\n  ')}`);
+  console.log(errors.length ? `FAIL ${errors.length}\n  ${errors.join('\n  ')}` : 'FAIL 0');
+  process.exit(errors.length ? 1 : 0);
+}
 
 if (process.env.DC_ONLY === '5a-review') {
   await runTask5aReview(h, check, errors, PHONE, PASSPHRASE);
@@ -1875,6 +1884,8 @@ await runTask5aReview(h, check, errors, PHONE, PASSPHRASE);
     check(`Reminders: ${title} has no exclamation mark or percentage`, text.includes(title) && !/[!%]/.test(text));
   }
 }
+
+await runMarkdownPin(h, check, errors, PHONE);
 
 await h.close();
 console.log(`PASS ${ok.length}\n  ${ok.join('\n  ')}`);
