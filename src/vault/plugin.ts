@@ -2,7 +2,8 @@
 // copies, each under a key that never leaves its security chip, in a file that is never backed up.
 // A copy holds the master key (flavour `master`, every full device), or, on a words-off device
 // (design §3.3), its data keys as one payload (flavour `data`): never the master key, never the
-// words key. This is only the shape of the door; the phone's side is native code.
+// words key. This is only the shape of the door; the phone's side is native code. The PC has the same door
+// (device/desktop/vault.ts): one copy, phone-lock, opened with Windows Hello (the PC's own lock).
 
 /** How the phone can open the vault without the passphrase. */
 export type DeviceMode = 'phone-lock' | 'own-code' | 'fingerprint';
@@ -18,6 +19,11 @@ export interface PluginStatus {
   readonly modes: readonly DeviceMode[];
   /** what each copy holds; a copy missing here (or a phone that names none) holds the master key */
   readonly flavours?: Readonly<Partial<Record<DeviceMode, CopyFlavour>>>;
+  /**
+   * the modes a copy can be made for now, where the device says (the PC: phone-lock when Windows Hello is set up,
+   * else none); absent: the phone, which makes any of them
+   */
+  readonly enrollable?: readonly DeviceMode[];
 }
 
 /** What a device copy gave back. The master key or the payload crosses as base64url text, for a moment. */

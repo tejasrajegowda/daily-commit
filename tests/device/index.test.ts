@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { DevicePort } from '../../src/app/context.ts';
 import { browserPort } from '../../src/device/browser.ts';
-import { devicePort, platformOf } from '../../src/device/index.ts';
+import { devicePort, driveTransport, networkWatch, platformOf } from '../../src/device/index.ts';
 
 const phoneShaped = (): DevicePort => ({
   ...browserPort(),
@@ -30,4 +30,21 @@ test('only a page inside the Android app gets the phone\'s port', async () => {
   assert.equal(typeof phone.sleep, 'function');
   assert.equal(typeof phone.onBack, 'function');
   assert.equal(typeof phone.leaveApp, 'function');
+});
+
+test('a page inside the Windows app (Tauri\'s bridge on the page) gets the PC\'s port, loaded only there', async () => {
+  const tauri = { __TAURI_INTERNALS__: {} };
+  assert.equal(platformOf(tauri), 'windows');
+  assert.equal(platformOf({ ...tauri, Capacitor: { getPlatform: () => 'android' } }), 'android');
+  let phones = 0;
+  let pcs = 0;
+  const loadPhone = async () => { phones += 1; return phoneShaped(); };
+  const loadPc = async () => { pcs += 1; return { ...browserPort(), deviceModes: true }; };
+  assert.equal((await devicePort({}, loadPhone, loadPc)).deviceModes, false);
+  assert.deepEqual([phones, pcs], [0, 0]);                    // a browser loads neither
+  assert.equal((await devicePort(tauri, loadPhone, loadPc)).deviceModes, true);
+  assert.deepEqual([phones, pcs], [0, 1]);
+  // no Drive or network watch on the PC until its own network part (Task 7.3)
+  assert.equal(await driveTransport(tauri, {}, async () => { throw new Error('loaded'); }), undefined);
+  assert.equal(await networkWatch(tauri, async () => { throw new Error('loaded'); }), undefined);
 });

@@ -19,7 +19,10 @@ export const REFUSED_PLUGINS: readonly string[] = ['http', 'shell', 'opener', 'u
 /** Browser arguments beside wry's defaults (T0-3): no WebRTC over UDP, and a proxy that leads nowhere. */
 export const BROWSER_ARGS: readonly string[] = ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--proxy-server=http://127.0.0.1:9'];
 /** The capability allowlist: only the app's own commands, each added by the task that adds the command. */
-export const ALLOWED_PERMISSIONS: readonly string[] = [];
+export const ALLOWED_PERMISSIONS: readonly string[] = [
+  // the device copies under Windows Hello (Task 7.2)
+  'allow-vault-status', 'allow-vault-enrol', 'allow-vault-unwrap', 'allow-vault-verify-code', 'allow-vault-remove',
+];
 /** Crate versions proven in spike 0D.1, pinned in the lockfile (T0-2 note). */
 export const PINNED_CRATES: readonly (readonly [string, string])[] = [['tauri', '2.12.7'], ['wry', '0.57.4']];
 /** Tauri features that open a path past the walls: the DevTools in a release, and the file-serving asset protocol. */

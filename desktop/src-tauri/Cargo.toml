@@ -1,7 +1,7 @@
 # The Windows app (D-44): the same built page in WebView2, behind the walls of src/walls.rs.
 # One workspace: later crates (the key store, the one network crate) join it as members under crates/.
 [workspace]
-members = ["."]
+members = [".", "crates/hello_keys"]
 resolver = "3"
 
 [package]
@@ -20,6 +20,9 @@ tauri-build = { version = "=2.7.6", features = [] }
 tauri = { version = "=2.12.7", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# the device copies under Windows Hello (Task 7.2)
+hello_keys = { path = "crates/hello_keys" }
+zeroize = "=1.9.2"
 
 # Only for SmartScreen (ICoreWebView2Settings8), which neither wry nor Tauri exposes.
 [target.'cfg(windows)'.dependencies]

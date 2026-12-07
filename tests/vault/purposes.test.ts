@@ -68,6 +68,13 @@ test('A9: no context string is written anywhere else in the app\'s code', () => 
   // the Java plugin derives the device's own code with the listed purpose
   const java = literals(join(ROOT, 'android', 'app', 'src', 'main', 'java'), /"(dc\/[^"]*)"/g, f => f.endsWith('.java'));
   assert.deepEqual([...java.values()].flat(), [PURPOSES.ownCode]);
+  // the PC's key store (Task 7.2, Ruling T0-4) writes the two Windows Hello strings, and no other
+  const rustFiles = (f: string) => f.endsWith('.rs') && !relative(ROOT, f).split(sep).includes('tests');
+  const rust = [join('desktop', 'src-tauri', 'src'), join('desktop', 'src-tauri', 'crates')]
+    .flatMap(d => [...literals(join(ROOT, d), /b?"(dc\/[^"]*)"/g, rustFiles).values()]);
+  assert.deepEqual(rust.flat().sort(), [PURPOSES.winhelloChallenge, PURPOSES.winhello].sort());
+  assert.equal(PURPOSES.winhello, 'dc/winhello/v1');
+  assert.equal(PURPOSES.winhelloChallenge, 'dc/winhello/challenge/v1');
   const listed = new Set(Object.values(PURPOSES) as string[]);
   for (const s of ts.get('src/vault/purposes.ts')!) assert.ok(listed.has(s) || (Object.values(RESERVED) as string[]).includes(s), s);
 });

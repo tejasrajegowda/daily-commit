@@ -39,6 +39,10 @@ export const PURPOSES = {
   removed: 'dc/removed/v1',
   /** HKDF info: the key that boxes a new sync key to one remaining device (sync/format/skey.ts) */
   skey: 'dc/skey/v1',
+  /** HKDF info: the PC's wrapping key from Windows Hello's signature, derived in Rust (desktop/src-tauri/crates/hello_keys) */
+  winhello: 'dc/winhello/v1',
+  /** hashed (SHA-256) into the fixed challenge Windows Hello signs, in Rust (desktop/src-tauri/crates/hello_keys) */
+  winhelloChallenge: 'dc/winhello/challenge/v1',
 } as const;
 
 /** Kept for work to come: nothing else may use these. */

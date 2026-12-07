@@ -1,5 +1,5 @@
 // The one way to run cargo and the Tauri CLI for the Windows app, behind the memory gate.
-// node scripts/desktop/build.ts test    → web build, the desktop copy of the page, `cargo test` on desktop/src-tauri.
+// node scripts/desktop/build.ts test    → web build, the desktop copy of the page, `cargo test` on every crate of desktop/src-tauri.
 // node scripts/desktop/build.ts release → web build, the desktop copy, the release check, `tauri build --no-bundle`,
 //   then the start-up probe: the built app started once with a throwaway WebView2 folder, which fails on any
 //   content-policy violation, a page that doesn't draw, another origin, or SmartScreen left on.
@@ -135,7 +135,7 @@ async function main(mode: string | undefined): Promise<number> {
   let code = webBuild();
   const lockFlag = existsSync(join(TAURI_DIR, 'Cargo.lock')) ? ['--locked'] : [];
   if (code === 0 && mode === 'test') {
-    const r = await logged('cargo-test', CARGO, ['test', '--manifest-path', join(TAURI_DIR, 'Cargo.toml'), '-j', JOBS, ...lockFlag], '.', env);
+    const r = await logged('cargo-test', CARGO, ['test', '--workspace', '--manifest-path', join(TAURI_DIR, 'Cargo.toml'), '-j', JOBS, ...lockFlag], '.', env);
     const s = cargoTestSummary(r.text);
     console.log(`rust tests: ${s.passed} passed, ${s.failed} failed, ${s.ignored} ignored, in ${s.suites} test binaries`);
     code = r.code !== 0 ? r.code : s.suites === 0 ? 1 : 0;
