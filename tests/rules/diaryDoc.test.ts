@@ -399,3 +399,95 @@ test('a large or hostile text reads in linear time', () => {
   assert.ok(write(read(big)) === big, 'canonical text is written back unchanged');
   assert.ok(Date.now() - started < 15_000, `took ${Date.now() - started} ms`);
 });
+
+// ---------- review 030 (7 Dec 2026): standard Markdown never sees an indented code block ----------
+
+const t = (text: string): Inline => ({ t: 'text', text });
+
+test('a line that starts with a space or a tab writes that one character as an entity, so no viewer sees code', () => {
+  // CommonMark reads four spaces or a tab at a block's start as code, where the backslashes would show.
+  assert.equal(escapePlain('    a < b'), '&#32;   a \\< b');
+  assert.equal(write([{ t: 'p', inline: [t('    a * b')] }]), '&#32;   a \\* b');
+  assert.equal(write([{ t: 'quote', inline: [t('\ta < b'), { t: 'break' }, t('    c')] }]), '> &#9;a \\< b\\\n> &#32;   c');
+  assert.equal(write([{ t: 'ul', items: [{ inline: [t('    x'), { t: 'break' }, t('  y')] }] }]), '- &#32;   x\\\n  &#32; y');
+  assert.equal(write([{ t: 'h2', inline: [t(' h')] }]), '## &#32;h');
+  assert.equal(write([{ t: 'p', inline: [t('a'), { t: 'break' }, t('   ')] }]), 'a\\\n&#32;  ', 'a line of spaces alone is not a blank line');
+  for (const md of ['&#32;   a \\< b', '> &#9;a \\< b\\\n> &#32;   c', '- &#32;   x\\\n  &#32; y', '## &#32;h']) {
+    assert.equal(write(read(md)), md);
+  }
+  assert.deepEqual(read('&#32;   a \\< b'), [{ t: 'p', inline: [t('    a < b')] }]);
+  assert.deepEqual(read('&#9;x'), [{ t: 'p', inline: [t('\tx')] }]);
+  assert.equal(readCounted('&#32;x').used, 4);
+  assert.equal(readCounted('&#9;x').used, 3);
+  assert.equal(plainOf(escapePlain('    a < b')), '    a < b');
+  // only at a line's start: elsewhere it stays the characters typed, and typed text is escaped
+  assert.deepEqual(read('a&#32;b'), [{ t: 'p', inline: [t('a&#32;b')] }]);
+  assert.equal(write([{ t: 'p', inline: [t('&#32;x')] }]), '\\&#32;x');
+  assert.deepEqual(read('\\&#32;x'), [{ t: 'p', inline: [t('&#32;x')] }]);
+});
+
+// The x and digits `words` leaves out are counted exactly: an x is used only by a ticked box, a digit
+// only by a list number or a line-start entity, and otherwise both by a link's address alone.
+function marksOf(bs: readonly Block[]): { x: number; digits: string; link: boolean } {
+  let x = 0, digits = '', link = false;
+  const walk = (b: Block) => {
+    if (b.t === 'rule') return;
+    if (isList(b)) b.items.forEach((it, k) => {
+      if (b.t === 'tasks' && it.done) x++;
+      if (b.t === 'ol') digits += String(k + 1);
+      for (const r of it.inline) if (r.t === 'text' && r.href !== undefined) link = true;
+      if (it.sub) walk(it.sub);
+    });
+    else for (const r of b.inline) if (r.t === 'text' && r.href !== undefined) link = true;
+  };
+  bs.forEach(walk);
+  return { x, digits, link };
+}
+const countOf = (s: string, re: RegExp) => [...s].filter(c => re.test(c)).length;
+
+test('no word, x or digit is lost unless a mark that really formed used it (property)', () => {
+  fc.assert(fc.property(mdArb, x => {
+    const { blocks } = readCounted(x);
+    const text = inlinesOf(blocks).map(r => (r.t === 'text' ? r.text : '')).join('');
+    const m = marksOf(blocks);
+    const out = plainOf(write(blocks));
+    if (!m.link) {
+      // the `](` allowance only where a link formed: a stray `](` is words like any other
+      assert.equal(words(out), words(x));
+      assert.equal(countOf(norm(x), /x/), countOf(text, /x/) + m.x, 'an x is used only by a ticked box');
+      if (!x.includes('&#')) {
+        const ds = (s: string) => [...s].filter(c => /[0-9]/.test(c)).sort().join('');
+        assert.equal(ds(norm(x)), ds(text + m.digits), 'a digit is used only by a list number');
+      }
+    } else {
+      assert.ok(isSubsequence(words(out), words(x)), 'a link keeps its words; its address is its mark');
+    }
+  }), RUNS);
+  // the stray `](` cases, named
+  for (const s of ['a](b extra', 'x](y) 12', '[a](b c) next', '](x)x'])
+    assert.equal(words(plainOf(write(read(s)))), words(s), JSON.stringify(s));
+});
+
+test('no line write produces starts its words with a space or a tab (property)', () => {
+  const lead = /^(?:> |#{1,3} )?[ \t]/;
+  fc.assert(fc.property(docArb, doc => {
+    const flat = doc.filter(b => !isList(b));
+    for (const line of write(flat).split('\n')) assert.ok(!lead.test(line), JSON.stringify(line));
+  }), RUNS);
+  fc.assert(fc.property(fc.string({ unit: fc.constantFrom(...CHARS, '\n'), maxLength: 40 }), x => {
+    for (const line of escapePlain(x).split('\n')) assert.ok(!/^[ \t]/.test(line), JSON.stringify(line));
+  }), RUNS);
+});
+
+test('splitBody: a block over the cap is cut inside itself and joins back to the same blocks; a cap under 4 is refused', () => {
+  const md = write([{ t: 'ul', items: [{ inline: [{ t: 'text', text: 'CANARY-TEST '.repeat(20), bold: true }] }] }]);
+  const parts = splitBody(md, 64);
+  assert.ok(parts.length > 1);
+  for (const p of parts) assert.ok(utf8(p) <= 64);
+  assert.equal(joinBodies(parts), md);
+  assert.deepEqual(read(joinBodies(parts)), read(md), 'a run is read only once joined');
+  assert.notDeepEqual(read(parts[0]!), read(md), 'a piece alone is not the document');
+  assert.throws(() => splitBody('abc', 3), RangeError);
+  assert.throws(() => splitBody('abc', Number.NaN), RangeError);
+  assert.deepEqual(splitBody('abcd', 4), ['abcd']);
+});

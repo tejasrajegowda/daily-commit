@@ -26,7 +26,11 @@
 // character that dialect 1 or CommonMark could read as one of those marks (`\ * _ = [ ] < | ~ ` and
 // a backtick always; `# > - +` and a list number's `.` or `)` at the start of a line; `#` anywhere
 // in a heading; `!` before a link; `&` before an entity), so a viewer of standard Markdown shows
-// the same words, and nothing typed can ever run.
+// the same words, and nothing typed can ever run. A line whose words start with a space or a tab
+// writes that first character as `&#32;` or `&#9;` (the only entities this reader reads, and only at
+// a line's start), because CommonMark reads four spaces or a tab at a block's start as code, where
+// every backslash would show, and a line of spaces alone as a blank line. A leading U+FEFF and the
+// Unicode line and paragraph separators (U+2028, U+2029) are ordinary characters in dialect 1.
 //
 // ── A later dialect only adds ──────────────────────────────────────────────────────────────────
 // Dialect 2 may add constructs (tables, say); it may never change what a dialect 1 text means. It
@@ -226,6 +230,8 @@ function pushRun(out: Inline[], r: TextRun): void {
   else out.push(r);
 }
 
+const LEAD_ENTITY = /^&#(?:32|9);/;
+
 type Kind = 'B' | 'I' | 'M' | 'L';
 interface Entry { readonly kind: Kind; readonly src: string; readonly at: number; closed: boolean; closeSrc: string; href?: string }
 type Tok = { readonly k: 'text'; readonly s: string } | { readonly k: 'open'; readonly e: Entry } | { readonly k: 'close'; readonly e: Entry };
@@ -269,6 +275,14 @@ function parseInline(s: string, acc: Acc): TextRun[] {
   };
 
   let pos = 0;
+  // A line whose words start with a space or a tab: the writer writes that one character as an entity
+  // (see writeSegment). Read only here, at a line's start; anywhere else it stays the characters typed.
+  const lead = LEAD_ENTITY.exec(s);
+  if (lead) {
+    acc.used += lead[0].length - 1;
+    text(lead[0] === '&#32;' ? ' ' : '\t');
+    pos = lead[0].length;
+  }
   while (pos < n) {
     const c = s[pos]!;
     if (c === '\\' && isPunct(s[pos + 1])) {
@@ -495,6 +509,9 @@ function writeSegment(chars: readonly Ch[], heading: boolean): string {
   };
 
   chars.forEach((ch, j) => {
+    // Four spaces or a tab at a block's start are code in CommonMark, and a line of spaces alone is a
+    // blank line, so a line's first space or tab is written as an entity; the reader takes it back.
+    if (j === 0 && (ch.c === ' ' || ch.c === '\t')) { out += ch.c === ' ' ? '&#32;' : '&#9;'; return; }
     if (isSpace(ch.c)) { pending += ch.c; return; }
     let keep = 0;
     while (keep < stack.length && matches(stack[keep]!, ch)) keep++;
@@ -601,7 +618,9 @@ const pairAt = (s: string, k: number) => {
 /**
  * Pieces of at most `cap` bytes of UTF-8 that join back to `md` exactly: cut after a blank line
  * (between blocks), else after a line end, else after a sentence's end, else after a space, else at
- * the last character that fits, never between the halves of a surrogate pair.
+ * the last character that fits, never between the halves of a surrogate pair. A block longer than
+ * `cap` is cut inside itself (between a mark and its word, or between two lines of one list item), so
+ * a piece alone is not a document: a run's pieces are always joined (joinBodies) before `read`.
  */
 export function splitBody(md: string, cap: number = PART_CAP_BYTES): string[] {
   if (!(cap >= 4)) throw new RangeError('splitBody: cap must be at least 4 bytes');
