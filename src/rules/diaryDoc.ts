@@ -56,8 +56,14 @@ export const PART_CAP_BYTES = 16 * 1024;
 export type Inline = { readonly t: 'text'; readonly text: string; readonly bold?: true; readonly italic?: true; readonly mark?: true; readonly href?: string } | { readonly t: 'break' };
 export type Block =
   | { readonly t: 'p' | 'h1' | 'h2' | 'h3' | 'quote'; readonly inline: readonly Inline[] }
-  | { readonly t: 'ul' | 'ol' | 'tasks'; readonly items: readonly { readonly inline: readonly Inline[]; readonly done?: boolean; readonly sub?: Block }[] }
+  | { readonly t: 'ul' | 'ol' | 'tasks'; readonly items: readonly ListItem[] }
   | { readonly t: 'rule' };
+
+/** A second-level item: dialect 1 has no third level. */
+export interface SubItem { readonly inline: readonly Inline[]; readonly done?: boolean }
+/** The list under a first-level item; nothing else may sit under an item. */
+export interface SubList { readonly t: 'ul' | 'ol' | 'tasks'; readonly items: readonly SubItem[] }
+export interface ListItem { readonly inline: readonly Inline[]; readonly done?: boolean; readonly sub?: SubList }
 
 type ListType = 'ul' | 'ol' | 'tasks';
 type ListBlock = Extract<Block, { readonly items: unknown }>;
@@ -168,7 +174,7 @@ function endsWithBreak(s: string): boolean {
   return n % 2 === 1;
 }
 
-function readList(lines: readonly string[], start: number, base: number, type: ListType, allowSub: boolean, acc: Acc): { block: Block; next: number } {
+function readList(lines: readonly string[], start: number, base: number, type: ListType, allowSub: boolean, acc: Acc): { block: ListBlock; next: number } {
   const items: Item[] = [];
   const pad = ' '.repeat(base);
   let i = start;
@@ -182,7 +188,7 @@ function readList(lines: readonly string[], start: number, base: number, type: L
     const contents = [rem.slice(m.len)];
     i++;
     const cpad = base + m.ci;
-    let sub: Block | undefined;
+    let sub: SubList | undefined;                         // read at the second level, so it holds no list of its own
     while (i < lines.length) {
       const next = lines[i]!;
       if (next === '' || !next.startsWith(' '.repeat(cpad))) break;
@@ -415,17 +421,22 @@ function writeBlock(b: Block): string[] {
   }
 }
 
-/** A second-level list cannot hold a third; a non-list under an item joins the item's words. */
-function itemParts(it: Item, level1: boolean): { inline: readonly Inline[]; sub?: ListBlock } {
-  if (!it.sub) return { inline: it.inline };
-  if (!isList(it.sub)) {
-    const extra = it.sub.t === 'rule' ? [] : it.sub.inline;
+/** An item as untyped input may hold it (data that slipped past the type): any block under any item. */
+type LooseItem = { readonly inline: readonly Inline[]; readonly done?: boolean; readonly sub?: Block | { readonly t: ListType; readonly items: readonly LooseItem[] } };
+
+/** The type allows only a list under a first-level item. Untyped input that holds more still keeps
+ *  every word: a third level is written at the second, a non-list joins the item's words. */
+function itemParts(it: LooseItem, level1: boolean): { inline: readonly Inline[]; sub?: ListBlock } {
+  const sub = it.sub;
+  if (!sub) return { inline: it.inline };
+  if (!('items' in sub)) {
+    const extra = sub.t === 'rule' ? [] : sub.inline;
     return { inline: extra.length ? [...it.inline, { t: 'break' }, ...extra] : it.inline };
   }
-  return level1 ? { inline: it.inline, sub: { t: it.sub.t, items: flatItems(it.sub.items) } } : { inline: it.inline };
+  return level1 ? { inline: it.inline, sub: { t: sub.t, items: flatItems(sub.items) } } : { inline: it.inline };
 }
 
-function flatItems(items: readonly Item[]): Item[] {
+function flatItems(items: readonly LooseItem[]): Item[] {
   const out: Item[] = [];
   for (const it of items) {
     const { inline, sub } = itemParts(it, true);

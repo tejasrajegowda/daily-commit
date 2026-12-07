@@ -8,7 +8,7 @@ import * as fc from 'fast-check';
 import {
   DIALECT, PART_CAP_BYTES, read, readCounted, write, escapePlain, plainOf, wordCount,
   splitBody, joinBodies, entryAddress,
-  type Block, type Inline,
+  type Block, type Inline, type SubList,
 } from '../../src/rules/diaryDoc.ts';
 
 const fixture = (name: string) =>
@@ -89,12 +89,12 @@ const runArb: fc.Arbitrary<Inline> = fc.record({
 }));
 const inlineArb = fc.array(fc.oneof({ weight: 6, arbitrary: runArb }, { weight: 1, arbitrary: fc.constant<Inline>({ t: 'break' }) }), { maxLength: 6 });
 const kindArb = fc.constantFrom('ul' as const, 'ol' as const, 'tasks' as const);
-const itemsArb = (kind: 'ul' | 'ol' | 'tasks', sub: fc.Arbitrary<Block | undefined>) =>
+const itemsArb = (kind: 'ul' | 'ol' | 'tasks', sub: fc.Arbitrary<SubList | undefined>) =>
   fc.array(fc.record({ inline: inlineArb, done: fc.boolean(), sub }), { minLength: 1, maxLength: 4 })
     .map(items => items.map(it => ({
       inline: it.inline, ...(kind === 'tasks' ? { done: it.done } : {}), ...(it.sub ? { sub: it.sub } : {}),
     })));
-const list2Arb: fc.Arbitrary<Block> = kindArb.chain(t => itemsArb(t, fc.constant(undefined)).map(items => ({ t, items })));
+const list2Arb: fc.Arbitrary<SubList> = kindArb.chain(t => itemsArb(t, fc.constant(undefined)).map(items => ({ t, items })));
 const list1Arb: fc.Arbitrary<Block> = kindArb.chain(t =>
   itemsArb(t, fc.option(list2Arb, { nil: undefined })).map(items => ({ t, items })));
 const blockArb: fc.Arbitrary<Block> = fc.oneof(
@@ -180,14 +180,14 @@ test('a numbered list starts at 1 and counts up; any other number stays words', 
   assert.equal(write(read('1. a\n2. b\n3. c')), '1. a\n2. b\n3. c');
 });
 
-test('lists go two levels deep; deeper levels are written at the second level, every word kept', () => {
-  const deep: Block[] = [{ t: 'ul', items: [{ inline: [{ t: 'text', text: 'one' }], sub: { t: 'ul', items: [
+test('lists go two levels deep; deeper levels (untyped input only) are written at the second level, every word kept', () => {
+  const deep = [{ t: 'ul', items: [{ inline: [{ t: 'text', text: 'one' }], sub: { t: 'ul', items: [
     { inline: [{ t: 'text', text: 'two' }], sub: { t: 'ol', items: [{ inline: [{ t: 'text', text: 'three' }] }] } },
-    { inline: [{ t: 'text', text: 'four' }] }] } }] }];
+    { inline: [{ t: 'text', text: 'four' }] }] } }] }] as unknown as Block[];
   const md = write(deep);
   assert.equal(md, '- one\n  - two\n  - three\n  - four');
   assert.equal(plainOf(md), 'one\ntwo\nthree\nfour');
-  const odd: Block[] = [{ t: 'ul', items: [{ inline: [{ t: 'text', text: 'item' }], sub: { t: 'p', inline: [{ t: 'text', text: 'under' }] } }] }];
+  const odd = [{ t: 'ul', items: [{ inline: [{ t: 'text', text: 'item' }], sub: { t: 'p', inline: [{ t: 'text', text: 'under' }] } }] }] as unknown as Block[];
   assert.equal(plainOf(write(odd)), 'item\nunder');
 });
 
@@ -490,4 +490,20 @@ test('splitBody: a block over the cap is cut inside itself and joins back to the
   assert.throws(() => splitBody('abc', 3), RangeError);
   assert.throws(() => splitBody('abc', Number.NaN), RangeError);
   assert.deepEqual(splitBody('abcd', 4), ['abcd']);
+});
+
+test('the Block type holds only what dialect 1 can write: two list levels, and only a list under an item', () => {
+  const two: Block = { t: 'ul', items: [{ inline: [t('one')], sub: { t: 'tasks', items: [{ inline: [t('two')], done: true }] } }] };
+  assert.equal(write([two]), '- one\n  - [x] two');
+  const third: Block = { t: 'ul', items: [{ inline: [t('a')], sub: { t: 'ul', items: [
+    // @ts-expect-error: a third level does not compile
+    { inline: [t('b')], sub: { t: 'ul', items: [{ inline: [t('c')] }] } }] } }] };
+  // @ts-expect-error: a line across under an item does not compile
+  const rule: Block = { t: 'ul', items: [{ inline: [t('a')], sub: { t: 'rule' } }] };
+  // @ts-expect-error: a paragraph under an item does not compile
+  const para: Block = { t: 'ul', items: [{ inline: [t('a')], sub: { t: 'p', inline: [t('b')] } }] };
+  // untyped input that slips past the type still keeps every word
+  assert.equal(plainOf(write([third])), 'a\nb\nc');
+  assert.equal(plainOf(write([para])), 'a\nb');
+  assert.equal(plainOf(write([rule])), 'a');
 });
