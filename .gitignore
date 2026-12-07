@@ -25,6 +25,10 @@ android/build/
 android/.gradle/
 android/local.properties
 android/capacitor-cordova-android-plugins/
+# the Windows app: the desktop copy of the page, cargo's output and Tauri's generated schemas
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
 .gradle/
 
 # ── Editor and OS noise ──

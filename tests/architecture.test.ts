@@ -77,12 +77,12 @@ describe('dependency rule', () => {
     }
   });
 
-  // device/ is the one boundary to the phone: Capacitor, itself, and only the types it serves.
+  // device/ is the one boundary to the phone and the PC: Capacitor, Tauri's API, itself, and only the types it serves.
   // and the base64url the bridge carries bytes in (pure, no secret)
   const DEVICE_MAY_IMPORT = new Set(['app/context.ts', 'record/files.ts', 'vault/plugin.ts', 'vault/encoding.ts']);
   function deviceBreaks(file: string, src: string): string[] {
     return specsIn(src).filter(spec => {
-      if (spec.startsWith('@capacitor/')) return false;
+      if (spec.startsWith('@capacitor/') || spec.startsWith('@tauri-apps/api/')) return false;
       if (!spec.startsWith('.')) return true;
       const to = relative(SRC, join(file, '..', spec)).split(sep).join('/');
       return !(to.startsWith('device/') || DEVICE_MAY_IMPORT.has(to));
@@ -93,6 +93,9 @@ describe('dependency rule', () => {
     const sample = join(SRC, 'device', 'sample.ts');
     assert.deepEqual(deviceBreaks(sample, "import { openModel } from '../record/read.ts';\nimport x from 'left-pad';\nimport type { DevicePort } from '../app/context.ts';"),
       ['imports ../record/read.ts', 'imports left-pad']);
+    // the PC's boundary (Task 7.1): Tauri's own API, never one of its plugins (each is a way past the shell's walls)
+    assert.deepEqual(deviceBreaks(sample, "import { invoke } from '@tauri-apps/api/core';\nimport { open } from '@tauri-apps/plugin-shell';\nimport { fetch } from '@tauri-apps/plugin-http';"),
+      ['imports @tauri-apps/plugin-shell', 'imports @tauri-apps/plugin-http']);
     for (const f of all.filter(f => area(f) === 'device')) assert.deepEqual(deviceBreaks(f, readFileSync(f, 'utf8')), [], relative(SRC, f));
   });
 

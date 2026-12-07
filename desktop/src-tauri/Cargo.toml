@@ -1,0 +1,33 @@
+# The Windows app (D-44): the same built page in WebView2, behind the walls of src/walls.rs.
+# One workspace: later crates (the key store, the one network crate) join it as members under crates/.
+[workspace]
+members = ["."]
+resolver = "3"
+
+[package]
+name = "daily-commit-desktop"
+version = "0.1.1"
+description = "Daily Commit for Windows"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "=2.7.6", features = [] }
+
+[dependencies]
+# Versions proven in spike 0D.1 (tauri 2.12.7 / wry 0.57.4, pinned in Cargo.lock); no plugins at all.
+tauri = { version = "=2.12.7", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Only for SmartScreen (ICoreWebView2Settings8), which neither wry nor Tauri exposes.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "=0.39.1"
+windows-core = "0.62"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
+panic = "abort"

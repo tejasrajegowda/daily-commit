@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="14 14 80 80" width="1024" height="1024">
+  <!-- The sun on the horizon, as on the phone's launcher icon: morning teal on the left, evening gold on the right. -->
+  <defs>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="54" cy="68" r="48">
+      <stop offset="0" stop-color="#9CCFD6" stop-opacity="0.34"/>
+      <stop offset="0.45" stop-color="#9CCFD6" stop-opacity="0.10"/>
+      <stop offset="1" stop-color="#9CCFD6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" gradientUnits="userSpaceOnUse" x1="26" y1="52" x2="82" y2="52">
+      <stop offset="0" stop-color="#74CDE1"/>
+      <stop offset="0.5" stop-color="#C7D8C8"/>
+      <stop offset="1" stop-color="#DFB773"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="80" height="80" rx="18" fill="#000000"/>
+  <path d="M14,14h80v54h-80z" fill="url(#glow)"/>
+  <path d="M26,66a28,28 0 0 1 56 0z" fill="url(#sun)"/>
+  <path d="M20,66.5h68" stroke="#E6EAF2" stroke-opacity="0.42" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M30,75h48" stroke="#E6EAF2" stroke-opacity="0.10" stroke-width="2" stroke-linecap="round"/>
+</svg>

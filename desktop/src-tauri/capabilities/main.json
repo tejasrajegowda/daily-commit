@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "The main window may call only the app's own commands, each listed here by the task that adds it. None yet.",
+  "windows": ["main"],
+  "permissions": []
+}
