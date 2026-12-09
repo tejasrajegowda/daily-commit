@@ -25,7 +25,8 @@ async function app() {
   let sync: AppSync | undefined;
   // the PC's transport: Google hands a refresh token back at the sign-in, kept through the app's keeper
   drive.onCall = async call => {
-    if (call === 'authorize') await sync?.tokens()?.keep(TOKEN);
+    // a sign-in happens only when no token is kept, as the PC's transport does
+    if (call === 'authorize' && (await sync?.tokens()?.read()) === undefined) await sync?.tokens()?.keep(TOKEN);
   };
   sync = appSync({ core: r.core, random: systemRandom, drive: async () => drive });
   let endBudget: () => void = () => {};
@@ -62,12 +63,12 @@ test('a token given while sync is turned on is sealed into sync_refresh once the
   assert.equal(await a.sync.tokens()?.read(), TOKEN);
 });
 
-test('locked: no keeper and the transport told to drop its tokens; unlocked again: the sealed token opens', async () => {
+test('locked: nothing opens the sealed token and the transport is told to drop its tokens; unlocked again: it opens', async () => {
   const a = await app();
   assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
   await a.sync.settled();
   await a.lock();
-  assert.equal(a.sync.tokens(), undefined);
+  assert.equal(await a.sync.tokens()?.read(), undefined, 'nothing opens it while locked');
   assert.ok(a.drive.released >= 1, 'release at the lock');
   await a.unlock();
   await a.sync.settled();
@@ -81,4 +82,32 @@ test('forgetting the account here clears the sealed token', async () => {
   await a.sync.tokens()?.clear();
   assert.equal(await readSync(a.db, 'refresh'), undefined);
   assert.equal(await a.sync.tokens()?.read(), undefined);
+});
+
+test('a token given while no record is open (a fresh PC joining) waits in memory, survives the unlock and is sealed then', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  await a.lock();
+  const before = await readSync(a.db, 'refresh');
+  const keeper = a.sync.tokens();
+  assert.ok(keeper !== undefined, 'a sign-in before the record is open still has somewhere to keep its token');
+  await keeper.keep('CANARY-refresh-2');
+  assert.equal(await readSync(a.db, 'refresh'), before, 'nothing written while nothing can seal it');
+  assert.equal(await keeper.read(), 'CANARY-refresh-2');
+  await a.unlock();
+  await a.sync.settled();
+  assert.notEqual(await readSync(a.db, 'refresh'), before, 'sealed once the master key is held');
+  assert.equal(await a.sync.tokens()?.read(), 'CANARY-refresh-2');
+});
+
+test('a lock drops a token still waiting in memory', async () => {
+  const a = await app();
+  await a.lock();
+  await a.sync.tokens()?.keep('CANARY-refresh-3');
+  await a.unlock();
+  await a.lock();
+  await a.unlock();
+  await a.sync.settled();
+  assert.notEqual(await a.sync.tokens()?.read(), 'CANARY-refresh-3');
 });

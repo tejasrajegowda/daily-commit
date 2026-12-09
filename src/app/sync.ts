@@ -167,8 +167,9 @@ export interface AppSync {
   /** whether anything of an unlocked session is held */
   holding(): boolean;
   /**
-   * The PC's sign-in refresh token (design §9.3): where the drive transport keeps it while the record is open, sealed
-   * under M into sync_refresh on a full device; undefined while locked.
+   * The PC's sign-in refresh token (design §9.3): where the drive transport keeps it, sealed under M into sync_refresh
+   * on a full device; with nothing to seal it under (no record open yet, as when a new PC joins) it waits in memory
+   * until the next unlock, and a lock drops it. undefined where there is no keeper.
    */
   tokens(): RefreshTokenKeeper | undefined;
   /**
@@ -470,8 +471,8 @@ export function appSync(deps: AppSyncDeps): AppSync {
     unlocked(keys) {
       held = keys === undefined ? undefined : 'wordsOff' in keys ? keys : { sync: keys.sync };
       dropPending();
-      refresh.drop();
-      // a words-off device keeps its token in its own copy (part 2b); until then it waits in memory for this session
+      // a token given before the record opened (a fresh PC joining) is sealed now on a full device; on a device without
+      // the words it stays in memory for this session
       void refresh.keys(keys !== undefined && !('wordsOff' in keys) ? keys.sync?.base : undefined).catch(() => {});
       void handle.onUnlock();
     },
@@ -522,7 +523,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
       await telling;
     },
     holding: () => handle.holding(),
-    tokens: () => (core.session ? refresh.keeper() : undefined),
+    tokens: () => refresh.keeper(),
     async approval(door) {
       const keys = held;
       if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return undefined;
