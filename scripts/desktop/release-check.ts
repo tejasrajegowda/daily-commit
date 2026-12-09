@@ -4,10 +4,14 @@
 // defaults kept with WebRTC and a proxy that leads nowhere, navigation and new windows refused in code, and
 // SmartScreen off before the window shows. The desktop copy of the built page is checked by the same rules as
 // the phone's, with the IPC origin as the only addition.
+// Task 7.3: the PC's one network part is the drive_sync crate: an HTTP or TLS crate reached from anywhere else, or a
+// Windows network feature named anywhere else, is refused; the OAuth client id is in the built app and in no
+// committed file (P9).
 // node scripts/desktop/release-check.ts → one line per problem, exit 1 if there is any.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, join, relative, sep } from 'node:path';
+import { runSync } from '../android/proc.ts';
 import { releaseProblems } from '../release-check.ts';
 
 /** The content policy proven in spike 0D.1 (Ruling T0-2): the page's own, plus Tauri's IPC origin. */
@@ -22,7 +26,20 @@ export const BROWSER_ARGS: readonly string[] = ['--force-webrtc-ip-handling-poli
 export const ALLOWED_PERMISSIONS: readonly string[] = [
   // the device copies under Windows Hello (Task 7.2)
   'allow-vault-status', 'allow-vault-enrol', 'allow-vault-unwrap', 'allow-vault-verify-code', 'allow-vault-remove',
+  // the Drive, the app's one network part (Task 7.3)
+  'allow-drive-status', 'allow-drive-unlock', 'allow-drive-lock', 'allow-drive-authorize', 'allow-drive-sign-in', 'allow-drive-list',
+  'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget',
 ];
+/** The one crate that may reach the network (design §7.4). */
+export const NETWORK_CRATE = 'drive_sync';
+/** Crates that speak HTTP or TLS, or hold the roots a TLS client trusts. */
+export const NETWORK_CRATES: readonly string[] = [
+  'ureq', 'ureq-proto', 'reqwest', 'hyper', 'hyper-util', 'hyper-rustls', 'hyper-tls', 'h2', 'h3', 'quinn', 'isahc', 'curl', 'curl-sys',
+  'attohttpc', 'minreq', 'surf', 'ehttp', 'ws', 'tungstenite', 'rustls', 'rustls-webpki', 'webpki', 'webpki-roots', 'rustls-native-certs',
+  'rustls-platform-verifier', 'native-tls', 'openssl', 'openssl-sys', 'schannel', 'security-framework', 'tokio-rustls', 'tokio-native-tls',
+];
+/** Windows API features that open a network path of their own (WinHTTP, WinINet, sockets, WinRT's HTTP client). */
+const NETWORK_FEATURES = ['Win32_Networking_WinHttp', 'Win32_Networking_WinInet', 'Win32_Networking_WinSock', 'Web_Http', 'Networking_Sockets'];
 /** Crate versions proven in spike 0D.1, pinned in the lockfile (T0-2 note). */
 export const PINNED_CRATES: readonly (readonly [string, string])[] = [['tauri', '2.12.7'], ['wry', '0.57.4']];
 /** Tauri features that open a path past the walls: the DevTools in a release, and the file-serving asset protocol. */
@@ -167,6 +184,106 @@ export function sourceProblems(src: { readonly main: string; readonly walls: str
   return problems;
 }
 
+/** The parts of `cargo metadata --format-version 1` the network check reads. */
+export interface CargoMetadata {
+  readonly workspace_members: readonly string[];
+  readonly packages: readonly { readonly id: string; readonly name: string; readonly manifest_path?: string }[];
+  readonly resolve: { readonly nodes: { readonly id: string; readonly deps: { readonly pkg: string; readonly dep_kinds: readonly { readonly kind: string | null }[] }[] }[] };
+}
+
+/**
+ * Every HTTP or TLS crate the app reaches without going through drive_sync: from each workspace member (drive_sync
+ * itself left out), along normal dependencies only (`cargo tree -e normal`'s graph), never entering drive_sync.
+ */
+export function networkCrateProblems(meta: CargoMetadata): string[] {
+  const names = new Map(meta.packages.map(p => [p.id, p.name]));
+  const nodes = new Map(meta.resolve.nodes.map(n => [n.id, n]));
+  const network = meta.workspace_members.find(m => names.get(m) === NETWORK_CRATE);
+  if (network === undefined) return [`cargo metadata: no ${NETWORK_CRATE} in the workspace (the graph could not be read)`];
+  const problems = new Set<string>();
+  for (const member of meta.workspace_members.filter(m => m !== network)) {
+    const seen = new Set<string>([member]);
+    const queue: string[][] = [[member]];
+    while (queue.length > 0) {
+      const path = queue.shift()!;
+      for (const dep of nodes.get(path[path.length - 1]!)?.deps ?? []) {
+        if (!dep.dep_kinds.some(k => k.kind === null) || dep.pkg === network || seen.has(dep.pkg)) continue;
+        seen.add(dep.pkg);
+        const name = names.get(dep.pkg) ?? dep.pkg;
+        const route = [...path, dep.pkg].map(id => names.get(id) ?? id);
+        if (NETWORK_CRATES.includes(name)) problems.add(`Cargo: ${name} is reached outside ${NETWORK_CRATE} (${route.join(' → ')})`);
+        queue.push([...path, dep.pkg]);
+      }
+    }
+  }
+  return [...problems];
+}
+
+/** Windows network features named in any Cargo.toml but drive_sync's (paths with "/"). */
+export function networkFeatureProblems(cargoTomls: ReadonlyMap<string, string>): string[] {
+  const problems: string[] = [];
+  for (const [path, text] of cargoTomls) {
+    if (path.endsWith(`crates/${NETWORK_CRATE}/Cargo.toml`)) continue;
+    for (const f of NETWORK_FEATURES) if (new RegExp(`"${f}"`).test(text)) problems.push(`${path}: the ${f} feature (network code belongs in ${NETWORK_CRATE} only)`);
+  }
+  return problems;
+}
+
+/** P9: a client id from .local is in the built app, and no committed file holds one. Problems name files, never an id. */
+export function clientProblems(c: { readonly ids: readonly string[]; readonly exe: Uint8Array | undefined; readonly tracked: readonly string[] }): string[] {
+  const problems: string[] = [];
+  if (c.ids.length === 0) problems.push('.local/google-oauth.json: no Desktop client id (the build puts it in; P9)');
+  if (c.exe === undefined) problems.push('the built app is missing: run a release build first');
+  else if (c.ids.length > 0 && !c.ids.some(id => Buffer.from(c.exe!).includes(Buffer.from(id, 'utf8')))) problems.push('the OAuth client id is not in the built app (it can\'t sign in)');
+  for (const file of c.tracked) problems.push(`${file}: a committed file holds an OAuth client id (P9: .local only)`);
+  return problems;
+}
+
+/** The Desktop client ids in .local (the owner's project's, and the tests project's), as Google's downloaded files hold them. */
+export function localClientIds(root: string): string[] {
+  const ids: string[] = [];
+  for (const name of ['google-oauth.json', 'google-oauth.tests.json']) {
+    const p = join(root, '.local', name);
+    if (!existsSync(p)) continue;
+    try {
+      const id = (JSON.parse(readFileSync(p, 'utf8')) as { installed?: { client_id?: unknown } }).installed?.client_id;
+      if (typeof id === 'string' && id.length > 0) ids.push(id);
+    } catch { /* an unreadable file holds no id */ }
+  }
+  return ids;
+}
+
+const CARGO = join(process.env.CARGO_HOME ?? join(homedir(), '.cargo'), 'bin', 'cargo.exe');
+/** The graph as built for the PC, as `cargo tree` reads it (a crate Tauri takes only on Android or iOS, reqwest, is never built here). */
+const WINDOWS_TARGET = 'x86_64-pc-windows-msvc';
+
+/** The network checks on the repo's own crates: cargo's resolved graph (no compile) and every Cargo.toml's features. */
+export function networkProblems(root: string): string[] {
+  const tauri = join(root, 'desktop', 'src-tauri');
+  const r = runSync(CARGO, ['metadata', '--format-version', '1', '--locked', '--filter-platform', WINDOWS_TARGET, '--manifest-path', join(tauri, 'Cargo.toml')], { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  let meta: CargoMetadata | undefined;
+  try { meta = r.status === 0 ? JSON.parse(String(r.stdout)) as CargoMetadata : undefined; } catch { meta = undefined; }
+  const tomls = new Map<string, string>([['desktop/src-tauri/Cargo.toml', readFileSync(join(tauri, 'Cargo.toml'), 'utf8')]]);
+  const crates = join(tauri, 'crates');
+  if (existsSync(crates)) for (const c of readdirSync(crates)) {
+    const p = join(crates, c, 'Cargo.toml');
+    if (existsSync(p)) tomls.set(`desktop/src-tauri/crates/${c}/Cargo.toml`, readFileSync(p, 'utf8'));
+  }
+  return [...(meta ? networkCrateProblems(meta) : ['cargo metadata failed: the dependency graph could not be read']), ...networkFeatureProblems(tomls)];
+}
+
+/** The client checks on a release build in the repo at `root`. */
+export function builtProblems(root: string): string[] {
+  const ids = localClientIds(root);
+  const exePath = join(root, 'desktop', 'src-tauri', 'target', 'release', 'daily-commit-desktop.exe');
+  const tracked = new Set<string>();
+  for (const id of ids) {
+    const g = runSync('git', ['grep', '-l', '-F', '-e', id], { cwd: root, encoding: 'utf8', windowsHide: true });
+    for (const f of String(g.stdout ?? '').split(/\r?\n/).filter(Boolean)) tracked.add(f);
+  }
+  return clientProblems({ ids, exe: existsSync(exePath) ? readFileSync(exePath) : undefined, tracked: [...tracked] });
+}
+
 const META_CSP = /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")([^"]*)(")/i;
 
 /** The desktop copy of a built page: its meta policy's connect-src gains the IPC origin (T0-2). */
@@ -255,12 +372,13 @@ export function shellProblems(root: string): string[] {
     ...configProblems(readShell(root, installedWryFeatures(lock))),
     ...lockProblems(lock),
     ...sourceProblems({ main: read('src/main.rs'), walls: read('src/walls.rs'), build: read('build.rs') }),
+    ...networkProblems(root),
     ...(existsSync(dist) ? desktopPageProblems(readBuilt(dist)) : ['desktop/dist: missing (node scripts/desktop/build.ts writes it)']),
   ];
 }
 
 if (import.meta.main) {
-  const problems = shellProblems('.');
+  const problems = [...shellProblems('.'), ...builtProblems('.')];
   for (const p of problems) console.log(p);
   console.log(problems.length ? `desktop release check: ${problems.length} problem(s)` : 'desktop release check: clean');
   process.exitCode = problems.length ? 1 : 0;

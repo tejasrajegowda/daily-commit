@@ -10,7 +10,7 @@ import { utf8Bytes } from './encoding.ts';
 const PREFIX = utf8Bytes('dc1');
 const MAX_PART = 0xffff;
 
-export const PURPOSES = Object.freeze({ env: 'env', wrap: 'wrap', dk: 'dk', devkeys: 'devkeys' } as const);
+export const PURPOSES = Object.freeze({ env: 'env', wrap: 'wrap', dk: 'dk', devkeys: 'devkeys', refresh: 'refresh' } as const);
 
 /** The AAD for a list of parts, the purpose first. */
 export function aad(parts: readonly string[]): Uint8Array<ArrayBuffer> {
@@ -46,6 +46,11 @@ export function dkAad(v: number, dataKeyId: string, kid: string): Uint8Array<Arr
 /** A device's own signing and box keys at rest, under the key derived from the master key for them. */
 export function devkeysAad(v: number, k: string): Uint8Array<ArrayBuffer> {
   return aad([PURPOSES.devkeys, String(v), k]);
+}
+
+/** A sign-in refresh token at rest, under the key derived from the master key for it: bound to the purpose it was granted for. */
+export function refreshAad(v: number, k: string, purpose: string): Uint8Array<ArrayBuffer> {
+  return aad([PURPOSES.refresh, String(v), k, purpose]);
 }
 
 /** JSON with every object's keys sorted, at every depth; arrays keep their order. */

@@ -583,6 +583,8 @@ dependencies = [
 name = "daily-commit-desktop"
 version = "0.1.1"
 dependencies = [
+ "base64 0.21.7",
+ "drive_sync",
  "hello_keys",
  "serde",
  "serde_json",

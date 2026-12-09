@@ -1,8 +1,10 @@
 // The one way to run cargo and the Tauri CLI for the Windows app, behind the memory gate.
 // node scripts/desktop/build.ts test    → web build, the desktop copy of the page, `cargo test` on every crate of desktop/src-tauri.
-// node scripts/desktop/build.ts release → web build, the desktop copy, the release check, `tauri build --no-bundle`,
-//   then the start-up probe: the built app started once with a throwaway WebView2 folder, which fails on any
-//   content-policy violation, a page that doesn't draw, another origin, or SmartScreen left on.
+// node scripts/desktop/build.ts release [--tests-client] → web build, the desktop copy, the release check,
+//   `tauri build --no-bundle` with the Desktop OAuth client put in from .local (P9; the tests project's with
+//   --tests-client), then the start-up probe: the built app started once with a throwaway WebView2 folder, which fails
+//   on any content-policy violation, a page that doesn't draw, another origin, or SmartScreen left on; then the check
+//   that the client id is in the built app and in no committed file.
 // The Tauri CLI runs from Node (under PowerShell 5.1 its stderr "Info" line fails the command; Ruling T0-9).
 // cargo's output goes to .local/logs/ and only the last lines are printed. Nothing is left running afterwards.
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -11,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { GB, waitForRoom } from '../android/memory.ts';
 import { runSync, runSyncCommand, startChild } from '../android/proc.ts';
 import { webBuildEnv } from '../android/build.ts';
-import { shellProblems, withIpc } from './release-check.ts';
+import { builtProblems, shellProblems, withIpc } from './release-check.ts';
 
 const TAURI_DIR = join('desktop', 'src-tauri');
 const DESKTOP_DIST = join('desktop', 'dist');
@@ -20,6 +22,20 @@ const TAIL_LINES = 25;
 /** Parallel rustc jobs: enough to build in minutes, few enough to stay inside one build slot. */
 const JOBS = '4';
 const PROBE_TIMEOUT_MS = 90_000;
+
+/**
+ * P9: the Desktop OAuth client from Google's downloaded file (`installed.client_id` / `client_secret`), as the two
+ * environment variables drive_sync reads at compile time; undefined for a file of another shape. Never printed.
+ */
+export function clientEnv(text: string): { DC_OAUTH_ID: string; DC_OAUTH_SECRET: string } | undefined {
+  try {
+    const c = (JSON.parse(text) as { installed?: { client_id?: unknown; client_secret?: unknown } }).installed;
+    const id = c?.client_id, secret = c?.client_secret;
+    return typeof id === 'string' && id !== '' && typeof secret === 'string' && secret !== '' ? { DC_OAUTH_ID: id, DC_OAUTH_SECRET: secret } : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Adds up every `test result:` line cargo prints (one per test binary). */
 export function cargoTestSummary(output: string): { passed: number; failed: number; ignored: number; suites: number } {
@@ -119,10 +135,16 @@ async function probe(env: Record<string, string>): Promise<number> {
   return code === 0 && verdict.pass === true ? 0 : 1;
 }
 
-async function main(mode: string | undefined): Promise<number> {
+async function main(mode: string | undefined, testsClient: boolean): Promise<number> {
   if (mode !== 'test' && mode !== 'release') {
-    console.log('usage: node scripts/desktop/build.ts test|release');
+    console.log('usage: node scripts/desktop/build.ts test|release [--tests-client]');
     return 2;
+  }
+  const clientFile = join('.local', testsClient ? 'google-oauth.tests.json' : 'google-oauth.json');
+  const client = mode === 'release' && existsSync(clientFile) ? clientEnv(readFileSync(clientFile, 'utf8')) : undefined;
+  if (mode === 'release' && client === undefined) {
+    console.log(`missing: .local/${testsClient ? 'google-oauth.tests.json' : 'google-oauth.json'} with a Desktop client (P9)`);
+    return 1;
   }
   const env = toolEnv();
   if (runSync(CARGO, ['--version'], { env, stdio: 'ignore', windowsHide: true }).status !== 0) {
@@ -145,13 +167,19 @@ async function main(mode: string | undefined): Promise<number> {
     console.log(problems.length ? `desktop release check: ${problems.length} problem(s)` : 'desktop release check: clean');
     if (problems.length) return 1;
     const cli = join('node_modules', '@tauri-apps', 'cli', 'tauri.js');
-    const r = await logged('tauri-build', process.execPath, [join('..', cli), 'build', '--no-bundle', '--', '-j', JOBS, ...lockFlag], dirname(TAURI_DIR), env);
+    const r = await logged('tauri-build', process.execPath, [join('..', cli), 'build', '--no-bundle', '--', '-j', JOBS, ...lockFlag], dirname(TAURI_DIR), { ...env, ...client });
     code = r.code;
     if (code === 0) code = await probe(env);
+    if (code === 0) {
+      const built = builtProblems('.');
+      for (const p of built) console.log(p);
+      console.log(built.length ? `built app check: ${built.length} problem(s)` : `built app check: clean (${testsClient ? 'tests project' : 'owner project'} client)`);
+      if (built.length) code = 1;
+    }
   }
   return code;
 }
 
 if (import.meta.main) {
-  process.exitCode = await main(process.argv[2]);
+  process.exitCode = await main(process.argv[2], process.argv.includes('--tests-client'));
 }

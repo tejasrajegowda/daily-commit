@@ -68,12 +68,14 @@ test('an answer the Rust side never sends is refused, never passed on', async ()
   await assert.rejects(odd.verifyCode('123456'), /answer/);
 });
 
-test('the commands the page calls are the ones the shell declares, handles and allows, and no others', () => {
+test('every vault command the page calls is declared, handled and allowed by the shell (the full list: desktopDrive.test.ts)', () => {
   assert.deepEqual([...VAULT_COMMANDS], ['vault_status', 'vault_enrol', 'vault_unwrap', 'vault_verify_code', 'vault_remove']);
   const declared = [...(/const COMMANDS: &\[&str\] = &\[([^\]]*)\]/.exec(read('desktop/src-tauri/build.rs'))?.[1] ?? '').matchAll(/"([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual(declared, [...VAULT_COMMANDS]);
   const handled = (/generate_handler!\[([^\]]*)\]/.exec(read('desktop/src-tauri/src/main.rs'))?.[1] ?? '').split(',').map(s => s.trim()).filter(Boolean);
-  assert.deepEqual(handled, [...VAULT_COMMANDS]);
   const cap = JSON.parse(read('desktop/src-tauri/capabilities/main.json')) as { permissions: string[] };
-  assert.deepEqual(cap.permissions, VAULT_COMMANDS.map(c => `allow-${c.replaceAll('_', '-')}`));
+  for (const c of VAULT_COMMANDS) {
+    assert.ok(declared.includes(c), c);
+    assert.ok(handled.includes(c), c);
+    assert.ok(cap.permissions.includes(`allow-${c.replaceAll('_', '-')}`), c);
+  }
 });

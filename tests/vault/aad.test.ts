@@ -15,7 +15,7 @@ test('an AAD is "dc1", then each part behind its 2-byte big-endian length', () =
 
 test('the purposes are frozen, and exactly these', () => {
   assert.ok(Object.isFrozen(PURPOSES));
-  assert.deepEqual({ ...PURPOSES }, { env: 'env', wrap: 'wrap', dk: 'dk', devkeys: 'devkeys' });
+  assert.deepEqual({ ...PURPOSES }, { env: 'env', wrap: 'wrap', dk: 'dk', devkeys: 'devkeys', refresh: 'refresh' });
 });
 
 test('golden: an observation, bound to its habit and date', () => {

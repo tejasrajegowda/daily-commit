@@ -43,12 +43,12 @@ export const PURPOSES = {
   winhello: 'dc/winhello/v1',
   /** hashed (SHA-256) into the fixed challenge Windows Hello signs, in Rust (desktop/src-tauri/crates/hello_keys) */
   winhelloChallenge: 'dc/winhello/challenge/v1',
+  /** HKDF info: the key that seals the PC's sign-in refresh token at rest on a full device, from the master key (sync/keys/refreshToken.ts) */
+  refresh: 'dc/refresh/v1',
 } as const;
 
 /** Kept for work to come: nothing else may use these. */
 export const RESERVED = {
-  /** the desktop app's sign-in refresh token, inside its wrap */
-  refresh: 'dc/refresh/v1',
   /** calendar event ids made from the app's own ids */
   calId: 'dc/calid/v1',
   /** the sealed marker on a calendar event the app wrote */

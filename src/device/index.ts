@@ -31,16 +31,19 @@ export async function devicePort(
 
 /**
  * The way to Google Drive for sync, or none where there is none: inside the Android app it is the
- * DriveSync plugin, loaded only there; a browser has no Drive transport and never loads Capacitor. The PC has none
- * yet (its own network part is Task 7.3).
+ * DriveSync plugin, inside the Windows app the shell's own network part (desktop/drive.ts, Task 7.3), each loaded
+ * only there; a browser has no Drive transport and never loads Capacitor or Tauri.
  */
 export async function driveTransport(
   g: Bridges = globalThis as Bridges,
   options: DriveOptions = {},
   loadAndroid: (options: DriveOptions) => Promise<DriveTransport> = o => import('./android.ts').then(m => m.androidDrive(o)),
+  loadWindows: (options: DriveOptions) => Promise<DriveTransport> = o => import('./desktop/drive.ts').then(m => m.tauriDrive(o)),
 ): Promise<DriveTransport | undefined> {
-  if (platformOf(g) !== 'android') return undefined;
-  return loadAndroid(options);
+  const platform = platformOf(g);
+  if (platform === 'android') return loadAndroid(options);
+  if (platform === 'windows') return loadWindows(options);
+  return undefined;
 }
 
 /**

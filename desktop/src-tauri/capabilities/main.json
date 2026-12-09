@@ -1,7 +1,27 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The main window may call only the app's own commands, each listed here by the task that adds it: the device copies (Task 7.2).",
-  "windows": ["main"],
-  "permissions": ["allow-vault-status", "allow-vault-enrol", "allow-vault-unwrap", "allow-vault-verify-code", "allow-vault-remove"]
+  "description": "The main window may call only the app's own commands, each listed here by the task that adds it: the device copies (Task 7.2), the Drive (Task 7.3).",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-vault-status",
+    "allow-vault-enrol",
+    "allow-vault-unwrap",
+    "allow-vault-verify-code",
+    "allow-vault-remove",
+    "allow-drive-status",
+    "allow-drive-unlock",
+    "allow-drive-lock",
+    "allow-drive-authorize",
+    "allow-drive-sign-in",
+    "allow-drive-list",
+    "allow-drive-generate-ids",
+    "allow-drive-create",
+    "allow-drive-update",
+    "allow-drive-read",
+    "allow-drive-remove",
+    "allow-drive-forget"
+  ]
 }

@@ -31,6 +31,11 @@ export interface DriveTransport {
   remove(id: string): Promise<void>;
   /** Drops the token and the grant asked for on this device. Google's grant itself is never revoked. */
   forget(): Promise<void>;
+  /**
+   * The record locked: every token held in memory goes, never waiting on the network (D-4). Only where the app holds
+   * its own tokens (the PC); on the phone Play services holds them. The next authorize gets them again.
+   */
+  release?(): Promise<void>;
 }
 
 export class DriveFailed extends Error {
@@ -91,11 +96,23 @@ export function capacitorNetwork(plugin: Pick<DriveSyncPlugin, 'watchNetwork' | 
   };
 }
 
+/**
+ * The refresh token of a device that holds its own (the PC, design §9.3), kept sealed on that device: opened only while
+ * the record is unlocked, sealed again when Google gives a new one, dropped when sync forgets the account here.
+ */
+export interface RefreshTokenKeeper {
+  read(): Promise<string | undefined>;
+  keep(token: string): Promise<void>;
+  clear(): Promise<void>;
+}
+
 export interface DriveOptions {
   /** The account Google gave with an earlier grant, so a later authorize names it and no chooser appears. */
   readonly account?: string | null;
   /** Told the account each time Google gives one with a grant, so the caller can keep it. */
   readonly onAccount?: (account: string) => void;
+  /** The PC: where its refresh token is kept sealed; undefined while the record is locked (no keys to open it). */
+  readonly tokens?: () => RefreshTokenKeeper | undefined;
 }
 
 const KINDS: ReadonlySet<string> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected', 'proxy-password']);

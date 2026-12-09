@@ -44,7 +44,12 @@ test('a page inside the Windows app (Tauri\'s bridge on the page) gets the PC\'s
   assert.deepEqual([phones, pcs], [0, 0]);                    // a browser loads neither
   assert.equal((await devicePort(tauri, loadPhone, loadPc)).deviceModes, true);
   assert.deepEqual([phones, pcs], [0, 1]);
-  // no Drive or network watch on the PC until its own network part (Task 7.3)
-  assert.equal(await driveTransport(tauri, {}, async () => { throw new Error('loaded'); }), undefined);
+  // the PC's Drive is its own network part (Task 7.3), never the phone's; no network watch on the PC (no phone network callback)
+  const pcDrive = { pc: true } as unknown as Awaited<ReturnType<typeof driveTransport>> & object;
+  const seen: unknown[] = [];
+  const opts = { account: null };
+  assert.equal(await driveTransport(tauri, opts, async () => { throw new Error('loaded'); }, async o => { seen.push(o); return pcDrive; }), pcDrive);
+  assert.deepEqual(seen, [opts]);
+  assert.equal(await driveTransport({}, {}, async () => { throw new Error('loaded'); }, async () => { throw new Error('loaded'); }), undefined);
   assert.equal(await networkWatch(tauri, async () => { throw new Error('loaded'); }), undefined);
 });

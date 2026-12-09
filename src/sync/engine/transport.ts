@@ -28,6 +28,11 @@ export interface DriveTransport {
   remove(id: string): Promise<void>;
   /** Drops the token and the grant asked for on this device. Google's grant itself is never revoked. */
   forget(): Promise<void>;
+  /**
+   * The record locked: every token held in memory goes, never waiting on the network (D-4). Only where the app holds
+   * its own tokens (the PC); on the phone Play services holds them. The next authorize gets them again.
+   */
+  release?(): Promise<void>;
 }
 
 const KINDS: ReadonlySet<unknown> = new Set<DriveError>(['offline', 'auth', 'quota', 'missing', 'server', 'refused', 'inspected', 'proxy-password']);

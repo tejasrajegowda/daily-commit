@@ -22,6 +22,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # the device copies under Windows Hello (Task 7.2)
 hello_keys = { path = "crates/hello_keys" }
+# the one network part: Google sign-in and the Drive calls (Task 7.3)
+drive_sync = { path = "crates/drive_sync" }
+base64 = "0.21"
 zeroize = "=1.9.2"
 
 # Only for SmartScreen (ICoreWebView2Settings8), which neither wry nor Tauri exposes.

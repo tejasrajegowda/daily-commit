@@ -8,10 +8,17 @@
 mod probe;
 mod walls;
 
+use base64::Engine;
+use drive_sync::drive::{Drive, RealClock, RealPause};
+use drive_sync::error::Kind;
+use drive_sync::http::UreqHttp;
+use drive_sync::oauth::{self, Client, DRIVE, Secret};
 use hello_keys::hello::WindowsHello;
 use hello_keys::{KeyStore, StoreError, wire};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewWindowBuilder};
 use tauri::{Manager, State};
 use zeroize::Zeroize;
@@ -74,6 +81,149 @@ async fn vault_remove(vault: State<'_, Vault>, mode: String) -> Result<(), Strin
     on_store(&vault, move |s| s.remove(mode)).await
 }
 
+/// The PC's Drive (Task 7.3): the one network part, one call at a time. `generation` moves at every lock, so a sign-in
+/// waiting in the browser (which holds no lock on the Drive) stops, and what it got after a lock is dropped.
+struct DriveState {
+    drive: Arc<Mutex<Drive>>,
+    generation: Arc<AtomicU64>,
+}
+
+/// How long a sign-in waits for the browser.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// Bytes cross the bridge as base64url, padded or not.
+const B64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+    &base64::alphabet::URL_SAFE,
+    base64::engine::GeneralPurposeConfig::new().with_encode_padding(false).with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+);
+
+/// Runs a Drive call off the window's thread (a call waits on the network); a refusal is its kind's word only.
+async fn on_drive<T: Send + 'static>(state: &DriveState, call: impl FnOnce(&mut Drive) -> Result<T, Kind> + Send + 'static) -> Result<T, String> {
+    let drive = state.drive.clone();
+    tauri::async_runtime::spawn_blocking(move || call(&mut drive.lock().unwrap_or_else(|e| e.into_inner())))
+        .await
+        .map_err(|_| Kind::Refused.id().to_owned())?
+        .map_err(|k| k.id().to_owned())
+}
+
+fn bytes_of(text: &str) -> Result<Vec<u8>, String> {
+    B64.decode(text).map_err(|_| Kind::Refused.id().to_owned())
+}
+
+#[tauri::command]
+async fn drive_status(drive: State<'_, DriveState>) -> Result<Value, String> {
+    on_drive(&drive, |d| Ok(serde_json::json!({ "signedIn": d.holds(&DRIVE) }))).await
+}
+
+/// The refresh token the page opened at unlock (it keeps it sealed between unlocks).
+#[tauri::command]
+async fn drive_unlock(drive: State<'_, DriveState>, refresh: String) -> Result<(), String> {
+    let refresh = Secret::new(refresh);
+    on_drive(&drive, move |d| {
+        d.unlock(&DRIVE, refresh);
+        Ok(())
+    })
+    .await
+}
+
+/// The record locked: a waiting sign-in stops, and every token goes.
+#[tauri::command]
+async fn drive_lock(drive: State<'_, DriveState>) -> Result<(), String> {
+    drive.generation.fetch_add(1, Ordering::SeqCst);
+    on_drive(&drive, |d| {
+        d.lock();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn drive_authorize(drive: State<'_, DriveState>) -> Result<Value, String> {
+    on_drive(&drive, |d| {
+        Ok(match d.authorize(&DRIVE)? {
+            Some(keep) => serde_json::json!({ "keep": keep.expose() }),
+            None => serde_json::json!({}),
+        })
+    })
+    .await
+}
+
+/// Google's sign-in page in the system browser, then the code exchanged; answers the refresh token to be kept sealed.
+#[tauri::command]
+async fn drive_sign_in(drive: State<'_, DriveState>) -> Result<Value, String> {
+    let (store, generation) = (drive.drive.clone(), drive.generation.clone());
+    let started = generation.load(Ordering::SeqCst);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Value, Kind> {
+        let (http, client): (_, Option<Client>) = {
+            let d = store.lock().unwrap_or_else(|e| e.into_inner());
+            (d.http(), d.client())
+        };
+        let client = client.ok_or(Kind::Refused)?;
+        let stopped = || generation.load(Ordering::SeqCst) != started;
+        let tokens = oauth::sign_in_with(http.as_ref(), &client, &DRIVE, SIGN_IN_WAIT, &stopped, &mut |url: &str| oauth::open_browser(url))?;
+        let mut d = store.lock().unwrap_or_else(|e| e.into_inner());
+        if stopped() {
+            return Err(Kind::Auth); // locked meanwhile: what it got is dropped here
+        }
+        let keep = d.signed_in(&DRIVE, tokens)?;
+        Ok(serde_json::json!({ "keep": keep.expose() }))
+    })
+    .await
+    .map_err(|_| Kind::Refused.id().to_owned())?
+    .map_err(|k| k.id().to_owned())
+}
+
+#[tauri::command]
+async fn drive_list(drive: State<'_, DriveState>) -> Result<Value, String> {
+    on_drive(&drive, |d| {
+        let files: Vec<Value> = d.list()?.into_iter().map(|f| serde_json::json!({ "id": f.id, "name": f.name, "size": f.size })).collect();
+        Ok(serde_json::json!({ "files": files }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn drive_generate_ids(drive: State<'_, DriveState>, count: usize) -> Result<Value, String> {
+    on_drive(&drive, move |d| Ok(serde_json::json!({ "ids": d.generate_ids(count)? }))).await
+}
+
+#[tauri::command]
+async fn drive_create(drive: State<'_, DriveState>, id: String, name: String, bytes: String) -> Result<Value, String> {
+    let bytes = bytes_of(&bytes)?;
+    on_drive(&drive, move |d| Ok(serde_json::json!({ "result": if d.create(&id, &name, &bytes)? { "created" } else { "exists" } }))).await
+}
+
+#[tauri::command]
+async fn drive_update(drive: State<'_, DriveState>, id: String, bytes: String) -> Result<(), String> {
+    let bytes = bytes_of(&bytes)?;
+    on_drive(&drive, move |d| d.update(&id, &bytes)).await
+}
+
+/// A file Drive no longer has is refused as `missing`, as the phone's plugin does.
+#[tauri::command]
+async fn drive_read(drive: State<'_, DriveState>, id: String) -> Result<Value, String> {
+    on_drive(&drive, move |d| match d.read(&id)? {
+        Some(bytes) => Ok(serde_json::json!({ "bytes": B64.encode(bytes) })),
+        None => Err(Kind::Missing),
+    })
+    .await
+}
+
+#[tauri::command]
+async fn drive_remove(drive: State<'_, DriveState>, id: String) -> Result<(), String> {
+    on_drive(&drive, move |d| d.remove(&id)).await
+}
+
+/// Sync forgets the account here: the tokens go. Google's grant itself is never revoked (T0-6).
+#[tauri::command]
+async fn drive_forget(drive: State<'_, DriveState>) -> Result<(), String> {
+    on_drive(&drive, |d| {
+        d.forget(&DRIVE);
+        Ok(())
+    })
+    .await
+}
+
 fn main() {
     let probe_folder = probe::folder();
     tauri::Builder::default()
@@ -84,6 +234,10 @@ fn main() {
                 None => app.path().app_local_data_dir()?,
             };
             app.manage(Vault(Arc::new(Mutex::new(KeyStore::new(WindowsHello, copies.join(COPIES_FILE), HELLO_KEY_NAME)))));
+            app.manage(DriveState {
+                drive: Arc::new(Mutex::new(Drive::new(Arc::new(UreqHttp::system()), Client::built(), Box::new(RealPause), Box::new(RealClock::new())))),
+                generation: Arc::new(AtomicU64::new(0)),
+            });
             let cfg = app
                 .config()
                 .app
@@ -133,7 +287,10 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![vault_status, vault_enrol, vault_unwrap, vault_verify_code, vault_remove])
+        .invoke_handler(tauri::generate_handler![
+            vault_status, vault_enrol, vault_unwrap, vault_verify_code, vault_remove, drive_status, drive_unlock, drive_lock, drive_authorize,
+            drive_sign_in, drive_list, drive_generate_ids, drive_create, drive_update, drive_read, drive_remove, drive_forget
+        ])
         .run(tauri::generate_context!())
         .expect("the Windows app failed to start");
 }
