@@ -1,7 +1,7 @@
 # The Windows app (D-44): the same built page in WebView2, behind the walls of src/walls.rs.
 # One workspace: later crates (the key store, the one network crate) join it as members under crates/.
 [workspace]
-members = [".", "crates/hello_keys"]
+members = [".", "crates/hello_keys", "crates/drive_sync"]
 resolver = "3"
 
 [package]
