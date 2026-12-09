@@ -97,3 +97,27 @@ test('a new token replaces the old one', async () => {
   await held.keeper().keep('CANARY-refresh-2');
   assert.equal(await held.keeper().read(), 'CANARY-refresh-2');
 });
+
+test('a device without the words reads its copy\u2019s token; a new one is owed until the copy holds it; nothing is written to the row', async () => {
+  const row = memoryRow();
+  const held = heldRefresh(row);
+  await held.keys(undefined, new Map([['drive', TOKEN]]));
+  assert.equal(await held.keeper().read(), TOKEN);
+  assert.equal(held.owed(), undefined);
+  await held.keeper().keep('CANARY-refresh-2');
+  assert.equal(held.owed(), 'CANARY-refresh-2');
+  assert.equal(await held.keeper().read(), 'CANARY-refresh-2');
+  await held.keys(undefined, new Map([['drive', 'CANARY-refresh-2']]));   // confirmed into the copy
+  assert.equal(held.owed(), undefined);
+  assert.equal(row.writes, 0);
+  await held.keeper().clear();
+  assert.equal(await held.keeper().read(), undefined, 'a forgotten account is not offered again from the copy');
+  held.drop();
+  assert.equal(held.owed(), undefined);
+});
+
+test('a full device never owes a token to a copy', async () => {
+  const held = heldRefresh(memoryRow());
+  await held.keeper().keep(TOKEN);
+  assert.equal(held.owed(), undefined, 'waiting for M, not for a copy');
+});

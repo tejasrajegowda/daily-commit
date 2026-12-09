@@ -24,7 +24,7 @@ import type { SyncKeyVersion } from '../sync/format/skey.ts';
 import type { Secret } from '../vault/cipher.ts';
 import { decodeDataCopy, encodeDataCopy, openDataCopy, zeroDataCopy, type DataCopy, type WordsOffKeys } from '../vault/dataCopy.ts';
 import { enrolData, type DeviceAuth } from '../vault/devices.ts';
-import { fromBase64url } from '../vault/encoding.ts';
+import { fromBase64url, utf8Bytes } from '../vault/encoding.ts';
 import type { VaultPlugin } from '../vault/plugin.ts';
 import type { SyncMaster } from '../vault/keys.ts';
 import type { Random } from '../vault/random.ts';
@@ -172,6 +172,8 @@ export interface AppSync {
    * until the next unlock, and a lock drops it. undefined where there is no keeper.
    */
   tokens(): RefreshTokenKeeper | undefined;
+  /** a device without the words holds a new refresh token its copy doesn't yet: confirmNewKey puts it in */
+  owesToken(): boolean;
   /**
    * An approving full device's side of a join (design §3.4), over the Drive folder: undefined while sync isn't on here,
    * the record is locked, or this device holds no words. `door` opens M for the one approval (the device's own unlock,
@@ -471,9 +473,10 @@ export function appSync(deps: AppSyncDeps): AppSync {
     unlocked(keys) {
       held = keys === undefined ? undefined : 'wordsOff' in keys ? keys : { sync: keys.sync };
       dropPending();
-      // a token given before the record opened (a fresh PC joining) is sealed now on a full device; on a device without
-      // the words it stays in memory for this session
-      void refresh.keys(keys !== undefined && !('wordsOff' in keys) ? keys.sync?.base : undefined).catch(() => {});
+      // a token given before the record opened (a fresh PC joining) is sealed now on a full device; a device without the
+      // words reads the one its copy holds, and a new one is owed to its copy until confirmed (confirmNewKey)
+      if (keys !== undefined && 'wordsOff' in keys) void refresh.keys(undefined, keys.refresh ?? new Map()).catch(() => {});
+      else void refresh.keys(keys?.sync?.base).catch(() => {});
       void handle.onUnlock();
     },
     locking(budget) {
@@ -524,6 +527,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
     },
     holding: () => handle.holding(),
     tokens: () => refresh.keeper(),
+    owesToken: () => refresh.owed() !== undefined,
     async approval(door) {
       const keys = held;
       if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return undefined;
@@ -669,7 +673,8 @@ export function appSync(deps: AppSyncDeps): AppSync {
       const plugin = deps.plugin;
       if (keys === undefined || !('wordsOff' in keys) || !core.session || plugin === undefined) return { kind: 'Off' };
       const waiting = [...pending.values()].filter(v => !keys.s.has(v.id));
-      if (waiting.length === 0) return { kind: 'Nothing' };
+      const token = refresh.owed();
+      if (waiting.length === 0 && token === undefined) return { kind: 'Nothing' };
       const back = auth.mode === 'own-code' ? await plugin.verifyCode(auth.code) : await plugin.unwrap(auth.mode);
       if (back.kind !== 'Data') return { kind: 'NotConfirmed', why: back.kind };
       const lockedSince = (): boolean => held !== keys || !core.session;
@@ -692,7 +697,9 @@ export function appSync(deps: AppSyncDeps): AppSync {
         if (row === undefined || lockedSince()) return { kind: 'Off' };
         const had = copy;
         const added = waiting.filter(v => !had.s.some(x => x.id === v.id)).map(v => ({ id: v.id, madeAt: v.madeAt, key: v.key.slice() }));
-        next = { ...had, s: [...had.s, ...added] };
+        // an owed refresh token (design §9.3) joins the copy with the same gesture, beside the tokens it holds for other purposes
+        const tokens = token === undefined ? had.refresh : [...(had.refresh ?? []).filter(r => r.purpose !== 'drive').map(r => ({ purpose: r.purpose, token: r.token.slice() })), { purpose: 'drive', token: utf8Bytes(token) }];
+        next = { ...had, s: [...had.s, ...added], ...(tokens !== undefined ? { refresh: tokens } : {}) };
         confirming.add(next);
         const encoded = encodeDataCopy(next);
         let opened: WordsOffKeys;
@@ -714,6 +721,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
           pending.delete(v.id);
         }
         held = opened;
+        await refresh.keys(undefined, opened.refresh ?? new Map());   // the copy holds it now: no longer owed
       } finally {
         for (const c of [copy, next]) {
           if (c === undefined) continue;

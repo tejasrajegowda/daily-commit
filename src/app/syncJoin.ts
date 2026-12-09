@@ -8,6 +8,8 @@ import { driveErrorOf, type DriveError, type DriveTransport } from '../sync/engi
 import { Joiner, type JoinerState, type KeysAtRest, type LocalIdentity, type MasterDoor } from '../sync/keys/joinFlow.ts';
 import { passphraseJoin, type PassphraseJoined } from '../sync/keys/passphraseJoin.ts';
 import type { Secret } from '../vault/cipher.ts';
+import { utf8Bytes } from '../vault/encoding.ts';
+import type { RefreshTokenKeeper } from '../device/drive.ts';
 import { joinEnrolment, type JoinEnrolment } from '../vault/devices.ts';
 import type { DeviceMode, VaultPlugin } from '../vault/plugin.ts';
 import type { Random } from '../vault/random.ts';
@@ -78,6 +80,8 @@ export interface AppJoinDeps {
   readonly random: Random;
   /** a record of another vault: its locked export, saved before it is replaced (none from first run) */
   readonly exportLocked?: FinishJoinDeps['exportLocked'];
+  /** the PC's refresh-token keeper (app/sync.ts tokens): a PC joining without the words puts its token into its first copy */
+  readonly tokens?: () => RefreshTokenKeeper | undefined;
 }
 
 /** What the join gives the device unlock: a full device's M, or a words-off device's payload. */
@@ -112,10 +116,20 @@ export function appJoin(deps: AppJoinDeps): AppJoin {
     return localIdentity(syncStore(core), device, row);
   }
 
+  /**
+   * A words-off PC's first copy with the refresh token its sign-in for this join gave (design §9.3): it has no master
+   * key to seal it under, so its copy holds it. A full device seals its token under M once it is opened (app/sync.ts).
+   */
+  async function withToken(secret: ReturnType<typeof secretOf>): Promise<ReturnType<typeof secretOf>> {
+    if (secret.kind !== 'words-off') return secret;
+    const token = await deps.tokens?.()?.read().catch(() => undefined);
+    return token === undefined ? secret : { ...secret, copy: { ...secret.copy, refresh: [{ purpose: 'drive', token: utf8Bytes(token) }] } };
+  }
+
   /** The join kept with the device unlock `how` (finishJoin), the enrolment undone if not, settled if so. */
   async function keepWith(drive: DriveTransport, how: JoinHow, result: Parameters<typeof finishJoin>[1]): Promise<FinishJoinResult> {
     const enrolment: JoinEnrolment = joinEnrolment(deps.plugin, how.mode, how.code);
-    const base = await joinDeps(core, drive, atRest => enrolment.enrol(secretOf(atRest)), deps.exportLocked);
+    const base = await joinDeps(core, drive, async atRest => enrolment.enrol(await withToken(secretOf(atRest))), deps.exportLocked);
     const kept = await finishJoin({ ...base, unenrol: () => enrolment.undo() }, result);
     if (kept.kind === 'Joined') await enrolment.settle();
     return kept;

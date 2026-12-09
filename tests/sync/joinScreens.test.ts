@@ -105,7 +105,7 @@ function newDevice(w: World, db: RecordDb = freshDb()): Joined {
   const core = openRecord({ db, now: w.clock.now });
   const phone = fakePlugin();
   const sync = appSync({ core, drive: async () => w.drive, random: systemRandom, timers: never, plugin: phone.plugin });
-  const join = appJoin({ core, drive: async () => w.drive, plugin: phone.plugin, random: systemRandom });
+  const join = appJoin({ core, drive: async () => w.drive, plugin: phone.plugin, random: systemRandom, tokens: () => sync.tokens() });
   const files = memoryFiles().files;
   const machine = lockMachine({ core, plugin: phone.plugin, close: { files, sleep: () => new Promise<void>(() => {}), appVersion: '0.2.0' }, answerMs: 60_000, sync });
   return { core, db, sync, join, phone, machine };
@@ -580,4 +580,65 @@ test('a restored record of the same vault joins through the app with its own dev
   await openJoined(b);
   assert.ok(habits(b.core).includes('h-a1'));
   assert.equal(b.sync.view().status, 'in-step');
+});
+
+// ---- a PC without the words keeps its sign-in refresh token in its own copy (design §9.3) ----
+
+/** Google hands the token back at a sign-in on the device (as the PC's transport does: only when none is kept). */
+function signsIn(w: World, d: Joined, token: string): void {
+  w.drive.onCall = async call => {
+    if (call === 'authorize' && (await d.sync.tokens()?.read()) === undefined) await d.sync.tokens()?.keep(token);
+  };
+}
+
+test('a PC joining without the words puts the token Google gave at its sign-in into its first copy, and has it at every unlock', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = newDevice(w);
+  signsIn(w, b, 'CANARY-refresh-join');
+  await approveJoin(w, a, b, false);
+  delete w.drive.onCall;
+  const copy = decodeDataCopy(fromBase64url(b.phone.copies.get('own-code')!));
+  assert.equal(copy.refresh?.length, 1);
+  assert.equal(new TextDecoder().decode(copy.refresh![0]!.token), 'CANARY-refresh-join');
+  await openJoined(b);
+  assert.equal(await b.sync.tokens()?.read(), 'CANARY-refresh-join');
+  assert.equal(b.sync.owesToken(), false);
+  await closeJoined(b);
+  await openJoined(b);
+  assert.equal(await b.sync.tokens()?.read(), 'CANARY-refresh-join');
+  assert.deepEqual(await b.sync.confirmNewKey({ mode: 'own-code', code: CODE }), { kind: 'Nothing' });
+});
+
+test('a new token on a PC without the words waits in memory until confirmed into its copy with its own unlock, then outlasts a lock', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = newDevice(w);
+  await approveJoin(w, a, b, false);
+  await openJoined(b);
+  assert.equal(await b.sync.tokens()?.read(), undefined);
+  await b.sync.tokens()?.keep('CANARY-refresh-new');
+  assert.equal(b.sync.owesToken(), true);
+  assert.equal(decodeDataCopy(fromBase64url(b.phone.copies.get('own-code')!)).refresh, undefined, 'not in the copy before the gesture');
+  assert.deepEqual(await b.sync.confirmNewKey({ mode: 'own-code', code: CODE }), { kind: 'Confirmed' });
+  assert.equal(b.sync.owesToken(), false);
+  const copy = decodeDataCopy(fromBase64url(b.phone.copies.get('own-code')!));
+  assert.equal(new TextDecoder().decode(copy.refresh![0]!.token), 'CANARY-refresh-new');
+  assert.equal(copy.s.length, 1, 'the sync keys unchanged');
+  await closeJoined(b);
+  await openJoined(b);
+  assert.equal(await b.sync.tokens()?.read(), 'CANARY-refresh-new');
+});
+
+test('a token not yet confirmed on a PC without the words is gone after a lock (it signs in again)', async () => {
+  const w = world();
+  const a = await first(w);
+  const b = newDevice(w);
+  await approveJoin(w, a, b, false);
+  await openJoined(b);
+  await b.sync.tokens()?.keep('CANARY-refresh-unconfirmed');
+  await closeJoined(b);
+  await openJoined(b);
+  assert.equal(await b.sync.tokens()?.read(), undefined);
+  assert.equal(b.sync.owesToken(), false);
 });

@@ -6,7 +6,9 @@ import { openRefreshToken, sealRefreshToken } from '../sync/keys/refreshToken.ts
 // under the master key M (sync/keys/refreshToken.ts) into the device row `sync_refresh`, as `{ purpose: envelope }`.
 // A token given before M is held (sync being turned on, a join not yet finished) waits in memory only and is sealed
 // into the row the moment M is held; nothing reaches the row unsealed. A lock drops M's way in and anything waiting.
-// A row that doesn't open (another vault's master key, damaged) reads as no token: the device signs in again.
+// A row that doesn't open (another vault's master key, damaged) reads as no token: the device signs in again. A device
+// without the words has no M: its token is the one in its own copy (vault/dataCopy.ts, version 2), and a new one waits
+// in memory, owed, until the device confirms it into its copy with its own unlock (appSync.confirmNewKey).
 
 /** The device row the sealed tokens live in, as text. */
 export interface SealedTokenRow {
@@ -18,8 +20,13 @@ export interface SealedTokenRow {
 export interface HeldRefresh {
   /** the keeper the drive transport uses while this session lasts */
   keeper(): RefreshTokenKeeper;
-  /** M's HKDF import is held now (an unlock, sync turned on, a join finished): a token waiting is sealed into the row */
-  keys(base: CryptoKey | undefined): Promise<void>;
+  /**
+   * What this session holds: M's HKDF import (an unlock, sync turned on, a join finished), and a token waiting is sealed
+   * into the row; or, on a device without the words, the tokens its copy holds by purpose.
+   */
+  keys(base: CryptoKey | undefined, fromCopy?: ReadonlyMap<string, string>): Promise<void>;
+  /** a token given that only a device copy can hold now (nothing to seal it under), until confirmed into the copy */
+  owed(): string | undefined;
   /** the lock: M's way in and any token waiting are dropped */
   drop(): void;
 }
@@ -31,6 +38,7 @@ const isEnvelope = (v: unknown): v is Envelope => typeof v === 'object' && v !==
 export function heldRefresh(row: SealedTokenRow, purpose = 'drive'): HeldRefresh {
   let base: CryptoKey | undefined;
   let waiting: string | undefined;
+  let copy: ReadonlyMap<string, string> | undefined;
 
   const all = async (): Promise<Record<string, unknown>> => {
     const text = await row.read();
@@ -51,7 +59,7 @@ export function heldRefresh(row: SealedTokenRow, purpose = 'drive'): HeldRefresh
     async read() {
       if (waiting !== undefined) return waiting;
       const key = base;
-      if (key === undefined) return undefined;
+      if (key === undefined) return copy?.get(purpose);
       const env = (await all())[purpose];
       if (!isEnvelope(env)) return undefined;
       try {
@@ -71,6 +79,8 @@ export function heldRefresh(row: SealedTokenRow, purpose = 'drive'): HeldRefresh
     },
     async clear() {
       waiting = undefined;
+      // a copy's token is not offered again this session (the copy itself changes only with the device's own unlock)
+      if (copy?.has(purpose)) copy = new Map([...copy].filter(([p]) => p !== purpose));
       const rest = await all();
       delete rest[purpose];
       if (Object.keys(rest).length === 0) await row.clear();
@@ -80,15 +90,19 @@ export function heldRefresh(row: SealedTokenRow, purpose = 'drive'): HeldRefresh
 
   return {
     keeper: () => keeper,
-    async keys(next) {
+    async keys(next, fromCopy) {
       base = next;
+      copy = fromCopy;
+      if (waiting !== undefined && copy?.get(purpose) === waiting) waiting = undefined;   // confirmed into the copy
       const token = waiting;
       if (next === undefined || token === undefined) return;
       await seal(next, token);
       if (waiting === token) waiting = undefined;
     },
+    owed: () => (base === undefined && copy !== undefined ? waiting : undefined),
     drop() {
       base = undefined;
+      copy = undefined;
       waiting = undefined;
     },
   };

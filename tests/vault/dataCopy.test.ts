@@ -98,18 +98,19 @@ test('a copy with real device keys holds as many S versions as fit in 4096 bytes
   assert.throws(() => encodeDataCopy(withS(fits + 1)), /at most 4096 bytes/);
 });
 
-test('decoding refuses anything but a whole payload of this version: a changed version, a cut or an extra byte', async () => {
+test('decoding refuses anything but a whole payload of a known version: a changed version, a cut or an extra byte', async () => {
   const { copy } = await aCopy();
   const good = encodeDataCopy(cloned(copy));
   const cases: [string, Uint8Array][] = [
-    ['version 2', Uint8Array.of(2, ...good.subarray(1))],
+    ['version 3', Uint8Array.of(3, ...good.subarray(1))],
+    ['version 2 without its token tail', Uint8Array.of(2, ...good.subarray(1))],
     ['version 0', Uint8Array.of(0, ...good.subarray(1))],
     ['cut short', good.slice(0, good.length - 1)],
     ['an extra byte', Uint8Array.of(...good, 0)],
     ['empty', new Uint8Array(0)],
     ['too long', new Uint8Array(MAX_DATA_BYTES + 1)],
   ];
-  for (const [what, b] of cases) assert.throws(() => decodeDataCopy(b), isFailure(what === 'version 2' ? 'newer-app' : 'damaged'), what);
+  for (const [what, b] of cases) assert.throws(() => decodeDataCopy(b), isFailure(what === 'version 3' ? 'newer-app' : 'damaged'), what);
 });
 
 test('zeroing a copy fills every key byte with zeros', async () => {

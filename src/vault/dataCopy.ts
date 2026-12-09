@@ -17,9 +17,16 @@ import { MAX_DATA_BYTES } from './plugin.ts';
 //   u8 n (1 to 255), then n times: str S's id · its made-at time (float64, a whole number of ms) · S (32 bytes)
 //   VK's public half (65 bytes: 0x04 ‖ x ‖ y)
 //   u16 length ‖ the signing key's PKCS #8 · u16 length ‖ the box key's PKCS #8
-// where str is u8 length ‖ UTF-8, never empty. Nothing may follow.
+// where str is u8 length ‖ UTF-8, never empty. In version 1 nothing may follow. Version 2 (design §9.3: a words-off PC
+// has no master key to seal its sign-in refresh token under, so its copy holds it) is the same with u8 2 first and a
+// tail: u8 n (1 to 8), then n times: str purpose (a short lowercase word) · u16 length ‖ the token (UTF-8, 1 to 4096
+// bytes), each purpose once. A copy without a token is written as version 1, so a phone's copy never changes.
 
 export const DATA_COPY_V = 1;
+export const DATA_COPY_V_TOKENS = 2;
+const PURPOSE = /^[a-z]{1,32}$/;
+const MAX_TOKENS = 8;
+const MAX_TOKEN_BYTES = 4096;
 const POINT_BYTES = 65;
 const MAX_S = 255;
 
@@ -33,6 +40,8 @@ export interface DataCopyOf<B extends Uint8Array> {
   readonly vkPub: B;
   /** the device's signing and box private halves, PKCS #8, each carrying its public half */
   readonly device: { readonly sign: B; readonly box: B };
+  /** a PC's sign-in refresh tokens, by purpose (version 2); absent on a phone */
+  readonly refresh?: readonly { readonly purpose: string; readonly token: B }[];
 }
 
 export type DataCopy = DataCopyOf<Uint8Array>;
@@ -49,13 +58,15 @@ export interface WordsOffKeys {
   /** checks the vault's signatures (certificates, the removed list) */
   readonly vkPub: CryptoKey;
   readonly device: DeviceKeys;
+  /** a PC's sign-in refresh tokens by purpose, from a version-2 copy */
+  readonly refresh?: ReadonlyMap<string, string>;
 }
 
 const damaged = () => new CipherError('damaged');
 
 /** Every key byte in a copy, filled with zeros. */
 export function zeroDataCopy(copy: DataCopy): void {
-  for (const b of [copy.r.key, ...copy.s.map(s => s.key), copy.vkPub, copy.device.sign, copy.device.box]) b.fill(0);
+  for (const b of [copy.r.key, ...copy.s.map(s => s.key), copy.vkPub, copy.device.sign, copy.device.box, ...(copy.refresh ?? []).map(r => r.token)]) b.fill(0);
 }
 
 /** Why a copy can't be what it says: a message, or nothing when its shape is right. */
@@ -69,6 +80,12 @@ function shapeProblem(copy: DataCopy): string | undefined {
   if (copy.s.some(s => !Number.isSafeInteger(s.madeAt) || s.madeAt < 0)) return 'a made-at time is a whole number of ms';
   if (copy.vkPub.length !== POINT_BYTES || copy.vkPub[0] !== 0x04) return 'the vault key is a 65-byte P-256 point';
   for (const p of [copy.device.sign, copy.device.box]) if (p.length < 1 || p.length > 0xffff) return 'a device key is empty or too long';
+  if (copy.refresh !== undefined) {
+    const purposes = copy.refresh.map(r => r.purpose);
+    if (copy.refresh.length < 1 || copy.refresh.length > MAX_TOKENS) return 'a copy holds 1 to 8 refresh tokens, or none';
+    if (!purposes.every(p => typeof p === 'string' && PURPOSE.test(p)) || new Set(purposes).size !== purposes.length) return 'each purpose is a short lowercase word, once';
+    if (copy.refresh.some(r => r.token.length < 1 || r.token.length > MAX_TOKEN_BYTES)) return 'a refresh token is 1 to 4096 bytes';
+  }
   return undefined;
 }
 
@@ -83,9 +100,10 @@ export function encodeDataCopy(copy: DataCopy): Uint8Array<ArrayBuffer> {
   const u16 = (n: number) => Uint8Array.of(n >> 8, n & 0xff);
   const f64 = (n: number) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, n); return b; };
   const parts: Uint8Array[] = [
-    Uint8Array.of(DATA_COPY_V), ...text(copy.vaultId), ...text(copy.r.id), copy.r.key, Uint8Array.of(copy.s.length),
+    Uint8Array.of(copy.refresh !== undefined ? DATA_COPY_V_TOKENS : DATA_COPY_V), ...text(copy.vaultId), ...text(copy.r.id), copy.r.key, Uint8Array.of(copy.s.length),
     ...copy.s.flatMap(s => [...text(s.id), f64(s.madeAt), s.key]),
     copy.vkPub, u16(copy.device.sign.length), copy.device.sign, u16(copy.device.box.length), copy.device.box,
+    ...(copy.refresh === undefined ? [] : [Uint8Array.of(copy.refresh.length), ...copy.refresh.flatMap(r => [...text(r.purpose), u16(r.token.length), r.token])]),
   ];
   const length = parts.reduce((n, p) => n + p.length, 0);
   if (length > MAX_DATA_BYTES) throw new RangeError(`a data copy holds at most ${MAX_DATA_BYTES} bytes, this one is ${length}`);
@@ -105,8 +123,9 @@ export function encodeDataCopy(copy: DataCopy): Uint8Array<ArrayBuffer> {
  */
 export function decodeDataCopy(bytes: Uint8Array): DataCopyOf<Uint8Array<ArrayBuffer>> {
   if (bytes.length < 1 || bytes.length > MAX_DATA_BYTES) throw damaged();
-  if (bytes[0]! > DATA_COPY_V) throw new CipherError('newer-app');
-  if (bytes[0] !== DATA_COPY_V) throw damaged();
+  const version = bytes[0]!;
+  if (version > DATA_COPY_V_TOKENS) throw new CipherError('newer-app');
+  if (version !== DATA_COPY_V && version !== DATA_COPY_V_TOKENS) throw damaged();
   const made: Uint8Array<ArrayBuffer>[] = [];
   let at = 1;
   const take = (n: number): Uint8Array<ArrayBuffer> => {
@@ -136,7 +155,10 @@ export function decodeDataCopy(bytes: Uint8Array): DataCopyOf<Uint8Array<ArrayBu
     });
     const vkPub = take(POINT_BYTES);
     const sign = take(u16()), box = take(u16());
-    const copy = { vaultId, r, s, vkPub, device: { sign, box } };
+    const refresh = version === DATA_COPY_V_TOKENS
+      ? Array.from({ length: u8() }, () => ({ purpose: text(), token: take(u16()) }))
+      : undefined;
+    const copy = { vaultId, r, s, vkPub, device: { sign, box }, ...(refresh !== undefined ? { refresh } : {}) };
     if (at !== bytes.length || shapeProblem(copy) !== undefined) throw damaged();
     return copy;
   } catch (e) {
@@ -170,7 +192,21 @@ export async function openDataCopy(bytes: Uint8Array, vault: { readonly vault_id
       throw damaged();
     }
     const device = await importDeviceKeys(copy.device);
-    return { wordsOff: true, vaultId: copy.vaultId, r, s, versions: copy.s.map(v => ({ id: v.id, made_at: v.madeAt })), vkPub, device };
+    let refresh: Map<string, string> | undefined;
+    if (copy.refresh !== undefined) {
+      refresh = new Map();
+      for (const t of copy.refresh) {
+        try {
+          refresh.set(t.purpose, new TextDecoder('utf-8', { fatal: true }).decode(t.token));
+        } catch {
+          throw damaged();
+        }
+      }
+    }
+    return {
+      wordsOff: true, vaultId: copy.vaultId, r, s, versions: copy.s.map(v => ({ id: v.id, made_at: v.madeAt })), vkPub, device,
+      ...(refresh !== undefined ? { refresh } : {}),
+    };
   } finally {
     zeroDataCopy(copy);
   }
