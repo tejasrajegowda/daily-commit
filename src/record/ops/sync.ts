@@ -66,6 +66,11 @@ export async function writeSync(db: RecordDb, name: string, value: string | numb
   });
 }
 
+/** Removes one sync row (whatever vault it was bound to). */
+export async function clearSyncRow(db: RecordDb, name: string): Promise<void> {
+  await db.device.delete(keyOf(name));
+}
+
 /**
  * Removes every sync device row. Runs inside the caller's transaction (which must include `device`), so a restore
  * that fails part-way keeps them. Returns how many it removed.

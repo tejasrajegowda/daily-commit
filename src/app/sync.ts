@@ -1,6 +1,8 @@
 import type { RecordCore } from '../record/core.ts';
-import { keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readSync, readVaultRow, syncStore, vaultOrigin, vouchBaseline, writeSync } from '../record/ops/sync.ts';
+import { clearSyncRow, keepJoin, keepRekey, keepRemoval, keepTurnOn, keepVaultRow, logReady, originLines, readDeviceId, readSync, readVaultRow, syncStore, vaultOrigin, vouchBaseline, writeSync } from '../record/ops/sync.ts';
 import { INSPECTED_NOTICE } from './syncWords.ts';
+import { heldRefresh } from './refreshKeeper.ts';
+import type { RefreshTokenKeeper } from '../device/drive.ts';
 import { tick } from '../sync/merge/hlc.ts';
 import { Approver, cleanupJoins, type ApproverState, type JoinChannel, type MasterDoor, type Replaces } from '../sync/keys/joinFlow.ts';
 import { approverVault, driveChannel, type FinishJoinDeps } from '../sync/engine/joinOverDrive.ts';
@@ -131,6 +133,8 @@ export type ConfirmKeyResult =
 
 /** The device row naming the networks already told they inspect secure traffic: their digests only (D-52a). */
 export const TOLD_NETWORKS = 'told_networks';
+/** the device row the PC's refresh tokens are sealed in, by purpose (design §9.3) */
+export const REFRESH_ROW = 'refresh';
 /** At most this many kept: the oldest goes first. */
 export const MAX_TOLD = 32;
 const NETWORK_KEY = /^[0-9a-f]{32}$/;
@@ -162,6 +166,11 @@ export interface AppSync {
   settled(): Promise<void>;
   /** whether anything of an unlocked session is held */
   holding(): boolean;
+  /**
+   * The PC's sign-in refresh token (design §9.3): where the drive transport keeps it while the record is open, sealed
+   * under M into sync_refresh on a full device; undefined while locked.
+   */
+  tokens(): RefreshTokenKeeper | undefined;
   /**
    * An approving full device's side of a join (design §3.4), over the Drive folder: undefined while sync isn't on here,
    * the record is locked, or this device holds no words. `door` opens M for the one approval (the device's own unlock,
@@ -228,6 +237,12 @@ export function turnOnDeps(core: RecordCore, drive: DriveTransport, random: Rand
 export function appSync(deps: AppSyncDeps): AppSync {
   const { core } = deps;
   let held: SessionKeys | undefined;
+  /** the PC's refresh token: sealed under M once M is held, in memory only until then, dropped at the lock */
+  const refresh = heldRefresh({
+    read: async () => { const v = await readSync(core.db, REFRESH_ROW); return typeof v === 'string' ? v : undefined; },
+    write: value => writeSync(core.db, REFRESH_ROW, value),
+    clear: () => clearSyncRow(core.db, REFRESH_ROW),
+  });
   /** the approvals handed out since the last unlock: a lock closes their way to Drive */
   const approvals = new Set<AbortController>();
   /** the approvals the screens hold: a lock drops each (R5-2) */
@@ -455,10 +470,16 @@ export function appSync(deps: AppSyncDeps): AppSync {
     unlocked(keys) {
       held = keys === undefined ? undefined : 'wordsOff' in keys ? keys : { sync: keys.sync };
       dropPending();
+      refresh.drop();
+      // a words-off device keeps its token in its own copy (part 2b); until then it waits in memory for this session
+      void refresh.keys(keys !== undefined && !('wordsOff' in keys) ? keys.sync?.base : undefined).catch(() => {});
       void handle.onUnlock();
     },
     locking(budget) {
       held = undefined;
+      refresh.drop();
+      // the transport drops the tokens it holds (the PC's Rust side); the phone's has nothing to drop
+      void made?.then(t => t?.release?.()).catch(() => {});
       for (const a of approvals) a.abort();
       approvals.clear();
       for (const h of handles) h.drop();
@@ -485,6 +506,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
       // on, and still unlocked: it syncs from now on; a lock meanwhile leaves the rest to the next unlock
       if (r.kind === 'On' && core.session && !lockedSince) {
         held = { sync: r.held };
+        await refresh.keys(r.held.base).catch(() => {});   // a token given during the sign-in is sealed now
         await handle.onUnlock();             // syncs from now on, as after an unlock
       }
       changed();
@@ -500,6 +522,7 @@ export function appSync(deps: AppSyncDeps): AppSync {
       await telling;
     },
     holding: () => handle.holding(),
+    tokens: () => (core.session ? refresh.keeper() : undefined),
     async approval(door) {
       const keys = held;
       if (keys === undefined || 'wordsOff' in keys || keys.sync === undefined) return undefined;

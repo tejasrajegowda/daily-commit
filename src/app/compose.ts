@@ -4,6 +4,7 @@ import { writePersisted } from '../record/ops/device.ts';
 import { readSync, writeSync } from '../record/ops/sync.ts';
 import { openStorage } from '../record/upgrade.ts';
 import { devicePort, driveTransport, networkWatch } from '../device/index.ts';
+import type { DriveOptions } from '../device/drive.ts';
 import { systemRandom, type Random } from '../vault/random.ts';
 import { minuteClock } from './clock.ts';
 import type { AppDeps, DevicePort } from './context.ts';
@@ -56,7 +57,8 @@ export function assemble(core: RecordCore, device: DevicePort, random: Random = 
   const store = recordStore(core, () => sync?.wrote());
   // one way to Drive for sync and for joining, made on first use only
   let made: ReturnType<typeof googleDrive> | undefined;
-  const drive = () => (made ??= googleDrive(core));
+  // the PC keeps its sign-in refresh token through sync's keeper (sealed under M), open only while the record is open
+  const drive = () => (made ??= googleDrive(core, () => sync?.tokens()));
   sync = appSync({
     core, random, drive, onChange: () => store.changed(), plugin: device.plugin,
     // D-52a: network moves heard while unlocked; the one notice, where the phone shows notifications
@@ -69,14 +71,16 @@ export function assemble(core: RecordCore, device: DevicePort, random: Random = 
 }
 
 /**
- * The way to Google Drive, made only when sync is on here: inside the Android app the DriveSync plugin, elsewhere none.
+ * The way to Google Drive, made only when sync is on here: inside the Android app the DriveSync plugin, inside the
+ * Windows app the shell's drive commands (its refresh token kept through `tokens`), elsewhere none.
  * The account Google gave with the grant is kept on this device only, so later asks name it and no chooser appears.
  */
-async function googleDrive(core: RecordCore) {
+async function googleDrive(core: RecordCore, tokens: DriveOptions['tokens']) {
   const account = await readSync(core.db, 'account').catch(() => undefined);
   return driveTransport(undefined, {
     account: typeof account === 'string' ? account : null,
     onAccount: a => { void writeSync(core.db, 'account', a).catch(() => {}); },
+    ...(tokens !== undefined ? { tokens } : {}),
   });
 }
 
