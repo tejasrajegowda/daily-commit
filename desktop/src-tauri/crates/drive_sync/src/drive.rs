@@ -10,6 +10,7 @@ use crate::oauth::{self, Client, DRIVE, Purpose, Secret, Tokens, net_kind};
 use crate::routes::{APPDATA, DRIVE_HOST, LIST_FIELDS, Request, good_id, route};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub trait Pause: Send {
     fn sleep(&self, ms: u64);
@@ -73,11 +74,35 @@ pub struct Drive {
     access: HashMap<&'static str, Access>,
     /// purposes whose refresh token Google replaced, not yet handed back to be kept
     rotated: HashSet<&'static str>,
+    /// how many locks were asked for (door.rs), and how many of them the tokens were dropped for
+    locks: Arc<AtomicU64>,
+    dropped: u64,
 }
 
 impl Drive {
     pub fn new(http: Arc<dyn Http>, client: Option<Client>, pause: Box<dyn Pause>, clock: Box<dyn Clock>) -> Drive {
-        Drive { http, client, pause, clock, refresh: HashMap::new(), access: HashMap::new(), rotated: HashSet::new() }
+        Drive { http, client, pause, clock, refresh: HashMap::new(), access: HashMap::new(), rotated: HashSet::new(), locks: Arc::default(), dropped: 0 }
+    }
+
+    /// The count a lock moves on, for the door in front of this value.
+    pub fn locks(&self) -> Arc<AtomicU64> {
+        self.locks.clone()
+    }
+
+    /// Whether a lock was asked for that the tokens were not dropped for yet.
+    fn locked(&self) -> bool {
+        self.locks.load(Ordering::SeqCst) != self.dropped
+    }
+
+    /// Carries out any lock asked for: every token goes. Whether there was one.
+    pub fn settle(&mut self) -> bool {
+        let asked = self.locks.load(Ordering::SeqCst);
+        if asked == self.dropped {
+            return false;
+        }
+        self.dropped = asked;
+        self.lock();
+        true
     }
 
     /// The HTTP door, for a sign-in run outside this value's lock.
@@ -282,7 +307,8 @@ impl Drive {
 
     /// A 401: the token is dropped, a fresh one got from the refresh token, and the request sent once more; a
     /// second 401 is auth. A server error, 429 or a rate-limit 403: up to three sends with a growing pause between,
-    /// then server. A network failure carries its own kind at once (the network won't change between tries).
+    /// then server. A network failure carries its own kind at once (the network won't change between tries). Once a
+    /// lock was asked for nothing more is sent.
     fn send(&mut self, request: Request) -> Result<Response, Kind> {
         if route(&request).is_none() {
             return Err(Kind::Refused);
@@ -290,7 +316,13 @@ impl Drive {
         let mut fresh = false;
         let mut tried = 0;
         loop {
+            if self.locked() {
+                return Err(Kind::Refused);
+            }
             let token = self.access_token(&DRIVE)?;
+            if self.locked() {
+                return Err(Kind::Refused); // it came while the token was being got
+            }
             let r = self.http.send(&request.clone().header("Authorization", format!("Bearer {token}"))).map_err(net_kind)?;
             if r.status == 401 {
                 self.access.remove(DRIVE.id);

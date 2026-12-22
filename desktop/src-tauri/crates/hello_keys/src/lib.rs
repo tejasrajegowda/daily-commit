@@ -89,7 +89,7 @@ pub enum StoreError {
     BadSize,
     /// what the page sent can't be read
     BadInput,
-    /// the copy file couldn't be written
+    /// the copy file couldn't be written, or is there and couldn't be read now
     Io,
 }
 
@@ -229,28 +229,33 @@ impl<P: KeyProvider> KeyStore<P> {
         KeyStore { provider, file, key_name: key_name.to_string(), waiting: None }
     }
 
-    /// The copies on disk; a file that is missing or isn't one holds none (its copies are gone, as a lost key's are).
-    fn read(&self) -> CopyFile {
-        std::fs::read(&self.file)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<CopyFile>(&bytes).ok())
-            .filter(|f| f.format == FILE_FORMAT)
-            .unwrap_or(CopyFile { format: FILE_FORMAT, copies: BTreeMap::new() })
+    /// The copies on disk; a file that is missing or isn't one holds none (its copies are gone, as a lost key's are). One
+    /// that is there but can't be read now (another program holds it) is `Io`, never "no copies".
+    fn read(&self) -> Result<CopyFile, StoreError> {
+        let none = || CopyFile { format: FILE_FORMAT, copies: BTreeMap::new() };
+        match std::fs::read(&self.file) {
+            Ok(bytes) => Ok(serde_json::from_slice::<CopyFile>(&bytes).ok().filter(|f| f.format == FILE_FORMAT).unwrap_or_else(none)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(none()),
+            Err(_) => Err(StoreError::Io),
+        }
     }
 
-    /// Writes the copy file whole: a new file beside it, then renamed over it.
+    /// Writes the copy file whole: a new file beside it, on the disk itself, then renamed over it, so a power cut
+    /// leaves the old file or the new one, never a part.
     fn write(&self, f: &CopyFile) -> Result<(), StoreError> {
         let bytes = serde_json::to_vec(f).map_err(|_| StoreError::Io)?;
         if let Some(dir) = self.file.parent() {
             std::fs::create_dir_all(dir).map_err(|_| StoreError::Io)?;
         }
         let next = self.file.with_extension("next");
-        std::fs::write(&next, bytes).map_err(|_| StoreError::Io)?;
+        std::fs::File::create(&next)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()))
+            .map_err(|_| StoreError::Io)?;
         std::fs::rename(&next, &self.file).map_err(|_| StoreError::Io)
     }
 
     pub fn status(&self) -> Result<Status, StoreError> {
-        let f = self.read();
+        let f = self.read()?;
         let mut modes = Vec::new();
         let mut flavours = Vec::new();
         for mode in Mode::ALL {
@@ -305,7 +310,7 @@ impl<P: KeyProvider> KeyStore<P> {
             return match self.waiting.take() {
                 Some(Waiting::Copy { mode, flavour, blob, key }) => {
                     let Some(plain) = open(&key, &blob, &slot(mode, flavour)) else { return Ok(Opened::Missing) };
-                    let mut f = self.read();
+                    let mut f = self.read()?;
                     f.copies.insert(mode.name().to_string(), SavedCopy { flavour: flavour.name().to_string(), blob: b64(&blob) });
                     self.write(&f)?;
                     Ok(answer(flavour, plain))
@@ -314,7 +319,7 @@ impl<P: KeyProvider> KeyStore<P> {
                 None => Ok(Opened::Missing),
             };
         }
-        let f = self.read();
+        let f = self.read()?;
         let Some(saved) = f.copies.get(mode.name()) else { return Ok(Opened::Missing) };
         let (Some(flavour), Some(blob)) = (Flavour::from_name(&saved.flavour), from_b64(&saved.blob)) else { return Ok(Opened::Missing) };
         match self.provider.open_and_sign(&self.key_name, &challenge()) {
@@ -340,7 +345,7 @@ impl<P: KeyProvider> KeyStore<P> {
         if dropped {
             self.waiting = None;
         }
-        let mut f = self.read();
+        let mut f = self.read()?;
         let removed = f.copies.remove(mode.name()).is_some();
         if removed {
             self.write(&f)?;

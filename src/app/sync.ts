@@ -262,6 +262,8 @@ export function appSync(deps: AppSyncDeps): AppSync {
   };
   let made: Promise<DriveTransport | undefined> | undefined;
   const drive = (): Promise<DriveTransport | undefined> => (made ??= deps.drive());
+  /** the locks' last pushes under way: the transport keeps its tokens until each ended, or its budget did */
+  let closing: Promise<unknown> = Promise.resolve();
   const listeners = new Set<() => void>();
   const changed = (): void => {
     for (const l of [...listeners]) {
@@ -482,14 +484,15 @@ export function appSync(deps: AppSyncDeps): AppSync {
     locking(budget) {
       held = undefined;
       refresh.drop();
-      // the transport drops the tokens it holds (the PC's Rust side); the phone's has nothing to drop
-      void made?.then(t => t?.release?.()).catch(() => {});
       for (const a of approvals) a.abort();
       approvals.clear();
       for (const h of handles) h.drop();
       handles.clear();
       dropPending();
-      void handle.onLock(budget);
+      // the transport drops the tokens it holds (the PC's Rust side; the phone's has nothing to drop) once the lock's one
+      // last push ended or its budget did, never before: that push needs them. A record opened again meanwhile keeps them.
+      closing = Promise.allSettled([closing, handle.onLock(budget)]);
+      void closing.then(() => (held === undefined ? made?.then(t => t?.release?.()) : undefined)).catch(() => {});
     },
     wrote: () => handle.onWrite(),
     async turnOn(secret) {

@@ -188,3 +188,38 @@ test('the commands the page calls are the ones the shell declares, handles and a
   const cap = JSON.parse(read('desktop/src-tauri/capabilities/main.json')) as { permissions: string[] };
   assert.deepEqual(cap.permissions, all.map(c => `allow-${c.replaceAll('_', '-')}`));
 });
+
+test('a lock while the kept token is being handed in: the Rust side is told to drop it again, and nothing more is asked', async () => {
+  const b = backend({ drive_status: [{ signedIn: false }], drive_unlock: [null], drive_lock: [null, null] });
+  const d = desktopDrive(b.invoke, { tokens: () => ({ ...keeper().k, read: async () => { await d.release?.(); return 'CANARY-RT-1'; } }) });
+  assert.equal(await d.authorize(true), 'refused');
+  assert.deepEqual(b.cmds(), ['drive_status', 'drive_lock', 'drive_unlock', 'drive_lock']);
+});
+
+test('a lock during an interactive authorize never opens the browser afterwards', async () => {
+  let d!: ReturnType<typeof desktopDrive>;
+  const cmds: string[] = [];
+  const invoke = async <T>(cmd: string): Promise<T> => {
+    cmds.push(cmd);
+    if (cmd === 'drive_status') return { signedIn: true } as T;
+    if (cmd === 'drive_authorize') { await d.release?.(); throw 'auth'; }
+    return null as T;
+  };
+  d = desktopDrive(invoke, { tokens: () => keeper().k });
+  assert.equal(await d.authorize(true), 'refused');
+  assert.ok(!cmds.includes('drive_sign_in'));
+});
+
+test('a sign-in answered after a lock: its token is not kept', async () => {
+  let d!: ReturnType<typeof desktopDrive>;
+  const invoke = async <T>(cmd: string): Promise<T> => {
+    if (cmd === 'drive_status') return { signedIn: false } as T;
+    if (cmd === 'drive_authorize') throw 'auth';
+    if (cmd === 'drive_sign_in') { await d.release?.(); return { keep: 'CANARY-RT-LATE' } as T; }
+    return null as T;
+  };
+  const kk = keeper();
+  d = desktopDrive(invoke, { tokens: () => kk.k });
+  assert.equal(await d.authorize(true), 'refused');
+  assert.deepEqual(kk.kept, []);
+});

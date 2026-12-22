@@ -3,6 +3,7 @@
 //! `http::UreqHttp` (Google's roots only, the Windows proxy through a tunnel only). The release check refuses an HTTP
 //! or TLS crate reached from anywhere but this crate.
 
+pub mod door;
 pub mod drive;
 pub mod error;
 pub mod http;

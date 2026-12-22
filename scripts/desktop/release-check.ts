@@ -164,8 +164,8 @@ export function lockProblems(lock: string): string[] {
 
 /**
  * The hooks no config can hold, read from the Rust source: navigation and new windows refused in code, the
- * page's peer-connection paths stripped before its scripts, the window shown only after SmartScreen is off, and
- * every command the app handles declared in its manifest (Tauri lets an undeclared command through any capability).
+ * page's peer-connection paths stripped before its scripts, the window shown only after SmartScreen is off, nothing
+ * of an unlocked page kept by the shell when the page starts over (a reload), and every command the app handles declared in its manifest (Tauri lets an undeclared command through any capability).
  */
 export function sourceProblems(src: { readonly main: string; readonly walls: string; readonly build: string }): string[] {
   const problems: string[] = [];
@@ -173,6 +173,7 @@ export function sourceProblems(src: { readonly main: string; readonly walls: str
   const newWindow = /\.on_new_window\(([^)]*\)?[^)]*)\)/.exec(src.main);
   if (!newWindow || !/NewWindowResponse::Deny/.test(newWindow[0]) || /Allow/.test(newWindow[0])) problems.push('main.rs: a new window is not always refused');
   if (!/\.initialization_script\(\s*walls::STRIP_PAGE_PATHS\s*\)/.test(src.main)) problems.push('main.rs: the page paths are not stripped before the page runs (walls::STRIP_PAGE_PATHS)');
+  if (!/PageLoadEvent::Started\s*\{\s*page_started\(/.test(src.main) || !/fn page_started\([^{]*\{[^}]*\.ask_lock\(\)/.test(src.main)) problems.push('main.rs: a page that starts over does not lock the shell (page_started)');
   if (!/walls::show_after_smartscreen_off\(/.test(src.main)) problems.push('main.rs: the window is not shown through walls::show_after_smartscreen_off');
   if (!/SetIsReputationCheckingRequired\(\s*false\s*\)/.test(src.walls)) problems.push('walls.rs: SmartScreen is never turned off');
   const declared = new Set([...(/const COMMANDS: &\[&str\] = &\[([^\]]*)\]/.exec(src.build)?.[1] ?? '').matchAll(/"([^"]+)"/g)].map(m => m[1]));

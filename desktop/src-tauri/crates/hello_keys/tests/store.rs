@@ -384,3 +384,15 @@ fn hello_answers_map_to_what_the_app_knows() {
         assert_eq!(refusal_of(code), Refusal::Failed, "{code}");
     }
 }
+
+#[test]
+fn a_copy_file_that_can_not_be_read_now_is_an_error_never_no_copies() {
+    let (fake, d) = (Fake::new(), dir("unreadable"));
+    // a folder in the file's place: there, but not readable as a file, as one another program holds open is
+    std::fs::create_dir(d.0.join("device-copies.json")).unwrap();
+    let mut s = store(&fake, &d);
+    assert_eq!(s.status().err(), Some(StoreError::Io));
+    assert_eq!(s.unwrap(Mode::PhoneLock).err(), Some(StoreError::Io));
+    assert_eq!(s.remove(Mode::PhoneLock), Err(StoreError::Io));
+    assert!(fake.log().is_empty(), "no prompt, and the Hello key is left alone");
+}

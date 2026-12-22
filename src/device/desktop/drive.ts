@@ -6,7 +6,8 @@ import type { Invoke } from './vault.ts';
 // commands (desktop/src-tauri/src/main.rs → crates/drive_sync, the app's only network code). The Rust side holds the
 // tokens in memory while the record is unlocked; the refresh token is kept sealed here between unlocks (the keeper
 // the app hands in), given to the Rust side at the first authorize after an unlock, and dropped there at the lock
-// (`release`). A sign-in (the system browser at Google's page) happens only when asked for interactively. Every
+// (`release`). A sign-in (the system browser at Google's page) happens only when asked for interactively, and never
+// once a lock came: an authorize a lock overtook ends there, refused, and what it had handed in or got is dropped. Every
 // failure comes back as DriveFailed with one of the eight kinds, and an answer of the wrong shape is refused.
 
 /** Every drive command the page calls; the shell declares, handles and allows exactly these (tests/device/desktopDrive.test.ts). */
@@ -53,6 +54,8 @@ function keepOf(answer: unknown): string | undefined {
 }
 
 export function desktopDrive(invoke: Invoke, options: DriveOptions = {}): DriveTransport {
+  /** moved on at every lock, so an authorize that began before one stops at its next step */
+  let locks = 0;
   /** Gives the Rust side the kept token when it holds none (the first call after an unlock). */
   const handIn = async (): Promise<void> => {
     const signedIn = record(await call<unknown>(invoke, 'drive_status')).signedIn;
@@ -69,17 +72,23 @@ export function desktopDrive(invoke: Invoke, options: DriveOptions = {}): DriveT
   };
   return {
     async authorize(interactive) {
+      const began = locks;
       try {
         await handIn();
+        if (locks !== began) {
+          await call<void>(invoke, 'drive_lock');   // the token handed in may have landed after the lock's own drop
+          return 'refused';
+        }
         await keep(keepOf(await call<unknown>(invoke, 'drive_authorize')));
         return 'ready';
       } catch (e) {
+        if (locks !== began) return 'refused';
         const kind = e instanceof DriveFailed ? e.kind : 'refused';
         if (kind !== 'auth' || !interactive) return kind;
       }
       try {
         const token = keepOf(await call<unknown>(invoke, 'drive_sign_in'));
-        if (token === undefined) return 'refused';
+        if (token === undefined || locks !== began) return 'refused';
         await keep(token);
         return 'ready';
       } catch (e) {
@@ -127,6 +136,7 @@ export function desktopDrive(invoke: Invoke, options: DriveOptions = {}): DriveT
       await options.tokens?.()?.clear();
     },
     async release() {
+      locks += 1;
       await call<void>(invoke, 'drive_lock');
     },
   };

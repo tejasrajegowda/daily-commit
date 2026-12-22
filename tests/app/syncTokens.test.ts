@@ -9,6 +9,8 @@ import { memoryFiles } from '../record/memoryFiles.ts';
 import { fakePlugin } from '../vault/fakePlugin.ts';
 import { PASSPHRASE, realRecord } from './realRecord.ts';
 import { FakeDrive } from '../sync/fakeDrive.ts';
+import { DriveFailed } from '../../src/device/drive.ts';
+import { createHabit } from '../../src/record/ops/habits.ts';
 
 // The PC's sign-in refresh token in the app (design §9.3): the keeper exists only while the record is open; a token
 // given before the master key is held waits in memory and is sealed into sync_refresh once sync is on; it opens again
@@ -110,4 +112,68 @@ test('a lock drops a token still waiting in memory', async () => {
   await a.unlock();
   await a.sync.settled();
   assert.notEqual(await a.sync.tokens()?.read(), 'CANARY-refresh-3');
+});
+
+/** The PC's transport once its tokens are dropped: every call but authorize is refused as auth. */
+function needsTokens(a: Awaited<ReturnType<typeof app>>): void {
+  a.drive.onCall = call => {
+    if (a.drive.released > 0 && call !== 'authorize') throw new DriveFailed('auth');
+  };
+}
+
+async function habit(a: Awaited<ReturnType<typeof app>>, id: string): Promise<void> {
+  const r = await createHabit(a.core, { id, name: `CANARY-TEST ${id}`, kind: 'tri', days: [0, 1, 2, 3, 4, 5, 6], asked: 'evening', target: {}, tier: 'focus', startedOn: '2026-01-05' });
+  assert.equal(r.kind, 'Saved');
+}
+
+const ticks = async (): Promise<void> => { for (let i = 0; i < 5; i++) await new Promise<void>(res => setImmediate(res)); };
+
+test('the lock\'s last push still has the transport\'s tokens: they go once it ended, never before it', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  await habit(a, 'h-last');
+  needsTokens(a);
+  const before = a.drive.files().size;
+  a.sync.locking(new Promise<void>(() => {}));           // the lock's budget, not ended while the push runs
+  await a.sync.settled();
+  assert.ok(a.drive.files().size > before, 'the last change went up');
+  await ticks();
+  assert.equal(a.drive.released, 1, 'then the tokens go');
+});
+
+test('the tokens go when the lock\'s budget ends, though the last push is still waiting on Drive', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  await habit(a, 'h-slow');
+  let answer!: () => void;
+  const drive = new Promise<void>(res => { answer = res; });
+  a.drive.onCall = () => drive;
+  let end!: () => void;
+  a.sync.locking(new Promise<void>(res => { end = res; }));
+  await ticks();
+  assert.equal(a.drive.released, 0);
+  end();
+  await ticks();
+  assert.equal(a.drive.released, 1);
+  answer();
+  await a.sync.settled();
+});
+
+test('a record opened again before the last push ended keeps the transport\'s tokens: the earlier lock never takes them', async () => {
+  const a = await app();
+  assert.equal((await a.sync.turnOn(PASS)).kind, 'On');
+  await a.sync.settled();
+  await habit(a, 'h-again');
+  let answer!: () => void;
+  const drive = new Promise<void>(res => { answer = res; });
+  a.drive.onCall = () => drive;
+  a.sync.locking(new Promise<void>(() => {}));
+  await ticks();
+  a.sync.unlocked({});
+  answer();
+  await a.sync.settled();
+  await ticks();
+  assert.equal(a.drive.released, 0);
 });

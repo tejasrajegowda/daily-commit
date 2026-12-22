@@ -151,11 +151,13 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
     '.on_new_window(|_url, _features| NewWindowResponse::Deny)',
     '.initialization_script(walls::STRIP_PAGE_PATHS)',
     'walls::show_after_smartscreen_off(&window);',
+    'fn page_started(app: &tauri::AppHandle) { door.ask_lock(); }',
+    'if payload.event() == PageLoadEvent::Started { page_started(window.app_handle()); }',
   ].join('\n');
   const walls = 's8.SetIsReputationCheckingRequired(false)?;';
   const build = 'const COMMANDS: &[&str] = &[];';
   assert.deepEqual(sourceProblems({ main, walls, build }), []);
-  for (const gone of ['.on_navigation(', '.on_new_window(', 'STRIP_PAGE_PATHS', 'show_after_smartscreen_off']) {
+  for (const gone of ['.on_navigation(', '.on_new_window(', 'STRIP_PAGE_PATHS', 'show_after_smartscreen_off', 'PageLoadEvent::Started', 'ask_lock']) {
     assert.ok(sourceProblems({ main: main.split('\n').filter(l => !l.includes(gone)).join('\n'), walls, build }).length > 0, gone);
   }
   assert.ok(has(sourceProblems({ main: main.replace('NewWindowResponse::Deny', 'NewWindowResponse::Allow'), walls, build }), 'new window'));

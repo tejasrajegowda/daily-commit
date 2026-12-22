@@ -9,6 +9,7 @@ mod probe;
 mod walls;
 
 use base64::Engine;
+use drive_sync::door::Door;
 use drive_sync::drive::{Drive, RealClock, RealPause};
 use drive_sync::error::Kind;
 use drive_sync::http::UreqHttp;
@@ -16,7 +17,6 @@ use drive_sync::oauth::{self, Client, DRIVE, Secret};
 use hello_keys::hello::WindowsHello;
 use hello_keys::{KeyStore, StoreError, wire};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewWindowBuilder};
@@ -81,12 +81,8 @@ async fn vault_remove(vault: State<'_, Vault>, mode: String) -> Result<(), Strin
     on_store(&vault, move |s| s.remove(mode)).await
 }
 
-/// The PC's Drive (Task 7.3): the one network part, one call at a time. `generation` moves at every lock, so a sign-in
-/// waiting in the browser (which holds no lock on the Drive) stops, and what it got after a lock is dropped.
-struct DriveState {
-    drive: Arc<Mutex<Drive>>,
-    generation: Arc<AtomicU64>,
-}
+/// The PC's Drive (Task 7.3): the one network part, one call at a time, behind a door no lock is overtaken at.
+struct DriveState(Arc<Door>);
 
 /// How long a sign-in waits for the browser.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(20 * 60);
@@ -99,8 +95,8 @@ const B64: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
 
 /// Runs a Drive call off the window's thread (a call waits on the network); a refusal is its kind's word only.
 async fn on_drive<T: Send + 'static>(state: &DriveState, call: impl FnOnce(&mut Drive) -> Result<T, Kind> + Send + 'static) -> Result<T, String> {
-    let drive = state.drive.clone();
-    tauri::async_runtime::spawn_blocking(move || call(&mut drive.lock().unwrap_or_else(|e| e.into_inner())))
+    let (door, asked) = (state.0.clone(), state.0.now());
+    tauri::async_runtime::spawn_blocking(move || door.call(asked, call))
         .await
         .map_err(|_| Kind::Refused.id().to_owned())?
         .map_err(|k| k.id().to_owned())
@@ -129,12 +125,9 @@ async fn drive_unlock(drive: State<'_, DriveState>, refresh: String) -> Result<(
 /// The record locked: a waiting sign-in stops, and every token goes.
 #[tauri::command]
 async fn drive_lock(drive: State<'_, DriveState>) -> Result<(), String> {
-    drive.generation.fetch_add(1, Ordering::SeqCst);
-    on_drive(&drive, |d| {
-        d.lock();
-        Ok(())
-    })
-    .await
+    let door = drive.0.clone();
+    door.ask_lock(); // counted before anything asked after it, whatever is out on the network
+    tauri::async_runtime::spawn_blocking(move || door.lock()).await.map_err(|_| Kind::Refused.id().to_owned())
 }
 
 #[tauri::command]
@@ -151,21 +144,9 @@ async fn drive_authorize(drive: State<'_, DriveState>) -> Result<Value, String> 
 /// Google's sign-in page in the system browser, then the code exchanged; answers the refresh token to be kept sealed.
 #[tauri::command]
 async fn drive_sign_in(drive: State<'_, DriveState>) -> Result<Value, String> {
-    let (store, generation) = (drive.drive.clone(), drive.generation.clone());
-    let started = generation.load(Ordering::SeqCst);
+    let (door, asked) = (drive.0.clone(), drive.0.now());
     tauri::async_runtime::spawn_blocking(move || -> Result<Value, Kind> {
-        let (http, client): (_, Option<Client>) = {
-            let d = store.lock().unwrap_or_else(|e| e.into_inner());
-            (d.http(), d.client())
-        };
-        let client = client.ok_or(Kind::Refused)?;
-        let stopped = || generation.load(Ordering::SeqCst) != started;
-        let tokens = oauth::sign_in_with(http.as_ref(), &client, &DRIVE, SIGN_IN_WAIT, &stopped, &mut |url: &str| oauth::open_browser(url))?;
-        let mut d = store.lock().unwrap_or_else(|e| e.into_inner());
-        if stopped() {
-            return Err(Kind::Auth); // locked meanwhile: what it got is dropped here
-        }
-        let keep = d.signed_in(&DRIVE, tokens)?;
+        let keep = door.sign_in(asked, &DRIVE, SIGN_IN_WAIT, &mut |url: &str| oauth::open_browser(url))?;
         Ok(serde_json::json!({ "keep": keep.expose() }))
     })
     .await
@@ -224,6 +205,17 @@ async fn drive_forget(drive: State<'_, DriveState>) -> Result<(), String> {
     .await
 }
 
+/// The page starts over (a reload, F5 included): it comes back locked, with nothing of the last one, so nothing of it is
+/// held here either. Off the window's thread, since a Hello prompt may hold the copies for a while.
+fn page_started(app: &tauri::AppHandle) {
+    let (door, copies) = (app.state::<DriveState>().0.clone(), app.state::<Vault>().0.clone());
+    door.ask_lock();
+    std::thread::spawn(move || {
+        door.lock();
+        copies.lock().unwrap_or_else(|e| e.into_inner()).forget_waiting();
+    });
+}
+
 fn main() {
     let probe_folder = probe::folder();
     tauri::Builder::default()
@@ -234,10 +226,8 @@ fn main() {
                 None => app.path().app_local_data_dir()?,
             };
             app.manage(Vault(Arc::new(Mutex::new(KeyStore::new(WindowsHello, copies.join(COPIES_FILE), HELLO_KEY_NAME)))));
-            app.manage(DriveState {
-                drive: Arc::new(Mutex::new(Drive::new(Arc::new(UreqHttp::system()), Client::built(), Box::new(RealPause), Box::new(RealClock::new())))),
-                generation: Arc::new(AtomicU64::new(0)),
-            });
+            let drive = Drive::new(Arc::new(UreqHttp::system()), Client::built(), Box::new(RealPause), Box::new(RealClock::new()));
+            app.manage(DriveState(Arc::new(Door::new(drive))));
             let cfg = app
                 .config()
                 .app
@@ -252,34 +242,33 @@ fn main() {
                 .on_new_window(|_url, _features| NewWindowResponse::Deny);
 
             let smartscreen: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
-            if let Some(folder) = probe_folder.clone() {
-                let seen = smartscreen.clone();
-                builder = builder
-                    .data_directory(folder.join("webview"))
-                    .initialization_script(probe::COUNT_SCRIPT)
-                    .on_page_load(move |window, payload| {
-                        if payload.event() != PageLoadEvent::Finished || !walls::allow_navigation(payload.url()) {
-                            return;
-                        }
-                        let folder = folder.clone();
-                        let seen = seen.clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(probe::SETTLE_MS));
-                            let app = window.app_handle().clone();
-                            let read = window.eval_with_callback(probe::READ_SCRIPT, move |answer| {
-                                let after = *seen.lock().unwrap_or_else(|e| e.into_inner());
-                                let verdict = probe::verdict(&answer, after);
-                                let written = serde_json::to_vec_pretty(&verdict)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|bytes| std::fs::write(folder.join("probe.json"), bytes).map_err(|e| e.to_string()));
-                                app.exit(if verdict.pass && written.is_ok() { 0 } else { 1 });
-                            });
-                            if read.is_err() {
-                                window.app_handle().exit(1);
-                            }
-                        });
-                    });
+            if let Some(folder) = &probe_folder {
+                builder = builder.data_directory(folder.join("webview")).initialization_script(probe::COUNT_SCRIPT);
             }
+            let (probing, seen) = (probe_folder.clone(), smartscreen.clone());
+            builder = builder.on_page_load(move |window, payload| {
+                if payload.event() == PageLoadEvent::Started {
+                    page_started(window.app_handle());
+                    return;
+                }
+                let Some(folder) = probing.clone().filter(|_| walls::allow_navigation(payload.url())) else { return };
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(probe::SETTLE_MS));
+                    let app = window.app_handle().clone();
+                    let read = window.eval_with_callback(probe::READ_SCRIPT, move |answer| {
+                        let after = *seen.lock().unwrap_or_else(|e| e.into_inner());
+                        let verdict = probe::verdict(&answer, after);
+                        let written = serde_json::to_vec_pretty(&verdict)
+                            .map_err(|e| e.to_string())
+                            .and_then(|bytes| std::fs::write(folder.join("probe.json"), bytes).map_err(|e| e.to_string()));
+                        app.exit(if verdict.pass && written.is_ok() { 0 } else { 1 });
+                    });
+                    if read.is_err() {
+                        window.app_handle().exit(1);
+                    }
+                });
+            });
 
             let window = builder.build()?;
             walls::show_after_smartscreen_off(&window, move |after| {
