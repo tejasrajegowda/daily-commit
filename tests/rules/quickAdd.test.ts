@@ -57,6 +57,44 @@ test('a range is a stretch', () => {
   assert.deepEqual(got('4-6 study on Thursday'), ['study', THU, 'stretch', h(16), h(18)]);
 });
 
+test('am or pm at the end of a range is meant for its start too, and the reading is said', () => {
+  const table: readonly (readonly [string, number, number])[] = [
+    ['Study 10:30-11pm', h(22, 30), h(23)], ['Study 10:30-11:30pm', h(22, 30), h(23, 30)], ['Study 10:15 to 11:45pm', h(22, 15), h(23, 45)], ['Study 10-11:30pm', h(22), h(23, 30)],
+    ['Study 12-1am', h(24), h(25)], ['Study 11:30-12:30am', h(23, 30), h(24, 30)], ['Study 1-3am', h(25), h(27)], ['Study 9-12am', h(21), h(24)],
+    ['Study 10:30-11am', h(10, 30), h(11)], ['Study 12-1pm', h(12), h(13)], ['Study 11:30-1pm', h(11, 30), h(13)], ['Study 9-12pm', h(9), h(12)],
+  ];
+  for (const [text, start, end] of table) {
+    assert.deepEqual(got(text), ['Study', undefined, 'stretch', start, end], text);
+    assert.ok(say(text).unsure.some(u => u.includes('is read as')), `${text}: ${say(text).unsure.join(' | ')}`);
+  }
+  assert.deepEqual(got('Study 09:30-10:30pm'), ['Study', undefined, 'stretch', h(9, 30), h(22, 30)], 'a leading zero is the 24-hour clock');
+  assert.deepEqual(say('Study 10pm-11pm').unsure, [], 'nothing was carried over');
+});
+
+test('an evening range that ends after midnight is read, however the end is written', () => {
+  for (const [text, start, end] of [['Shift 22:00-1:30', h(22), h(25, 30)], ['Shift 23:00-2:00', h(23), h(26)], ['Shift 21:00 to 1:00', h(21), h(25)], ['Shift 13:30-2:30', h(13, 30), h(14, 30)]] as const) {
+    assert.deepEqual(got(text), ['Shift', undefined, 'stretch', start, end], text);
+    assert.ok(say(text).unsure.some(u => u.includes('is read as')), text);
+  }
+  assert.equal(say('Shift 22:00-6:00').start, undefined, 'one that leaves its day still isn’t');
+});
+
+test('a time that only bounds is no start: it stays in the title and is named', () => {
+  for (const [text, title, date, piece] of [
+    ['Study until 18:00', 'Study until 18:00', undefined, '“until 18:00”'], ['Study till 6pm tomorrow', 'Study till 6pm', WED, '“till 6pm”'],
+    ['Meeting before 18:00 tomorrow', 'Meeting before 18:00', WED, '“before 18:00”'], ['Meeting after 18:00', 'Meeting after 18:00', undefined, '“after 18:00”'],
+    ['Report before Thursday 18:00', 'Report before Thursday 18:00', undefined, '“before Thursday 18:00”'],
+  ] as const) {
+    const s = say(text);
+    assert.deepEqual([s.title, s.date, s.kind, s.start, s.end], [title, date, undefined, undefined, undefined], text);
+    assert.ok(s.unsure.some(u => u.includes(piece)), `${text}: ${s.unsure.join(' | ')}`);
+  }
+  assert.deepEqual(got('Study 4 until 6'), ['Study', undefined, 'stretch', h(16), h(18)], 'between two times it makes a range');
+  assert.deepEqual(got('Study after 18:00-19:00'), ['Study after', undefined, 'stretch', h(18), h(19)], 'a range has its own start');
+  assert.deepEqual(got('Lunch 13:00 after the gym'), ['Lunch after the gym', undefined, 'moment', h(13), h(13)]);
+  assert.deepEqual(got('Call Sam after lunch 14:00'), ['Call Sam after lunch', undefined, 'moment', h(14), h(14)]);
+});
+
 test('a bare hour is afternoon from 1 to 6 and morning from 7 to 11, and it says so', () => {
   for (const [hour, want, word] of [[1, 13, 'afternoon'], [6, 18, 'afternoon'], [7, 7, 'morning'], [11, 11, 'morning']] as const) {
     const s = say(`Call at ${hour}`);
@@ -142,6 +180,30 @@ test('a day it can’t be sure of is left in the title and named', () => {
   assert.deepEqual(got('We may go'), ['We may go', undefined, undefined, undefined, undefined]);
 });
 
+test('words that move a day leave it unread, and say so; the time is still read', () => {
+  for (const [text, title, start, piece] of [
+    ['Call the day after tomorrow at 4pm', 'Call the day after tomorrow', h(16), 'day after tomorrow”'],
+    ['Dentist Thursday next week at 3pm', 'Dentist Thursday next week', h(15), '“Thursday next week”'],
+    ['Dentist next week Thursday 3pm', 'Dentist next week Thursday', h(15), 'next week Thursday”'],
+    ['Dentist next week on Thursday 3pm', 'Dentist next week on Thursday', h(15), 'next week on Thursday”'],
+    ['Dentist a week from tomorrow 3pm', 'Dentist a week from tomorrow', h(15), 'week from tomorrow”'],
+    ['Dentist two days after Thursday 3pm', 'Dentist two days after Thursday', h(15), 'days after Thursday”'],
+    ['Dentist in 2 weeks Thursday 3pm', 'Dentist in 2 weeks Thursday', h(15), 'weeks Thursday”'],
+    ['Dentist Thursday in 2 weeks 3pm', 'Dentist Thursday in 2 weeks', h(15), '“Thursday in 2 weeks”'],
+    ['Dentist Thursday 3pm next week', 'Dentist Thursday next week', h(15), '“Thursday 3pm next week”'],
+    ['Dentist Thursday after next 3pm', 'Dentist Thursday after next', h(15), '“Thursday after next”'],
+    ['Open until Friday', 'Open until Friday', undefined, '“until Friday”'],
+  ] as const) {
+    const s = say(text);
+    assert.deepEqual([s.title, s.date, s.start], [title, undefined, start], text);
+    assert.ok(s.unsure.some(u => u.includes(piece) && u.includes('pick the day')), `${text}: ${s.unsure.join(' | ')}`);
+  }
+  assert.deepEqual(got('Dentist Thursday this week 3pm'), ['Dentist this week', THU, 'moment', h(15), h(15)], 'this week is the day that is read');
+  assert.deepEqual(got('Dentist this week Thursday 3pm'), ['Dentist this week', THU, 'moment', h(15), h(15)], 'on either side of it');
+  assert.deepEqual(got('Sports day Thursday 3pm'), ['Sports day', THU, 'moment', h(15), h(15)], 'a day that is no measure moves nothing');
+  assert.deepEqual(got('Call Sam a day early Thursday'), ['Call Sam a day early', THU, undefined, undefined, undefined]);
+});
+
 test('a short day name counts beside a time only', () => {
   assert.deepEqual(got('Gym fri 7pm'), ['Gym', '2026-01-09', 'moment', h(19), h(19)]);
   assert.deepEqual(got('Gym 7pm on Thurs'), ['Gym', THU, 'moment', h(19), h(19)]);
@@ -167,7 +229,7 @@ test('what was read is given back as it was typed', () => {
 });
 
 const words = (list: readonly string[]) => list.join(' ').split(/\s+/).map(w => w.replace(/^["“”]+|[,;.!?"“”]+$/g, '')).filter(Boolean).sort();
-const piece = fc.constantFrom('Office', 'study', 'Thursday', 'fri', 'sat', 'today', 'tomorrow', 'next', 'every', 'by', 'at', 'on', 'from', 'to', 'until', '-', '11', '4', '4-6', '16:00', '7pm', 'pm', '4:30', '22:00-02:00',
+const piece = fc.constantFrom('Office', 'study', 'Thursday', 'fri', 'sat', 'today', 'tomorrow', 'next', 'every', 'by', 'at', 'on', 'from', 'to', 'until', 'after', 'week', 'weeks', 'day', 'this', '2', '10:30', '11pm', '1am', '-', '11', '4', '4-6', '16:00', '7pm', 'pm', '4:30', '22:00-02:00',
   '22:00-06:00', '2026', '11th', '11/1', 'January', 'may', '"', '"Friday', '4pm"', 'Office,', '11.', 'with', 'people', '00:30', '12am', '–');
 
 test('no word is ever lost: each is in the title or in what was read, once', () => {

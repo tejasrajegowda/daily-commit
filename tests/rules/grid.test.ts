@@ -112,7 +112,7 @@ test('the places are the same whatever order the rows are given in', () => {
 const WEEK = Array.from({ length: 7 }, (_, i) => addDays('2026-01-05', i));
 
 test('a three-day item is one bar over three days, cut at the edges of the week', () => {
-  const bar = (from: string, to: string) => allDay([{ from, to }], WEEK).map(b => [b.col, b.span, b.track]);
+  const bar = (from: string, to: string) => allDay([{ ref: 'a', from, to }], WEEK).map(b => [b.col, b.span, b.track]);
   assert.deepEqual(bar('2026-01-06', '2026-01-08'), [[1, 3, 0]]);
   assert.deepEqual(bar('2026-01-03', '2026-01-06'), [[0, 2, 0]]);
   assert.deepEqual(bar('2026-01-10', '2026-01-20'), [[5, 2, 0]]);
@@ -122,16 +122,26 @@ test('a three-day item is one bar over three days, cut at the edges of the week'
 });
 
 test('bars that share a day are on tracks of their own, the earliest and longest first', () => {
-  const items = [{ id: 'one', from: '2026-01-07', to: '2026-01-07' }, { id: 'short', from: '2026-01-05', to: '2026-01-06' }, { id: 'long', from: '2026-01-05', to: '2026-01-08' }, { id: 'end', from: '2026-01-09', to: '2026-01-11' }];
-  assert.deepEqual(allDay(items, WEEK).map(b => [b.item.id, b.track]), [['long', 0], ['short', 1], ['one', 1], ['end', 0]]);
+  const items = [{ ref: 'one', from: '2026-01-07', to: '2026-01-07' }, { ref: 'short', from: '2026-01-05', to: '2026-01-06' }, { ref: 'long', from: '2026-01-05', to: '2026-01-08' }, { ref: 'end', from: '2026-01-09', to: '2026-01-11' }];
+  assert.deepEqual(allDay(items, WEEK).map(b => [b.item.ref, b.track]), [['long', 0], ['short', 1], ['one', 1], ['end', 0]]);
   const range = fc.tuple(fc.integer({ min: -5, max: 10 }), fc.integer({ min: 0, max: 8 })).map(([a, n]) => ({ from: addDays('2026-01-05', a), to: addDays('2026-01-05', a + n) }));
-  fc.assert(fc.property(fc.array(range, { maxLength: 8 }), list => {
+  fc.assert(fc.property(fc.array(range, { maxLength: 8 }), spans => {
+    const list = spans.map((s, i) => ({ ref: String(i), ...s }));
     const bars = allDay(list, WEEK);
     for (const [i, a] of bars.entries()) for (const b of bars.slice(i + 1)) {
       assert.ok(a.track !== b.track || a.col + a.span <= b.col || b.col + b.span <= a.col);
     }
     for (const b of bars) assert.ok(b.col >= 0 && b.span >= 1 && b.col + b.span <= 7);
   }), RUNS);
+});
+
+test('the all-day band is the same whatever order the items come in; of two alike, the one that began first is on top', () => {
+  const tracks = (list: Parameters<typeof allDay>[0]) => Object.fromEntries(allDay(list, WEEK).map(b => [b.item.ref, b.track]));
+  const old = { ref: 'z', from: '2025-12-20', to: '2026-01-20' }, recent = { ref: 'a', from: '2026-01-02', to: '2026-01-20' }, longer = { ref: 'm', from: '2026-01-02', to: '2026-02-01' };
+  for (const list of [[old, recent, longer], [longer, recent, old]]) assert.deepEqual(tracks(list), { z: 0, m: 1, a: 2 });
+  const range = fc.tuple(fc.integer({ min: -3, max: 8 }), fc.integer({ min: 0, max: 8 })).map(([a, n]) => ({ from: addDays('2026-01-05', a), to: addDays('2026-01-05', a + n) }));
+  fc.assert(fc.property(fc.array(range, { maxLength: 7 }).map(l => l.map((s, i) => ({ ref: String(i), ...s }))).chain(l => fc.tuple(fc.constant(l), fc.shuffledSubarray(l, { minLength: l.length }))), ([list, other]) =>
+    assert.deepEqual(tracks(other), tracks(list))), RUNS);
 });
 
 // ---------------------------------------------------------------- a move

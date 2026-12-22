@@ -382,6 +382,14 @@ test('Together never hands out an average of did and partly, which would be a sh
   assert.deepEqual(together(inp).find(p => p.when === 'walk'), { when: 'walk', then: 'jot', withDays: 28, withoutDays: 30, withDone: 20, withoutDone: 4 }, 'a day off is on neither side');
 });
 
+test('Together drops a did / partly pair whose counts say the opposite of the pattern', () => {
+  const jot = habit({ id: 'jot', kind: 'tri' });
+  const pair = (jots: string) => together(input({ habits: [walk, jot], seen: [...history('walk', tri('d'.repeat(30) + '.'.repeat(32))), ...history('jot', tri(jots))], today: at(62) })).find(p => p.when === 'walk');
+  assert.equal(pair('p'.repeat(30) + 'ddd' + '.'.repeat(29)), undefined, 'partly on every day with it: 0 of 30 done with, 3 of 32 without');
+  assert.equal(pair('p'.repeat(30) + '.'.repeat(32)), undefined, 'and with none done on either side there is nothing to count');
+  assert.deepEqual(pair('d'.repeat(4) + 'p'.repeat(26) + 'ddd' + '.'.repeat(29)), { when: 'walk', then: 'jot', withDays: 30, withoutDays: 32, withDone: 4, withoutDone: 3 });
+});
+
 test('Together says nothing before day 60, and nothing at all without its flag', () => {
   const pattern = 'd.'.repeat(35);
   const seen = [...history('walk', tri(pattern)), ...history('reps', [...pattern].map(c => ({ value: c === 'd' ? 20 : 5 })))];
@@ -881,7 +889,8 @@ test('each chart has its one line, in plain counts', () => {
     ['month', { month: 13 }, 'Counts for this month. Not a grade.'],
     ['commitment', { did: 42, longestRun: 9, runNow: 3 }, 'Done on 42 days. The longest run is 9 days. The run now is 3 days.'],
     ['commitment', { did: 1, longestRun: 1 }, 'Done on 1 day. The longest run is 1 day.'],
-    ['yearGrid', { done: 1200, partly: 14, rest: 1 }, 'Done on 1,200 days, partly on 14 days, 1 rest day.'],
+    ['yearGrid', { done: 1200, partly: 14, rest: 1 }, 'Done on 1,200 days, partly on 14 days, 1 day planned off.'],
+    ['yearGrid', { rest: 3 }, '3 days planned off.'],
     ['yearGrid', { done: 0, partly: 2, rest: 0 }, 'Partly on 2 days.'],
     ['commitmentMonth', { commitments: 3, days: 17 }, '3 commitments over 17 days.'],
     ['byWeekday', { weekday: 0, done: 9, asked: 12 }, 'Done most often on Mondays: 9 times, asked 12 times.'],

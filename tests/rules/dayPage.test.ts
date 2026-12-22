@@ -132,6 +132,8 @@ test('a tied row that was answered “not today”, or planned off, is not next'
 test('a private row gives no title, and the words for next say only that there is something', () => {
   const rows = [{ key: 'p', localDate: DAY, start: 960, end: 1020, kind: 'stretch', private: true } satisfies BlockRow];
   assert.deepEqual(view(rows, { now: 900 }).next, { at: 960, title: undefined });
+  const held = [own('p', 960, 1020, { private: true, title: 'CANARY-TEST' })];
+  assert.deepEqual(view(held, { now: 900 }).next, { at: 960, title: undefined }, 'nor where the words are held');
   assert.equal(nextWords({ at: 960, title: undefined }), 'Next: something at 16:00');
   assert.equal(nextWords({ at: 960, title: 'study' }), 'Next: 16:00 study');
   assert.equal(nextWords({ at: 1470, title: 'lights out' }), 'Next: 00:30 lights out');
@@ -205,6 +207,17 @@ test('a private row’s entry says it holds words; a day planned off has no stat
   assert.equal(plannerDay(m).entries(DAY)[0]?.words, true);
   assert.deepEqual(commitmentsDay(m).entries(DAY).map(e => [e.ref, e.state]), [['habits|walk', undefined], ['habits|read', 'open']]);
   assert.deepEqual(commitmentsDay(m).entries(SAT).map(e => e.ref), ['habits|walk']);
+});
+
+test('a row tied to a commitment planned off for the day has no state either, unless the row itself was ticked', () => {
+  const off = { habitId: 'walk', date: DAY, planned: 'rest' as const };
+  const state = (more: Partial<BlockRow>, seen: readonly Observation[]) =>
+    plannerDay({ versions: [], rows: [own('w', 600, 660, { habitId: 'walk', ...more })], input: given([walk], seen) }).entries(DAY).map(e => ['state' in e, e.state]);
+  assert.deepEqual(state({}, [off]), [[false, undefined]]);
+  assert.deepEqual(state({ done: { state: 'did' } }, [off]), [[true, 'done']]);
+  assert.deepEqual(state({}, []), [[true, 'open']]);
+  assert.deepEqual(state({}, [saw('walk', 'not')]), [[true, 'open']], 'as the commitment itself says it');
+  assert.deepEqual(state({}, [{ ...off, value: 'not' }]), [[true, 'open']], 'an answer counts before the plan');
 });
 
 test('on any day, the entries are the day’s rows and the commitments with no row, once each', () => {

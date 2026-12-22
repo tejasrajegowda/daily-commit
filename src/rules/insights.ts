@@ -437,7 +437,8 @@ export interface Pair {
 
 /**
  * What tends to happen on the same days: the monthly review's own reading and its limits (from day 60,
- * eight days on each side, good patterns only), over the whole record to the last ended day.
+ * eight days on each side, good patterns only), over the whole record to the last ended day. The reading
+ * takes partly for a half; a did / partly pair whose counts of done days don't say the same is left out.
  */
 export function together(input: InsightsInput): readonly Pair[] {
   if (!input.flags.pairingsInInsights) return [];
@@ -447,13 +448,13 @@ export function together(input: InsightsInput): readonly Pair[] {
   const pairs = habits.filter(h => tierOn(h, to) === 'focus')
     .flatMap(w => habits.filter(t => t.id !== w.id).map(t => ({ when: w.id, then: t.id })));
   const stateOn = (habit: Kept, date: LocalDate) => stateOf(habit, lookup(input.index, habit.id, date), date);
-  return goesWellTogether(habits, input.index, pairs, input.start, to, dayNumber(input.start, input.today)).map(found => {
+  return goesWellTogether(habits, input.index, pairs, input.start, to, dayNumber(input.start, input.today)).flatMap((found): Pair[] => {
     const { when, then, withDays, withoutDays, withValue, withoutValue } = found;
     const a = byId.get(when)!, b = byId.get(then)!;
-    if (b.kind !== 'tri') return { when, then, withDays, withoutDays, withValue, withoutValue };
+    if (b.kind !== 'tri') return [{ when, then, withDays, withoutDays, withValue, withoutValue }];
     const bothAsked = datesFrom(input.start, to).filter(d => stateOn(b, d) === 'did' && !['off', 'outside', 'planned'].includes(stateOn(a, d)));
-    const withDone = bothAsked.filter(d => stateOn(a, d) === 'did').length;
-    return { when, then, withDays, withoutDays, withDone, withoutDone: bothAsked.length - withDone };
+    const withDone = bothAsked.filter(d => stateOn(a, d) === 'did').length, withoutDone = bothAsked.length - withDone;
+    return withDone * withoutDays > withoutDone * withDays ? [{ when, then, withDays, withoutDays, withDone, withoutDone }] : [];
   });
 }
 
@@ -965,7 +966,7 @@ const SAY: Readonly<Record<SentenceForm, (n: Numbers) => Said>> = {
   },
   yearGrid: n => {
     const done = some(n['done']), partly = some(n['partly']), rest = some(n['rest']);
-    const line = joined([done && `done on ${many(done, 'day')}`, partly && `partly on ${many(partly, 'day')}`, rest && many(rest, 'rest day')], ', ');
+    const line = joined([done && `done on ${many(done, 'day')}`, partly && `partly on ${many(partly, 'day')}`, rest && `${many(rest, 'day')} planned off`], ', ');
     return line && `${line[0]!.toUpperCase()}${line.slice(1)}.`;
   },
   commitmentMonth: n => {

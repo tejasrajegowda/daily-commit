@@ -12,7 +12,7 @@
 // Pure: no storage, no screen, no clock.
 import type { ClockMinute, DayMinute, LocalDate } from './types.ts';
 import { weekdayOf } from './dates.ts';
-import { clockOfDay, isDayMinute } from './clock.ts';
+import { clockOfDay, isDayMinute, toDayMinute } from './clock.ts';
 import type { DayShape, DayShapes } from './dayLine.ts';
 
 /** moment: one time (`end` = `start`) · stretch: from one time to another · by: a nudge at `start`, a deadline at `end` */
@@ -252,12 +252,14 @@ function googleOf(set: GoogleSwitch | undefined, kind: RowKind, alarm: boolean, 
 /**
  * The first version, made from the old shape of a day: its blocks as stretches, then its steps as
  * moments, keyed by their place. Every device makes the same one, so two that make it while apart agree.
- * Its stamp is older than any real one. Lights-out and the window stay where they are, in the settings.
+ * A step after midnight is at the end of its evening. Its stamp is older than any real one. Lights-out
+ * and the window stay where they are, in the settings.
  */
-export function firstVersion(old: DayShapes, journeyStart: LocalDate): ShapeVersion {
+export function firstVersion(old: DayShapes, journeyStart: LocalDate, boundary: ClockMinute): ShapeVersion {
+  const evening = (at: ClockMinute): DayMinute => toDayMinute(at, 'evening', boundary);
   const rows = (prefix: string, shape: DayShape): TemplateRow[] => [
     ...shape.blocks.map(b => ({ kind: 'stretch' as const, start: b.start, end: b.end, label: b.label })),
-    ...shape.steps.map(s => ({ kind: 'moment' as const, start: s.at, end: s.at, label: s.label })),
+    ...shape.steps.map(s => ({ kind: 'moment' as const, start: evening(s.at), end: evening(s.at), label: s.label })),
   ].map((row, i) => ({ tk: `${prefix}.${i}`, ...row }));
   return { id: 'v0', from: journeyStart, weekday: rows('wd', old.weekday), weekend: rows('we', old.weekend), stamp: [0, 0, ''] };
 }

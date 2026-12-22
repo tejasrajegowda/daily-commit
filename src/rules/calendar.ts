@@ -112,8 +112,9 @@ export function weekDays(date: LocalDate, sources: readonly CalendarSource[], fa
 
 /**
  * The planner in the calendar. Key rows: the day's own rows first, then the template's stretches that
- * count, each in order of time. The strip: the day's stretches from its waking row on. A stretch is said
- * to be done only once its day is over: today is drawn like a day ahead, so nothing in it adds up.
+ * count, each in order of time. The strip: the stretches planned from the waking row on, and whatever was
+ * added afterwards, whole. A stretch is said to be done only once its day is over: today is drawn like a
+ * day ahead, so nothing in it adds up.
  */
 export function plannerCalendar(m: DayModel & { readonly today: LocalDate }): CalendarSource {
   const byDay = new Map<LocalDate, BlockRow[]>();
@@ -135,9 +136,9 @@ export function plannerCalendar(m: DayModel & { readonly today: LocalDate }): Ca
     strip: (date): StripPart[] => {
       const { rows, unplanned, span } = dayView(dayPlan(m.versions, rowsOf(date), date), rowsOf(date), m.input, date, m.today, undefined);
       const wake: DayMinute = span?.from ?? 0;
-      return [...rows, ...unplanned]
-        .filter(({ row }) => row.kind === 'stretch' && row.end > wake)
-        .map(({ row, done }) => ({ from: Math.max(row.start, wake), to: row.end, done: done !== undefined && date < m.today }))
+      return [...rows.map(r => ({ ...r, from: Math.max(r.row.start, wake) })), ...unplanned.map(r => ({ ...r, from: r.row.start }))]
+        .filter(({ row, from }) => row.kind === 'stretch' && row.end > from)
+        .map(({ row, done, from }) => ({ from, to: row.end, done: done !== undefined && date < m.today }))
         .sort((a, b) => a.from - b.from || a.to - b.to);
     },
   };

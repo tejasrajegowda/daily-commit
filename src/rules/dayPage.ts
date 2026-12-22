@@ -110,7 +110,7 @@ export function dayView(plan: readonly PlanRow[], rows: readonly BlockRow[], inp
     rows: planned.map(r => r.shown),
     unplanned: all.filter(r => r.shown.row.origin === 'log').map(r => r.shown),
     ...(first && { span: { from: first.shown.row.start, to: Math.max(...planned.map(r => r.shown.row.end)) } }),
-    ...(next && { next: { at: next.start, title: next.title } }),
+    ...(next && { next: { at: next.start, title: next.private ? undefined : next.title } }),
     stillOpen: minute === undefined ? [] : planned.filter(r => r.shown.row.end <= minute && !r.settled && !r.commitment).map(r => r.shown.row),
     canEdit: !isSealed(date, today),
   };
@@ -134,8 +134,15 @@ export interface DayModel {
 
 const ENTRY_STATE = { did: 'done', partly: 'partly' } as const;
 
-/** The day's rows on the day page. A row tied to a commitment stands for both. */
+/**
+ * The day's rows on the day page. A row tied to a commitment stands for both, so one whose commitment is
+ * planned off for the day has no state, as the commitment alone has none.
+ */
 export function plannerDay(m: DayModel): DaySource {
+  const plannedOff = (habitId: string | undefined, date: LocalDate): boolean => {
+    const obs = habitId === undefined ? undefined : lookup(m.input.index, habitId, date);
+    return obs?.planned !== undefined && obs.value === undefined;
+  };
   return {
     module: 'calendar',
     entries: (date: LocalDate): DayEntry[] => {
@@ -143,7 +150,8 @@ export function plannerDay(m: DayModel): DaySource {
       return [...rows, ...unplanned].map(({ row, done }) => ({
         module: 'calendar', kind: 'row', ref: `blocks|${row.ref}`, date, at: row.start, end: row.end,
         ...(row.title !== undefined && { title: row.title }),
-        words: row.private, place: 'plan', state: done ? ENTRY_STATE[done.state] : 'open',
+        words: row.private, place: 'plan',
+        ...((done || !plannedOff(row.habitId, date)) && { state: done ? ENTRY_STATE[done.state] : 'open' }),
       }));
     },
   };

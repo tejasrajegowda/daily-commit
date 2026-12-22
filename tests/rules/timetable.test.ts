@@ -250,7 +250,7 @@ const OLD: DayShapes = {
 };
 
 test('the first version is the old shape: blocks as stretches, each step a moment, keyed by place', () => {
-  assert.deepEqual(firstVersion(OLD, '2026-01-01'), {
+  assert.deepEqual(firstVersion(OLD, '2026-01-01', 240), {
     id: 'v0', from: '2026-01-01', stamp: [0, 0, ''],
     weekday: [
       { tk: 'wd.0', kind: 'stretch', start: 360, end: 720, label: 'Morning' }, { tk: 'wd.1', kind: 'stretch', start: 720, end: 1080, label: 'Day' },
@@ -262,13 +262,19 @@ test('the first version is the old shape: blocks as stretches, each step a momen
 
 test('two devices make the same first version, byte for byte, and any later one is newer', () => {
   const copy = JSON.parse(JSON.stringify(OLD)) as DayShapes;
-  assert.equal(JSON.stringify(firstVersion(copy, TUE)), JSON.stringify(firstVersion(OLD, TUE)));
-  assert.equal(versionInForce([version('mine', TUE, []), firstVersion(OLD, TUE)], TUE)?.id, 'mine');
+  assert.equal(JSON.stringify(firstVersion(copy, TUE, 240)), JSON.stringify(firstVersion(OLD, TUE, 240)));
+  assert.equal(versionInForce([version('mine', TUE, []), firstVersion(OLD, TUE, 240)], TUE)?.id, 'mine');
 });
 
 test('every row of the first version is one the rules accept', () => {
-  const v = firstVersion(OLD, TUE);
+  const v = firstVersion(OLD, TUE, 240);
   for (const row of [...v.weekday, ...v.weekend]) assert.equal(rowProblem(row, 240), undefined, row.tk);
+});
+
+test('an old step after midnight is at the end of its evening, not before its morning', () => {
+  const late: DayShapes = { ...OLD, weekday: { ...OLD.weekday, steps: [{ at: 1320, label: 'Wind down' }, { at: 30, label: 'Lights out' }] } };
+  assert.deepEqual(firstVersion(late, TUE, 240).weekday.slice(2).map(r => [r.start, r.end, r.label]), [[1320, 1320, 'Wind down'], [1470, 1470, 'Lights out']]);
+  assert.equal(firstVersion({ ...OLD, weekday: { ...OLD.weekday, steps: [{ at: 270, label: 'Early' }] } }, TUE, 300).weekday.at(-1)!.start, 1710, 'the boundary is the owner’s');
 });
 
 // ---------------------------------------------------------------- a row's times

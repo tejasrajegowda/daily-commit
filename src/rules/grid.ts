@@ -116,9 +116,10 @@ export function place(rows: readonly PlanRow[], win: Hours): Placed[] {
 
 /**
  * The all-day band over a week: one bar for each item that touches it, over the days it covers. `to` is
- * the item's last day. The earliest and longest come first; each takes the first track that is free.
+ * the item's last day. The earliest and longest in the week come first, then the one that began first;
+ * each takes the first track that is free, so the band is the same whatever order the items come in.
  */
-export function allDay<T extends { readonly from: LocalDate; readonly to: LocalDate }>(items: readonly T[], week: readonly LocalDate[]): { readonly item: T; readonly col: number; readonly span: number; readonly track: number }[] {
+export function allDay<T extends { readonly ref: string; readonly from: LocalDate; readonly to: LocalDate }>(items: readonly T[], week: readonly LocalDate[]): { readonly item: T; readonly col: number; readonly span: number; readonly track: number }[] {
   const tracks: number[] = [];
   return items
     .map(item => {
@@ -126,7 +127,7 @@ export function allDay<T extends { readonly from: LocalDate; readonly to: LocalD
       return { item, col: covered[0] ?? -1, span: covered.length };
     })
     .filter(b => b.span > 0)
-    .sort((a, b) => a.col - b.col || b.span - a.span)
+    .sort((a, b) => a.col - b.col || b.span - a.span || byText(a.item.from, b.item.from) || byText(b.item.to, a.item.to) || byText(a.item.ref, b.item.ref))
     .map(b => {
       const free = tracks.findIndex(end => end <= b.col);
       const track = free === -1 ? tracks.length : free;

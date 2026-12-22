@@ -88,6 +88,12 @@ test('an alarm rings on the ringing device only, and there it stands for the row
   assert.deepEqual(brief(rings([own('up', 420, 420, { alarm: true, private: true, title: 'CANARY' })], { settings: { ...ALL, nextLine: false } })), [['alarm', DAY, 420, '07:00']], 'a private one says only the time');
 });
 
+test('a by-row that rings says itself once: the alarm stands for its nudge', () => {
+  const rows = [own('report', 900, 1080, { kind: 'by', alarm: true })];
+  assert.deepEqual(brief(rings(rows, { settings: { ...ALL, nextLine: false } })), [['alarm', DAY, 900, '15:00 · report']]);
+  assert.deepEqual(brief(rings(rows)), [['notice', DAY, 900, '15:00 · report by 18:00']], 'where nothing rings, it is a notice');
+});
+
 test('two alarms due in one minute are one, and it is the waking row’s when that is one of them', () => {
   const rows = [own('b-up', 360, 360, { alarm: true }), own('a-pill', 360, 360, { alarm: true })];
   const only = (settings: RingSettings) => rings(rows, { settings: { ...settings, nextLine: false } }).map(r => [r.row, r.text]);
@@ -102,6 +108,14 @@ test('at each row’s start, the line names the one after it; after the last the
   assert.deepEqual(brief(rings(rows, { done, settings: ALL })), [
     ['next', DAY, 600, 'Next: something at 11:40'], ['next', DAY, 700, 'Next: 13:20 d'], ['next', DAY, 800, ''],
   ]);
+});
+
+test('a line that is up when the quiet hours’ first row begins is taken away, once and without a sound', () => {
+  const rows = [own('a', 600, 660), own('b', 700, 760), own('c', 1400, 1410), own('d', 1420, 1430), own('e', 700, 760, {}, NEXT)];
+  assert.deepEqual(brief(rings(rows, { settings: ALL })), [
+    ['next', DAY, 600, 'Next: 11:40 b'], ['next', DAY, 700, 'Next: 23:20 c'], ['next', DAY, 1400, ''], ['next', NEXT, 700, ''],
+  ]);
+  assert.deepEqual(brief(rings(rows, { now: 1000, settings: ALL })).slice(0, 1), [['next', DAY, 1400, '']], 'also when it went up before now');
 });
 
 test('the line never looks into the next day', () => {
@@ -168,7 +182,7 @@ test('on any plan: in order, one of a kind a minute, still to come, quiet at nig
     for (const r of out) {
       assert.ok(abs(r) > from && r.at >= 0 && r.at < 1440);
       assert.ok(!/\?| of |%|CANARY|undefined/.test(r.text), r.text);
-      if (r.kind !== 'alarm') assert.ok(r.at >= CUE.wake && r.at < CUE.lightsOut);
+      if (r.kind !== 'alarm' && r.text !== '') assert.ok(r.at >= CUE.wake && r.at < CUE.lightsOut);   // taking a silent line away makes no sound
       if (r.kind !== 'next') assert.notEqual(r.text, '');
     }
   }), { numRuns: 1000 });

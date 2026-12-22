@@ -129,6 +129,13 @@ test('the strip starts at the waking row: what lies before it is cut off', () =>
   assert.deepEqual(plannerCalendar(model(rows, { habits: [up] })).strip!(TODAY).map(s => [s.from, s.to]), [[360, 400]]);
 });
 
+test('what was added afterwards is on the strip whole, also before the first row that was planned', () => {
+  const rows = [own('plan', TODAY, 840, 900), own('walk', TODAY, 420, 480, { origin: 'log' }), own('call', TODAY, 810, 870, { origin: 'log' })];
+  const spans = (r: readonly BlockRow[]) => plannerCalendar(model(r)).strip!(TODAY).map(s => [s.from, s.to]);
+  assert.deepEqual(spans(rows), [[420, 480], [810, 870], [840, 900]]);
+  assert.deepEqual(spans(rows.slice(1)), [[420, 480], [810, 870]], 'as with nothing planned');
+});
+
 test('the strip says done for a day that is over, never for today or a day ahead', () => {
   const at = (date: LocalDate) => plannerCalendar(model([own('a', date, 600, 660, { done: { state: 'did' } }), own('b', date, 700, 760, { done: { state: 'partly' } }), own('c', date, 800, 860)])).strip!(date).map(s => s.done);
   assert.deepEqual(at('2026-01-20'), [true, true, false]);

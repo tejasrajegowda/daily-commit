@@ -35,6 +35,11 @@ const MONTH = /^(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(us
 const TO = new Set(['-', '–', '—', 'to', 'until', 'till']);
 /** What may follow a bare number for it still to be a time: "Thursday 11 with Sam", not "11 people". */
 const GOES_ON = new Set(['with', 'and', 'then', 'in', 'near', '-', '–', '—', '&', '+']);
+/** Words that make a time or a day a bound, and not the time or the day meant. */
+const BOUNDS = new Set(['until', 'till', 'before', 'after']);
+const WEEKS = /^(weeks?|fortnights?|months?)$/, LENGTHS = /^(days?|weeks?|fortnights?|months?)$/;
+/** What may stand between a day and the weeks that move it: "in two", "next", or a time. */
+const BETWEEN = /^(in|on|at|to|next|last|the|a|an|of|few|couple|one|two|three|four|five|six|am|pm|\d[\d:.apm–—-]*|[–—-])$/;
 const DAY = 1440, HALF = 720;
 
 interface Token { readonly raw: string; /** lower case, without the punctuation around it; empty inside quotes */ readonly word: string }
@@ -81,17 +86,19 @@ function clockTime(t: Time): ClockMinute {
   return hour * 60 + t.minute;
 }
 
+/** "10:30-11pm": am or pm at the end is meant for the start too, unless a leading zero says the 24-hour clock. */
+const carried = (a: Time, b: Time): boolean => b.half !== undefined && !a.half && !a.zero && a.hour >= 1 && a.hour <= 12;
+
 /** A range's two minutes. An open end is the first that comes after the start; an open start before "6pm" is the last before it. */
 function rangeOf(a: Time, b: Time, boundary: ClockMinute): readonly [DayMinute, DayMinute] | undefined {
   const twelve = (t: Time) => (t.hour % 12) * 60 + t.minute;
-  let from = clockTime(a);
-  if (loose(a) && b.half) {
-    const end = clockTime(b);
-    from = [twelve(a) + HALF, twelve(a)].find(m => m < end) ?? twelve(a) + HALF;
-  }
-  const start = toDayMinute(from, 'evening', boundary);
+  const evening = (m: ClockMinute): DayMinute => toDayMinute(m, 'evening', boundary);
+  const before = carried(a, b) ? [2, 1, 0].map(n => twelve(a) + n * HALF).find(m => m >= boundary && m < evening(clockTime(b))) ?? evening(twelve(a) + HALF) : undefined;
+  const start = before ?? evening(clockTime(a));
   const open = !b.half && !b.zero && b.hour >= 1 && b.hour <= 12 && !(a.colon && b.colon && a.hour > 12);
-  const ends = open ? [0, 1, 2, 3].map(n => twelve(b) + n * HALF) : [clockTime(b), clockTime(b) + DAY];
+  // "22:00-1:30": beside a 24-hour start, an end as it is written may be after midnight
+  const ends = open ? [0, 1, 2, 3].map(n => twelve(b) + n * HALF)
+    : [clockTime(b), ...(b.half ? [] : [b.hour * 60 + b.minute + DAY]), clockTime(b) + DAY].sort((x, y) => x - y);
   const end = ends.find(m => m > start);
   return end === undefined || rowProblem({ kind: 'stretch', start, end }, boundary) ? undefined : [start, end];
 }
@@ -155,6 +162,22 @@ export function readSentence(text: string, today: LocalDate, boundary: ClockMinu
   }
   const dated = taken.size > 0;
 
+  /** The words around a day that make it another one ("Thursday next week", "a week from Friday", "until Friday"), as a piece of the line. */
+  const movedBy = (i: number): readonly [from: number, to: number] | undefined => {
+    const wider = (from: number): number => { let k = from; while (BETWEEN.test(word(k - 1))) k -= 1; return k; };
+    const weeks = (step: 1 | -1): number | undefined => {
+      let k = i + step;
+      while (BETWEEN.test(word(k))) k += step;
+      return WEEKS.test(word(k)) && word(k - 1) !== 'this' ? k : undefined;
+    };
+    if (word(i + 1) === 'after' && word(i + 2) === 'next') return [i, i + 2];
+    const lead = word(i - 1) === 'on' ? i - 2 : i - 1;
+    if (LENGTHS.test(word(lead - 1)) && (BOUNDS.has(word(lead)) || word(lead) === 'from')) return [wider(lead - 1), i];
+    if (BOUNDS.has(word(lead))) return [lead, i];
+    const after = weeks(1), before = weeks(-1);
+    return after !== undefined ? [i, after] : before !== undefined ? [wider(before), i] : undefined;
+  };
+
   // Days.
   const days: Day[] = [];
   for (let i = 0; i <= last; i += 1) {
@@ -162,6 +185,11 @@ export function readSentence(text: string, today: LocalDate, boundary: ClockMinu
     const near = w === 'today' ? 0 : w === 'tomorrow' ? 1 : undefined;
     if (near === undefined && full === -1 && !short) continue;
     if (near === undefined && dated) continue;
+    const moved = movedBy(i);
+    if (moved) {
+      unsure.push(`“${typed(tokens, ...moved)}” is not read; pick the day`);
+      continue;
+    }
     const before = word(i - 1);
     if (near === undefined && ['next', 'last', 'every', 'each'].includes(before)) {
       const piece = typed(tokens, i - 1, i);
@@ -195,19 +223,31 @@ export function readSentence(text: string, today: LocalDate, boundary: ClockMinu
     return days.some(d => !lost.has(d) && beside(t, d) && (d.short ? d.to + 1 === t.from && t.to === last : goesOn));
   };
 
+  /** Where the words begin that only bound a time ("until 18:00", "before Thursday 18:00"); undefined when it is the time meant. */
+  const boundOf = (t: Found): number | undefined => {
+    let k = t.from - 1;
+    if (isWeekday(k) || word(k) === 'today' || word(k) === 'tomorrow') {
+      k -= word(k - 1) === 'on' ? 2 : 1;
+      if (LENGTHS.test(word(k - 1))) return undefined;                       // "the day after tomorrow at 4pm": a day, and then its time
+    }
+    return !t.end && BOUNDS.has(word(k)) ? k : undefined;
+  };
+
   let time: Found | undefined, kind: RowKind | undefined, start: DayMinute | undefined, end: DayMinute | undefined;
   for (const t of times) {
     if (!stands(t)) {
       if (t.to === last && !t.end) unsure.push(`“${t.said}” may be a time; write “at ${t.said}” if it is`);
       continue;
     }
+    const bound = boundOf(t);
+    if (bound !== undefined) { unsure.push(`“${typed(tokens, bound, t.to)}” is not read as a start; set the time`); continue; }
     if (time) { unsure.push(`“${t.said}” is a second time; it stays in the title`); continue; }
     if (t.end) {
       const range = rangeOf(t.start, t.end, boundary);
       if (!range) { unsure.push(`“${t.said}” does not fit in one day; it stays in the title`); continue; }
       [start, end] = range;
       kind = 'stretch';
-      if (loose(t.start) || loose(t.end)) unsure.push(`“${t.said}” is read as ${timeWords(start)}–${timeWords(end)}`);
+      if (loose(t.start) || loose(t.end) || carried(t.start, t.end)) unsure.push(`“${t.said}” is read as ${timeWords(start)}–${timeWords(end)}`);
     } else {
       end = toDayMinute(clockTime(t.start), 'evening', boundary);
       kind = t.by ? 'by' : 'moment';

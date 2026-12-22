@@ -134,6 +134,8 @@ const TEXT_LENGTH = ['diary.text_words_count', 'diary.old_text_words_count'];
 const EVENT = ['calendar.day', 'calendar.kind', 'calendar.start', 'calendar.end'];
 const DONE = ['calendar.origin', 'calendar.state', 'calendar.did_start', 'calendar.did_end'];
 const GOOGLE = ['calendar.google_events', 'calendar.google_minutes'];
+/** Whether an event was done: its own tick, or the answer of the commitment it is tied to. */
+const TICK = [...DONE, 'commitments.answer'];
 const PLAN = ['commitments.periods', 'commitments.schedule', 'commitments.target', 'commitments.tiers'];
 const REST = ['day.rest_day', 'commitments.planned'];
 
@@ -153,10 +155,10 @@ export const INSIGHTS: readonly Chart[] = [
   chart('C3', 'commitments', 'one', 'days', 14, 'yearGrid', ['commitments.answer', ...REST]),
   chart('C4', 'commitments', 'one', 'days', 7, 'commitmentMonth', ['commitments.answer', ...REST]),
   chart('C5', 'commitments', 'one', 'bars', 28, 'byWeekday', ['commitments.answer', 'commitments.schedule']),
-  chart('C6', 'commitments', 'one', 'bars', 28, 'whenTicked', ['commitments.logged_at', 'calendar.logged_at', 'day.home_zone']),
+  chart('C6', 'commitments', 'one', 'bars', 28, 'whenTicked', ['commitments.logged_at', 'commitments.answer', 'calendar.logged_at', 'day.home_zone']),
   chart('C7', 'day', 'one', 'line', 0, 'wakeLights', ['commitments.answer', 'day.lights_out']),
-  chart('C9', 'calendar', 'one', 'bars', 14, 'doneAgainstPlan', [...EVENT, ...DONE]),
-  chart('C10', 'calendar', 'one', 'list', 7, 'byTitle', [...EVENT, ...DONE, 'calendar.private', 'calendar.title']),
+  chart('C9', 'calendar', 'one', 'bars', 14, 'doneAgainstPlan', [...EVENT, ...TICK]),
+  chart('C10', 'calendar', 'one', 'list', 7, 'byTitle', [...EVENT, ...TICK, 'calendar.private', 'calendar.title']),
   chart('C13', 'commitments', 'together', 'pair', 60, 'together', ['commitments.answer', 'commitments.mood']),
   chart('C15', 'commitments', 'one', 'days', 35, 'months', ['commitments.answer', 'commitments.tiers']),
 

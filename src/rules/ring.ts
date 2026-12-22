@@ -98,9 +98,9 @@ export function ringSchedule(
     const start = wall(row.date, row.start);
     const rings = row.alarm && s.ringsAlarms;
     if (rings) add(alarms, start, row);
-    if (row.kind === 'by') { say(start, partOf(row, false)); continue; }
+    // where the alarm rings, it stands for the notice at the same minute
+    if (row.kind === 'by') { if (!rings) say(start, partOf(row, false)); continue; }
     for (const before of new Set([row.remind, row.headsUp])) {
-      // where the alarm rings, it stands for the notice at the same minute
       if (before !== undefined && !(rings && before === 0)) say(start - before, partOf(row, before > 0));
     }
   }
@@ -109,11 +109,15 @@ export function ringSchedule(
     for (const text of n.texts) if (text.trim() !== '') add(notices, wall(n.date, n.at), { text, bare: true });
   }
   if (speaks && s.nextLine) {
+    let up = false;                                      // whether a line is showing when a row begins
     for (const row of all) {
-      const at = wall(row.date, row.start);
-      if (at <= present || isQuiet(clockOf(at), cue)) continue;
-      const after = all.find(r => r.date === row.date && r.start > row.start);
-      nexts.set(at, nextWords(after && { at: after.start, title: isBare(after) ? undefined : after.title }));
+      const at = wall(row.date, row.start), quiet = isQuiet(clockOf(at), cue);
+      if (quiet && !up) continue;
+      // at night the line is only taken away, which makes no sound: it never names what has gone by
+      const after = quiet ? undefined : all.find(r => r.date === row.date && r.start > row.start);
+      const text = nextWords(after && { at: after.start, title: isBare(after) ? undefined : after.title });
+      up = text !== '';
+      if (at > present) nexts.set(at, text);
     }
   }
 
