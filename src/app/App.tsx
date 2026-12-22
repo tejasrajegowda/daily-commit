@@ -108,9 +108,11 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   const [cut, setCut] = useState<HandOffNoteKind | undefined>(undefined);
   const offered = useRef<readonly DeviceMode[]>([]);
   const passphraseHere = useRef(true);
+  const unanswered = useRef(false);
   if (state.kind === 'Locked' && state.offered !== undefined) {
     offered.current = state.offered;
     passphraseHere.current = state.passphrase !== false;
+    unanswered.current = state.unanswered === true;
   }
 
   useEffect(() => {
@@ -132,6 +134,8 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   useEffect(() => machine.listen(next => {
     store.changed();
     if (next.kind !== 'Open') held.clear();             // held words never outlast the visit they were typed in
+    // the device didn't answer: once it does, what is being typed in the passphrase's field stays, with a way back beside it
+    if (next.kind === 'Locked' && next.unanswered && next.passphrase !== false) setPassphraseOnly(true);
     if (next.kind === 'Open') {
       lock.clear();
       setPassphraseOnly(false);
@@ -235,7 +239,7 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
   else if (flow?.kind === 'restore') body = <Restore replacing={hasVault} unopened={flow.unopened} preset={flow.preset} onClose={closeRestore} />;
   else if (hasVault === false) body = <FirstRun found={found} onRestore={preset => setFlow({ kind: 'restore', preset })} onDone={() => setHasVault(true)} onJoined={() => void showNewRecord(newRecord)} />;
   else if (screen === 'blank') body = null;
-  else if (screen === 'lock') body = <LockScreen offered={offered.current} passphrase={passphraseHere.current} busy={state.kind === 'Unlocking'} passphraseOnly={passphraseOnly} setPassphraseOnly={setPassphraseOnly} byCode={byCode} setByCode={setByCode} onRestore={() => setFlow({ kind: 'restore', unopened: true })} />;
+  else if (screen === 'lock') body = <LockScreen offered={offered.current} passphrase={passphraseHere.current} unanswered={unanswered.current} onAskAgain={machine.askAgain} busy={state.kind === 'Unlocking'} passphraseOnly={passphraseOnly} setPassphraseOnly={setPassphraseOnly} byCode={byCode} setByCode={setByCode} onRestore={() => setFlow({ kind: 'restore', unopened: true })} />;
   else if (!settingsHere) body = <FirstPull />;
   else {
     body = recordScreen(nav);

@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
-import { resultWords, useApp, useHeld, useModel, useNav, useSaveAtLeave } from '../app/context.ts';
+import { resultWords, useApp, useHeld, useModel, useNav, useSaveAtLeave, useSay } from '../app/context.ts';
 import { setSetting } from '../record/ops/settings.ts';
 import { I } from '../ui/icons.tsx';
-import { SUPPORT_WORDS as W } from './settingsWords.ts';
+import { SUPPORT_WORDS } from './settingsWords.ts';
 
 // Support: always in the same place, never highlighted, never triggered by anything logged. The
 // helplines, someone you trust and a note for a bad night, both kept under the words key and shown
@@ -13,6 +13,7 @@ const HELD = 'support:badNightNote';
 
 export function Support() {
   const { store } = useApp();
+  const W = useSay()(SUPPORT_WORDS);
   const held = useHeld();
   const model = useModel();
   const { go } = useNav();

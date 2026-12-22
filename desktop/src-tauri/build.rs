@@ -3,6 +3,7 @@
 const COMMANDS: &[&str] = &[
     "vault_status", "vault_enrol", "vault_unwrap", "vault_verify_code", "vault_remove", "drive_status", "drive_unlock", "drive_lock", "drive_authorize",
     "drive_sign_in", "drive_list", "drive_generate_ids", "drive_create", "drive_update", "drive_read", "drive_remove", "drive_forget", "lock_ready", "lock_done",
+    "files_write", "files_read", "files_rename", "files_list", "files_remove", "clipboard_copy",
 ];
 
 fn main() {

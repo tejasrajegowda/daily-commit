@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CLIPBOARD_COMMANDS } from '../../src/device/desktop/clipboard.ts';
 import { DRIVE_COMMANDS, desktopDrive } from '../../src/device/desktop/drive.ts';
+import { FILE_COMMANDS } from '../../src/device/desktop/files.ts';
 import { LOCK_COMMANDS } from '../../src/device/desktop/lock.ts';
 import { VAULT_COMMANDS } from '../../src/device/desktop/vault.ts';
 import { DriveFailed, type RefreshTokenKeeper } from '../../src/device/drive.ts';
@@ -181,7 +183,7 @@ test('the commands the page calls are the ones the shell declares, handles and a
     'drive_status', 'drive_unlock', 'drive_lock', 'drive_authorize', 'drive_sign_in', 'drive_list', 'drive_generate_ids',
     'drive_create', 'drive_update', 'drive_read', 'drive_remove', 'drive_forget',
   ]);
-  const all = [...VAULT_COMMANDS, ...DRIVE_COMMANDS, ...LOCK_COMMANDS];
+  const all = [...VAULT_COMMANDS, ...DRIVE_COMMANDS, ...LOCK_COMMANDS, ...FILE_COMMANDS, ...CLIPBOARD_COMMANDS];
   const declared = [...(/const COMMANDS: &\[&str\] = &\[([^\]]*)\]/.exec(read('desktop/src-tauri/build.rs'))?.[1] ?? '').matchAll(/"([^"]+)"/g)].map(m => m[1]);
   assert.deepEqual(declared, all);
   const handled = (/generate_handler!\[([^\]]*)\]/.exec(read('desktop/src-tauri/src/main.rs'))?.[1] ?? '').split(',').map(s => s.trim()).filter(Boolean);

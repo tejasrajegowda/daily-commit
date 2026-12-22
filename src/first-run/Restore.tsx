@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { pickBackup, readBackupFile, restoreWith, useApp, useBackLayer, type FileRead, type RestoreMessage, type Secret, type StopMessage } from '../app/context.ts';
+import { pickBackup, readBackupFile, restoreWith, useApp, useBackLayer, useSay, type FileRead, type RestoreMessage, type Secret, type StopMessage } from '../app/context.ts';
 import { I } from '../ui/icons.tsx';
 import type { FoundCopy } from './FirstRun.tsx';
 import { madeAtWords, RESTORE_WORDS, STOP_WORDS } from './restoreWords.ts';
@@ -39,6 +39,7 @@ function Back({ label, onClick, disabled = false }: { readonly label: string; on
 
 export function Restore(props: RestoreProps) {
   const deps = useApp();
+  const say = useSay();
   const [file, setFile] = useState<FoundCopy | undefined>(props.preset);
   const [method, setMethod] = useState<Secret['method']>('passphrase');
   const [message, setMessage] = useState<RestoreMessage | undefined>(undefined);
@@ -130,7 +131,7 @@ export function Restore(props: RestoreProps) {
         <h1 className="t-l" style={{ marginTop: 6 }}>Restored</h1>
         <p className="body" style={{ margin: '12px 0 0' }}>Your record is back as it was on {made}. Open it with your passphrase.</p>
         {deps.device.deviceModes
-          ? <p className="meta" style={{ margin: '12px 0 26px' }}>After that, Settings → Privacy sets up your phone's lock or your own code again.{props.replacing ? ' They were switched off, because they belonged to the record that was here before.' : ''}</p>
+          ? <p className="meta" style={{ margin: '12px 0 26px' }}>{say("After that, Settings → Privacy sets up your phone's lock or your own code again.")}{props.replacing ? say(' They were switched off, because they belonged to the record that was here before.') : ''}</p>
           : <div style={{ height: 26 }} />}
         <button type="button" className="btn btn--primary wide" data-a="open" onClick={() => close('restored')}>Open</button>
       </div>
@@ -138,7 +139,7 @@ export function Restore(props: RestoreProps) {
   }
 
   if (step === 'stopped') {
-    const words = STOP_WORDS[stopped];
+    const words = say(STOP_WORDS[stopped]);
     return (
       <div className="center-col first" data-a="restore-stopped">
         <div className="fr-mark">{I.brand()}</div>
@@ -154,10 +155,10 @@ export function Restore(props: RestoreProps) {
       <div className="center-col first">
         {/* nothing stops a replace once it runs, so leaving is closed until it ends, like "Leave it" */}
         <Back label={backLabel} disabled={busy} onClick={() => close('back')} />
-        <h1 className="t-l" style={{ marginTop: 14 }}>Replace everything on this phone?</h1>
-        <p className="body" style={{ margin: '12px 0 0' }}>{unopened ? "The record on this phone can't be opened." : 'This phone already holds a record.'} Restoring replaces all of it with the backup made on {made}. There is no merging.</p>
+        <h1 className="t-l" style={{ marginTop: 14 }}>{say('Replace everything on this phone?')}</h1>
+        <p className="body" style={{ margin: '12px 0 0' }}>{say(unopened ? "The record on this phone can't be opened." : 'This phone already holds a record.')} Restoring replaces all of it with the backup made on {made}. There is no merging.</p>
         {other && <div style={{ marginTop: 14 }}><Note {...RESTORE_WORDS.other} /></div>}
-        <p className="meta" style={{ margin: '16px 0 22px' }}>A copy of what's here now is kept on this phone for 7 days, in case.</p>
+        <p className="meta" style={{ margin: '16px 0 22px' }}>{say("A copy of what's here now is kept on this phone for 7 days, in case.")}</p>
         <div className="two">
           <button type="button" className="btn btn--secondary" data-a="leave" disabled={busy} onClick={() => close('back')}>Leave it</button>
           <button type="button" className="btn btn--secondary" data-a="replace" disabled={busy}
@@ -183,7 +184,7 @@ export function Restore(props: RestoreProps) {
           aria-label={method === 'passphrase' ? 'Passphrase' : 'Recovery code'} style={{ marginTop: 18 }}
           autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false} disabled={busy} />
       </form>
-      {message && <div style={{ margin: '14px 0 0' }}><Note {...RESTORE_WORDS[message]} /></div>}
+      {message && <div style={{ margin: '14px 0 0' }}><Note {...say(RESTORE_WORDS[message])} /></div>}
       <button type="button" className="btn btn--primary wide" data-a="restore-go" style={{ marginTop: 18 }} disabled={busy}
         onClick={file ? onRestore : () => { void choose(); }}>{busy ? 'Checking…' : 'Restore'}</button>
       <button type="button" className="btn btn--text wide" data-a="method" style={{ marginTop: 6 }}

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { finishFirstRun, firstSettings, HAND_OFF_WORDS, LEAVE_IT, meter, MIN_PASSPHRASE_CHARS, prepareVault, useApp, useHandOff, type Bars, type Prepared } from '../app/context.ts';
+import { finishFirstRun, firstSettings, HAND_OFF_WORDS, LEAVE_IT, meter, MIN_PASSPHRASE_CHARS, prepareVault, useApp, useHandOff, useSay, type Bars, type Prepared } from '../app/context.ts';
 import { HandOffNote } from '../ui/HandOffNote.tsx';
 import { I } from '../ui/icons.tsx';
 import { codeGroups } from '../ui/codeGroups.ts';
@@ -60,13 +60,14 @@ export function FirstRun(props: FirstRunProps) {
   const [mismatch, setMismatch] = useState(false);
   const [refused, setRefused] = useState<string | undefined>(undefined);
   const field = useRef<HTMLInputElement>(null);
+  const say = useSay();
   useEffect(() => {
     let live = true;
     void deps.device.info?.().then(i => { if (live) setScreenLock(i.screenLock); }, () => {});
     return () => { live = false; };
   }, [deps]);
   const restoreNote = cut.kind === 'restore-first'
-    ? <HandOffNote kind="restore-first" {...HAND_OFF_WORDS['restore-first']} leave={LEAVE_IT} onLeave={cut.dismiss} onAgain={() => { cut.dismiss(); props.onRestore(); }} />
+    ? <HandOffNote kind="restore-first" {...say(HAND_OFF_WORDS['restore-first'])} leave={LEAVE_IT} onLeave={cut.dismiss} onAgain={() => { cut.dismiss(); props.onRestore(); }} />
     : null;
 
   if (step === 0 && props.found) {
@@ -74,8 +75,8 @@ export function FirstRun(props: FirstRunProps) {
       <div className="center-col first">
         {restoreNote}
         <div className="fr-mark">{I.brand()}</div>
-        <h1 className="t-l" style={{ marginTop: 6 }}>Your record came back with this phone</h1>
-        <p className="body" style={{ margin: '12px 0 0' }}>Android restored a locked copy made on {madeAtWords(props.found.madeAt, tz())}. Your passphrase or your recovery code opens it.</p>
+        <h1 className="t-l" style={{ marginTop: 6 }}>{say('Your record came back with this phone')}</h1>
+        <p className="body" style={{ margin: '12px 0 0' }}>{say('Android restored a locked copy made on')} {madeAtWords(props.found.madeAt, tz())}. Your passphrase or your recovery code opens it.</p>
         <div style={{ marginTop: 28 }}>
           <button type="button" className="btn btn--primary wide" data-a="restore" onClick={() => props.onRestore(props.found)}>Restore it</button>
           <button type="button" className="btn btn--secondary wide" data-a="fstep" style={{ marginTop: 10 }} onClick={() => setStep(1)}>Start new instead</button>
@@ -142,7 +143,7 @@ export function FirstRun(props: FirstRunProps) {
         <p className="meta" style={{ margin: '8px 4px 22px' }} data-a="meter">
           <b style={{ color: 'var(--ink-1)', fontWeight: 500 }}>{strength.label}</b>{tooShort ? ' · it needs to be longer before it can lock anything' : ''}
         </p>
-        <p className="meta" style={{ margin: '0 0 22px' }}>It is never stored anywhere — not on this phone, not online. If it's ever forgotten, the recovery code on the next screen is the only way back.</p>
+        <p className="meta" style={{ margin: '0 0 22px' }}>{say("It is never stored anywhere — not on this phone, not online. If it's ever forgotten, the recovery code on the next screen is the only way back.")}</p>
         {next(busy ? 'Making your lock…' : 'Continue', () => void onContinue())}
       </div>
     );
@@ -153,7 +154,7 @@ export function FirstRun(props: FirstRunProps) {
       <div className="center-col first">
         <Steps step={3} />
         <h1 className="t-l" style={{ marginTop: 10 }}>Your recovery code</h1>
-        <p className="body" style={{ margin: '12px 0 0' }}>If you ever forget your passphrase, this is the only way back into the diary. Write it on paper and keep it away from this phone and your laptop.</p>
+        <p className="body" style={{ margin: '12px 0 0' }}>{say('If you ever forget your passphrase, this is the only way back into the diary. Write it on paper and keep it away from this phone and your laptop.')}</p>
         <div className="code well" data-a="code">{codeGroups(prepared.code).map((g, i) => <span key={i}>{g}</span>)}</div>
         <p className="meta" style={{ margin: '0 0 22px' }}>No I, L or O anywhere — so nothing can be misread when it's handwritten. If this code and the passphrase are both lost, the diary cannot be opened by anyone, including you.</p>
         {next("I've written it down", () => setStep(4), 'Next, you type it back. There is no skip.')}
@@ -169,7 +170,7 @@ export function FirstRun(props: FirstRunProps) {
       const result = await finishFirstRun(deps, prepared, typed, firstSettings(deps.core.now(), tz()));
       if (result.kind === 'Saved') props.onDone();
       else if (result.kind === 'CodeMismatch') setMismatch(true);
-      else setRefused(result.kind === 'QuotaFull' ? 'The phone is out of space, so nothing was written. Free some space and finish again.' : "That couldn't be written. Nothing was kept; finish again.");
+      else setRefused(result.kind === 'QuotaFull' ? 'This device is out of space, so nothing was written. Free some space and finish again.' : "That couldn't be written. Nothing was kept; finish again.");
     } finally {
       setBusy(false);
     }
@@ -183,7 +184,7 @@ export function FirstRun(props: FirstRunProps) {
       {mismatch && <div style={{ margin: '0 0 18px' }}><Note title="That doesn't match" text="Check each group against the paper, then finish again." /></div>}
       {refused && <div style={{ margin: '0 0 18px' }}><Note title="Not saved" text={refused} /></div>}
       <p className="meta" style={{ margin: '0 0 12px' }}>There's no skip. Once it matches, the app opens and this never appears again.</p>
-      {deps.device.deviceModes && <p className="meta" style={{ margin: '0 0 22px' }}>Day to day, Daily Commit opens with your phone's own lock. You can give it a separate code of its own any time, in Settings → Privacy.{screenLock !== false ? ` ${FIRST_TWICE}` : ''}</p>}
+      {deps.device.deviceModes && <p className="meta" style={{ margin: '0 0 22px' }}>{say("Day to day, Daily Commit opens with your phone's own lock. You can give it a separate code of its own any time, in Settings → Privacy.")}{screenLock !== false ? ` ${say(FIRST_TWICE)}` : ''}</p>}
       <button type="button" className="btn btn--primary wide" data-a="finish" disabled={busy} onClick={() => void onFinish()}>{busy ? 'Opening…' : 'Finish'}</button>
     </div>
   );

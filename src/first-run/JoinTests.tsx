@@ -1,6 +1,6 @@
 import { CheckTag } from '../ui/CheckTag.tsx';
 import { useEffect, useRef, useState } from 'react';
-import { useApp, type JoinHow, type JoinKept, type JoinSession } from '../app/context.ts';
+import { useApp, useSay, type JoinHow, type JoinKept, type JoinSession } from '../app/context.ts';
 
 // "Join (tests)" on the first day (Ruling P10; plan Task 6.2): a new device joins a synced vault before the real
 // screens exist. Compiled only into the tests app (FirstRun loads it only when Vite's __DC_TESTS__ is true; it carries
@@ -36,6 +36,7 @@ const keptMark = (r: JoinKept | { readonly kind: string }): string => {
 
 export function JoinTests({ onDone }: { readonly onDone: () => void }) {
   const { join } = useApp();
+  const say = useSay();
   const [mode, setMode] = useState<'own-code' | 'phone-lock'>('own-code');
   const [session, setSession] = useState<JoinSession | undefined>(undefined);
   const [, redraw] = useState(0);
@@ -137,7 +138,7 @@ export function JoinTests({ onDone }: { readonly onDone: () => void }) {
       <p className="eb">Join a synced vault (tests)</p>
       <div style={{ marginTop: 8 }}>
         <label className="sub"><input type="radio" name="join-mode" data-a="join-mode-code" checked={mode === 'own-code'} onChange={() => setMode('own-code')} /> Open this device with its own code</label>
-        <label className="sub" style={{ display: 'block' }}><input type="radio" name="join-mode" data-a="join-mode-lock" checked={mode === 'phone-lock'} onChange={() => setMode('phone-lock')} /> Open it with the phone's lock</label>
+        <label className="sub" style={{ display: 'block' }}><input type="radio" name="join-mode" data-a="join-mode-lock" checked={mode === 'phone-lock'} onChange={() => setMode('phone-lock')} /> {say("Open it with the phone's lock")}</label>
         {mode === 'own-code' && (
           <label className="sub" style={{ display: 'block', marginTop: 6 }}>
             <span style={{ display: 'block' }}>This device's own code</span>

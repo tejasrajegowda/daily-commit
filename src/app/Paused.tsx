@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { HandOffNote } from '../ui/HandOffNote.tsx';
-import { againTo, HAND_OFF_WORDS, LEAVE_IT, useHandOff, useModel, useNav } from './context.ts';
+import { againTo, HAND_OFF_WORDS, LEAVE_IT, useHandOff, useModel, useNav, useSay } from './context.ts';
 import { PAUSED_WORDS } from './pausedWords.ts';
 
 // While tracking is paused, Today, Look back and the reviews show one quiet panel in place of the
@@ -10,7 +10,8 @@ export function PausedGate({ title, children }: { readonly title: string; readon
   const model = useModel();
   const { go } = useNav();
   const cut = useHandOff();
-  const note = cut.kind ? <HandOffNote kind={cut.kind} {...HAND_OFF_WORDS[cut.kind]} leave={LEAVE_IT} onLeave={cut.dismiss} onAgain={() => { const to = againTo(cut.kind!); cut.dismiss(); go(to.screen, to.variant); }} /> : null;
+  const say = useSay();
+  const note = cut.kind ? <HandOffNote kind={cut.kind} {...say(HAND_OFF_WORDS[cut.kind])} leave={LEAVE_IT} onLeave={cut.dismiss} onAgain={() => { const to = againTo(cut.kind!); cut.dismiss(); go(to.screen, to.variant); }} /> : null;
   if (model?.settings.paused !== true) return <>{children}</>;
   return (
     <div className="scr">

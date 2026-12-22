@@ -1,11 +1,11 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
-import { displayOf, exportCopy, fingerprintOff, keptOf, lastCopyAt, modesNow, readNotifAsked, resultWords, saveDisplay, spaceUsed, useApp, useModel, useNav, type DeviceInfo, type DeviceMode, type Display, type ExportOutcome } from '../app/context.ts';
+import { displayOf, exportCopy, fingerprintOff, keptOf, lastCopyAt, modesNow, readNotifAsked, resultWords, saveDisplay, spaceUsed, useApp, useModel, useNav, useSay, type DeviceInfo, type DeviceMode, type Display, type ExportOutcome } from '../app/context.ts';
 import { setSetting } from '../record/ops/settings.ts';
 import { applyDisplay } from '../ui/display.ts';
 import { I } from '../ui/icons.tsx';
 import { useWide } from '../ui/useWide.ts';
 import { changesFrom } from './whatChanged.ts';
-import { CATEGORIES, checkinLines, dayLines, isSamsung, notVerifiedPath, notVerifiedWords, REMINDER_WORDS, SETTINGS_WORDS as W, sizeWords, whenWords, type Category, type Line } from './settingsWords.ts';
+import { CATEGORIES, checkinLines, dayLines, isSamsung, notVerifiedPath, notVerifiedWords, REMINDER_WORDS, SETTINGS_WORDS, sizeWords, whenWords, type Category, type Line } from './settingsWords.ts';
 
 // Settings: every group stacked on a phone, a category list beside one panel on a laptop. Support
 // is a screen of its own, reached from here, always in the same place.
@@ -39,6 +39,9 @@ function SaveNote({ title, text }: { readonly title: string; readonly text: stri
 export function Settings() {
   const deps = useApp();
   const { core, store } = deps;
+  const say = useSay();
+  const W = say(SETTINGS_WORDS);
+  const onPc = deps.device.onWindows === true;
   const model = useModel();
   const { nav, go } = useNav();
   const wide = useWide();
@@ -120,7 +123,7 @@ export function Settings() {
     }
   };
 
-  const changes = changesFrom(deps.appVersion);
+  const changes = say(changesFrom(deps.appVersion));
   const panels: Record<Category, () => ReactNode> = {
     day: () => {
       const checkins = checkinLines(model.cues.values());
@@ -159,7 +162,7 @@ export function Settings() {
       const finger = modes?.includes('fingerprint') ?? false;
       const noLock = info?.screenLock === false;
       // said once the copies there are now are known, since what still opens it comes from them
-      const unconfirmed = notVerified && modes ? notVerifiedWords(notVerified, modes) : undefined;
+      const unconfirmed = notVerified && modes ? say(notVerifiedWords(notVerified, modes)) : undefined;
       const choice = (k: 'phone' | 'own', on: boolean, line: Line) => (
         <button type="button" className={`li opt-li${on ? ' on' : ''}`} data-a="unlockmode" data-x={k} aria-pressed={on} onClick={on ? undefined : () => go('secret', k === 'own' ? 'owncode' : 'phone')}>
           <span><span className="nm">{line.nm}</span><span className="sub">{line.sub}</span></span><span className="radio" aria-hidden="true" /></button>
@@ -174,7 +177,7 @@ export function Settings() {
                   <div className="li opt-li off" aria-disabled="true" data-a="unlockmode" data-x="phone">
                     <span><span className="nm">{W.noLock.phoneLock.nm}</span><span className="sub">{W.noLock.phoneLock.sub}</span></span><span className="radio" aria-hidden="true" /></div>
                 ) : choice('phone', phone, W.phoneLock)}
-                {choice('own', own, W.ownCode)}
+                {!onPc && choice('own', own, W.ownCode)}
                 {own && noLock && (
                   <div className="li off" aria-disabled="true">
                     <span><span className="nm">{W.noLock.finger.nm}</span><span className="sub">{W.noLock.finger.sub}</span></span>
@@ -189,7 +192,7 @@ export function Settings() {
           )}
           <Note>{noLock && !own ? W.noLock.note : deps.device.deviceModes ? W.passAlways : W.passOnly}</Note>
           <div className="list" style={{ marginTop: 22 }}>
-            <Row line={deps.device.onWindows ? W.locksPc : W.locks} />
+            <Row line={onPc ? W.locksPc : W.locks} />
             <Row line={W.changePass} a="changepass" end={<Chev />} onClick={() => go('secret', 'pass')} />
             <Row line={W.checkCode} a="checkcode" end={<Chev />} onClick={() => go('secret', 'check')} />
             <Row line={W.newCode} a="newcode" end={<Chev />} onClick={() => go('secret', 'newcode')} />
@@ -201,7 +204,7 @@ export function Settings() {
       <>
         <div className="list">
           <Row line={W.auto(copyAt === undefined ? undefined : whenWords(copyAt, core.now(), tz))} />
-          <Row line={W.android} />
+          {!onPc && <Row line={W.android} />}
           <Row line={W.export} a="export" end={<Chev />} onClick={busy ? undefined : () => void exportNow()} />
           <Row line={W.restore} a="restore" end={<Chev />} onClick={() => go('restore')} />
           <Row line={W.space(space === undefined ? undefined : sizeWords(space), kept)} />
@@ -227,7 +230,7 @@ export function Settings() {
           </>
         )}
         <p className="eb" style={{ margin: '22px 4px 10px' }}>What the lock can't do</p>
-        <div className="list">{[...W.cant, ...(deps.device.onWindows ? [W.engineCheck] : [])].map(l => <Row key={l.nm} line={l} />)}</div>
+        <div className="list">{[...W.cant, ...(onPc ? [W.engineCheck] : [])].map(l => <Row key={l.nm} line={l} />)}</div>
         <Note>{W.aboutNote}</Note>
       </>
     ),

@@ -288,8 +288,8 @@ async function start(): Promise<void> {
     const early = document.getElementById('root');
     if (!early) throw new Error('harness: #root is missing');
     createRoot(early).render(<>{state.screen === 'old'
-      ? <TooOld version={APP_VERSION} />
-      : <StartFailed version={APP_VERSION} step="storage" error="Error" />}<span data-harness-ready="" hidden /></>);
+      ? <TooOld onWindows={false} version={APP_VERSION} />
+      : <StartFailed onWindows={false} version={APP_VERSION} step="storage" error="Error" />}<span data-harness-ready="" hidden /></>);
     return;
   }
   await deleteDb(DB_NAME);

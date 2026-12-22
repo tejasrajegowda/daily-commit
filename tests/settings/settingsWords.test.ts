@@ -153,8 +153,12 @@ test('the PC app says when it locks and what Windows checks at start, and the ph
   assert.ok(readFileSync(join(import.meta.dirname, '..', '..', 'README.md'), 'utf8').replace(/\s+/g, ' ').includes(sentence));
   assert.ok(!SETTINGS_WORDS.cant.some(l => l.sub.includes('Windows')));
   const screen = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'settings', 'Settings.tsx'), 'utf8');
-  assert.ok(screen.includes('deps.device.onWindows ? W.locksPc : W.locks'));
-  assert.ok(screen.includes('deps.device.onWindows ? [W.engineCheck] : []'));
+  assert.ok(screen.includes('const onPc = deps.device.onWindows === true;'));
+  assert.ok(screen.includes('onPc ? W.locksPc : W.locks'));
+  assert.ok(screen.includes('onPc ? [W.engineCheck] : []'));
+  // the PC makes no copy for a code of one's own, and no backup of Android's carries its record
+  assert.ok(screen.includes("{!onPc && choice('own', own, W.ownCode)}"));
+  assert.ok(screen.includes('{!onPc && <Row line={W.android} />}'));
   // the lock's own rules (lockwatch.rs): five minutes, and never merely another window in front
   assert.ok(SETTINGS_WORDS.locksPc.sub.includes('five minutes') && SETTINGS_WORDS.locksPc.sub.includes("Switching to another window doesn't count"));
 });

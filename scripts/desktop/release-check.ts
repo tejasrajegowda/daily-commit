@@ -31,6 +31,8 @@ export const ALLOWED_PERMISSIONS: readonly string[] = [
   'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget',
   // the page's word that it listens, and its answer that it has locked (Task 7.4)
   'allow-lock-ready', 'allow-lock-done',
+  // the record's private files, in one folder of the app's own, and the clipboard (R7)
+  'allow-files-write', 'allow-files-read', 'allow-files-rename', 'allow-files-list', 'allow-files-remove', 'allow-clipboard-copy',
 ];
 /** The one crate that may reach the network (design §7.4). */
 export const NETWORK_CRATE = 'drive_sync';
@@ -207,6 +209,10 @@ export function sourceProblems(src: ShellSource): string[] {
   if (!/\.general_autofill_enabled\(false\)/.test(src.main)) problems.push('main.rs: the web engine may keep what is typed (general_autofill_enabled)');
   if (!/builder\.build\(\)\?;\s*watch_lock\(&window,/.test(src.main) || !/lockwatch::listen\(/.test(src.main) || !/lockwatch::run\(/.test(src.main)) problems.push('main.rs: the lock\'s watch does not start with the window (watch_lock)');
   if (!/CloseRequested\s*\{[^}]*\}\s*=\s*event\s*\{\s*api\.prevent_close\(\);[^}]*Event::Closing\)/.test(src.main)) problems.push('main.rs: a closed window does not wait for the page to lock');
+  if (!/end\.do_last\([^;]*clear_any\(/.test(src.main) || !/Act::Exit => \{[^}]*clear_any\(/.test(src.main) || !/copies\.clear\(/.test(src.main)) problems.push('main.rs: a copied line may stay on the clipboard (its time, a close and the end of the session each clear it)');
+  if (!/Act::Forget => \{[^}]*hello::close_prompt\(\);[^}]*forget_waiting\(\)/.test(src.main)) problems.push('main.rs: a lock leaves an open Hello prompt behind (hello::close_prompt)');
+  if (!/fn vault_status\(vault: State<'_, VaultStatus>\)/.test(src.main)) problems.push('main.rs: an open Hello prompt holds up vault_status, which is then taken for no answer');
+  if (!/files::Files::new\(folders\.app\.join\(FILES_FOLDER\)\)/.test(src.main) || !/const FILES_FOLDER: &str = "files";/.test(src.main)) problems.push('main.rs: the record\'s files are not in their own folder of the app\'s data');
   if (!/IDLE_LIMIT_MS: u64 = 5 \* 60 \* 1000;/.test(src.lockwatch)) problems.push('lockwatch.rs: the time without input is not five minutes (P11)');
   for (const call of ['SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(', 'ShutdownBlockReasonCreate(']) {
     if (!src.lockwatch.includes(call)) problems.push(`lockwatch.rs: ${call.slice(0, -1)} is gone`);

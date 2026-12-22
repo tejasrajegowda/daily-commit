@@ -33,8 +33,12 @@ zeroize = "=1.9.2"
 webview2-com = "=0.39.1"
 windows-core = "0.62"
 # When the app locks (Task 7.4): the window's messages, Windows' own lock, sleep and end, and the time since the last
-# input. One app at a time: its file, and the first one's window. COM, for the engine.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# input. One app at a time: its file, and the first one's window. COM, for the engine. The clipboard, with Windows' marks (DataExchange).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_Shutdown", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+# the clipboard's test has a window station, and so a clipboard, of its own
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Security", "Win32_System_StationsAndDesktops"] }
 
 [profile.release]
 codegen-units = 1

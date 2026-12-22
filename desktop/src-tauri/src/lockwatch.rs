@@ -230,17 +230,30 @@ impl Watch {
 }
 
 /// The end of the session, between the window's thread, which holds it, and the watch, which knows when it may go on.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct End {
     /// `Watch::may_end`, as of the last event
     shut: AtomicBool,
     since: OnceLock<Instant>,
+    /// what is still to be done on the window's thread before the app goes with the session
+    last: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl End {
     /// Whether the end may go on: the page has locked, or its time is up. The time is one for all the app's windows.
     pub fn may_go_on(&self) -> bool {
         self.shut.load(Ordering::SeqCst) || self.since.get_or_init(Instant::now).elapsed() >= Duration::from_millis(END_CAP_MS)
+    }
+
+    /// Sets what is done last, whether or not the page has locked in time. Only the first one counts.
+    pub fn do_last(&self, last: impl Fn() + Send + Sync + 'static) {
+        let _ = self.last.set(Box::new(last));
+    }
+
+    fn done_last(&self) {
+        if let Some(last) = self.last.get() {
+            last();
+        }
     }
 }
 
@@ -356,6 +369,7 @@ mod on_windows {
             }
             ShutdownBlockReasonDestroy(hwnd);
         }
+        end.done_last();
     }
 
     /// Hears the window's messages before the window does, passes on what the watch needs, and changes none of them. The
@@ -449,7 +463,7 @@ mod on_windows {
     mod tests {
         use super::*;
         use std::sync::mpsc::channel;
-        use std::sync::atomic::Ordering;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
         use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SendMessageW, WS_OVERLAPPEDWINDOW};
 
@@ -537,6 +551,12 @@ mod on_windows {
             let (hwnd, helper, (tx, rx)) = (a_window(), a_window(), channel());
             let end: Arc<End> = Arc::default();
             let _registered = listen(hwnd, Some(helper), tx, end.clone()).expect("the hooks");
+            let (this, last) = (std::thread::current().id(), Arc::new(AtomicUsize::new(0)));
+            let count = last.clone();
+            end.do_last(move || {
+                assert_eq!(std::thread::current().id(), this, "on the window's own thread");
+                count.fetch_add(1, Ordering::SeqCst);
+            });
             let page = page.map(|wait| {
                 std::thread::spawn(move || {
                     std::thread::sleep(wait);
@@ -548,6 +568,7 @@ mod on_windows {
             unsafe { SendMessageW(if to_helper { helper } else { hwnd }, WM_ENDSESSION, 1, 0) };
             let took = since.elapsed();
             assert_eq!(rx.try_iter().next(), Some(Event::Ending));
+            assert_eq!(last.load(Ordering::SeqCst), 1, "what is left to do is done before the end goes on, whether the page answered or not");
             if page.is_none() {
                 let again = Instant::now();
                 // SAFETY: as above.

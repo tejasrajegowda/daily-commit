@@ -14,6 +14,7 @@ import type { LeaveSaves } from './leaveSaves.ts';
 import type { LockMachine } from './lockMachine.ts';
 import type { HandOffNoteKind } from './handOffWords.ts';
 import type { LockActions } from './lockNotes.ts';
+import { said } from './pcWords.ts';
 import type { RecordStore } from './store.ts';
 import type { AppSync } from './sync.ts';
 import type { AppJoin } from './syncJoin.ts';
@@ -180,6 +181,12 @@ export function useApp(): AppDeps {
 }
 
 export const useHandOff = () => useContext(HandOffContext);
+
+/** Words as this device says them (pcWords.ts): the phone's, or on the PC the PC's. */
+export function useSay(): <T>(words: T) => T {
+  const { device } = useApp();
+  return words => said(words, device.onWindows);
+}
 
 /** Reports how long a screen took from its first render to its first frame, once (C17). */
 export function useDrawnTiming(label: 'lookback'): void {

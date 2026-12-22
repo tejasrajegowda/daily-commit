@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { resultWords, useApp, useClockMinute, useHeld, useModel, useNav, useSaveAtLeave, useToday } from '../app/context.ts';
+import { resultWords, useApp, useClockMinute, useHeld, useModel, useNav, useSaveAtLeave, useSay, useToday } from '../app/context.ts';
 import type { RecordCore } from '../record/core.ts';
 import type { Result } from '../record/results.ts';
 import { restoreEntry, saveEntry, trashEntry } from '../record/ops/words.ts';
@@ -20,6 +20,7 @@ export function Diary() {
   const { core, store } = useApp();
   const { go } = useNav();
   const held = useHeld();
+  const say = useSay();
   const model = useModel();
   const today = useToday();
   const t = useClockMinute();
@@ -125,7 +126,7 @@ export function Diary() {
           {asking && shown && (
             <div className="panel note" data-a="trash-ask" style={{ marginBottom: 16 }}>
               <p className="eb">{DIARY_WORDS.trashAsk}</p>
-              <p className="body" style={{ margin: '8px 0 14px' }}>{DIARY_WORDS.trashSay}</p>
+              <p className="body" style={{ margin: '8px 0 14px' }}>{say(DIARY_WORDS.trashSay)}</p>
               <div className="two">
                 <button type="button" className="btn btn--secondary" data-a="trash-no" onClick={() => setAsking(false)}>{DIARY_WORDS.trashNo}</button>
                 <button type="button" className="btn btn--delete" data-a="trash-yes" onClick={async () => {

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main",
-  "description": "The main window may call only the app's own commands, each listed here by the task that adds it: the device copies (Task 7.2), the Drive (Task 7.3), the lock's two answers (Task 7.4).",
+  "description": "The main window may call only the app's own commands, each listed here by the task that adds it: the device copies (Task 7.2), the Drive (Task 7.3), the lock's two answers (Task 7.4), the record's private files and the clipboard (R7).",
   "windows": [
     "main"
   ],
@@ -24,6 +24,12 @@
     "allow-drive-remove",
     "allow-drive-forget",
     "allow-lock-ready",
-    "allow-lock-done"
+    "allow-lock-done",
+    "allow-files-write",
+    "allow-files-read",
+    "allow-files-rename",
+    "allow-files-list",
+    "allow-files-remove",
+    "allow-clipboard-copy"
   ]
 }

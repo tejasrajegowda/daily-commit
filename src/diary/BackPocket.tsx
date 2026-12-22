@@ -66,7 +66,7 @@ export function BackPocket() {
   };
   const copy = async (n: NotYetRecord) => {
     const answer = await copyWords({ unlocked: core.session !== undefined, clipboard: device.clipboard, text: n.text, sensitive: n.secret === true });
-    setNote(copyNote(answer, device.clipboard?.clears ?? 'in-front'));
+    setNote(copyNote(answer, device.clipboard?.clears ?? 'in-front', device.onWindows));
   };
   // words that weren't kept open the field again, even when the answer came after the screen did
   const open = adding || kept !== undefined;

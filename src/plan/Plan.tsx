@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { resultWords, shapesOf, useApp, useBackLayer, useModel, useNav, useToday } from '../app/context.ts';
+import { resultWords, shapesOf, useApp, useBackLayer, useModel, useNav, useSay, useToday } from '../app/context.ts';
 import type { HabitRecord } from '../record/model.ts';
 import { deleteCue, saveCue } from '../record/ops/cues.ts';
 import { createHabit, editHabit, retireHabit, returnHabit, swapFocus } from '../record/ops/habits.ts';
@@ -247,6 +247,7 @@ function Editor(p: {
   onSaved(): void; onCancel(): void;
 }) {
   const { habit, today, store, model } = p;
+  const say = useSay();
   const [form, setForm] = useState<HabitForm>(habit ? formOf(habit, today) : EMPTY_FORM);
   const [note, setNote] = useState<{ readonly title: string; readonly text: string } | undefined>(undefined);
   const [problems, setProblems] = useState<string[]>([]);
@@ -348,7 +349,7 @@ function Editor(p: {
                   void run(x => saveCue(x, { id: x.newId(), habitId: habit.id, kind: 'cue', text: habit.name, times: { at: [at] }, enabled: true, private: false })).then(ok => { if (ok) setCueAt(''); });
                 }}>{I.plus()}</button></span></div>
           </div>
-          <p className="meta" style={{ margin: '2px 4px 0' }}>{cues.some(c => c.private) ? PLAN_WORDS.privateOn : PLAN_WORDS.privateOff} {PLAN_WORDS.nudge}</p></div>
+          <p className="meta" style={{ margin: '2px 4px 0' }}>{cues.some(c => c.private) ? PLAN_WORDS.privateOn : say(PLAN_WORDS.privateOff)} {PLAN_WORDS.nudge}</p></div>
       )}
       <div className="fgrp"><label className="eb field-l">Tier</label>
         {habit

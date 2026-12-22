@@ -22,7 +22,7 @@ const kinds = (states: readonly LockState[]) => states.map(s => (s.kind === 'Loc
 const sessionOf = (core: RecordCore) => core.session;
 
 /** A real record, open after first run, with its machine, its files and a stand-in phone plugin. */
-async function setup(options: { plugin?: (p: VaultPlugin) => VaultPlugin; files?: (f: SnapshotFiles, core: RecordCore) => SnapshotFiles; sleep?: () => Promise<void>; core?: (c: RecordCore) => RecordCore; answerMs?: number } = {}) {
+async function setup(options: { plugin?: (p: VaultPlugin) => VaultPlugin; files?: (f: SnapshotFiles, core: RecordCore) => SnapshotFiles; sleep?: () => Promise<void>; core?: (c: RecordCore) => RecordCore; answerMs?: number; askAgainMs?: number } = {}) {
   const r = await realRecord();
   const m = memoryFiles();
   const f = fakePlugin();
@@ -32,6 +32,7 @@ async function setup(options: { plugin?: (p: VaultPlugin) => VaultPlugin; files?
     plugin: options.plugin?.(f.plugin) ?? f.plugin,
     close: { files: options.files?.(m.files, r.core) ?? m.files, sleep: options.sleep ?? never, appVersion: '0.1.0' },
     answerMs: options.answerMs ?? 60_000,
+    ...(options.askAgainMs === undefined ? {} : { askAgainMs: options.askAgainMs }),
   });
   const seen: LockState[] = [];
   machine.listen(s => seen.push(s));
@@ -349,7 +350,7 @@ test('U4 follow-up: the phone failing twice to say which ways exist offers the p
   const t = await setup({ plugin: p => ({ ...p, status: async () => { if (refusals-- > 0) throw new Error('refused'); return p.status(); } }) });
   await t.machine.leave();
   await t.machine.resume();
-  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: [] });
+  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: [], unanswered: true });
 });
 
 test('U4 follow-up: one refusal is asked again, and the answer is used', async () => {
@@ -383,8 +384,90 @@ test('a status that never answers offers the passphrase after the give-up, witho
   const t = await setup({ answerMs: 20, plugin: p => ({ ...p, status: () => { asked++; return new Promise(() => {}); } }) });
   await t.machine.leave();
   await t.machine.resume();
-  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: [] });
+  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: [], unanswered: true });
   assert.equal(asked, 1);
+});
+
+// ── No answer is not "none are here" (the PC app's review): the lock screen knows the difference, and asks again.
+
+/** A phone that keeps silent, or refuses, while `quiet` says so; how often it was asked. */
+function quietPhone(how: 'silent' | 'refuses') {
+  const q = { quiet: true, asked: 0 };
+  const plugin = (p: VaultPlugin): VaultPlugin => ({
+    ...p,
+    status: () => { q.asked += 1; return !q.quiet ? p.status() : how === 'silent' ? new Promise(() => {}) : Promise.reject(new Error('refused')); },
+  });
+  return { q, plugin };
+}
+/** Waits until it holds, for two seconds at most. */
+async function until(holds: () => boolean): Promise<void> {
+  for (let i = 0; i < 400 && !holds(); i++) await new Promise(r => setTimeout(r, 5));
+  assert.ok(holds());
+}
+const offeredBy = (m: LockMachine) => (m.state.kind === 'Locked' ? m.state.offered : undefined);
+
+for (const how of ['silent', 'refuses'] as const) {
+  test(`a phone that ${how === 'silent' ? 'is silent' : 'refuses twice'} is asked again by itself, and its copies are offered once it answers`, async () => {
+    const { q, plugin } = quietPhone(how);
+    const t = await setup({ answerMs: 10, askAgainMs: 10, plugin });
+    assert.equal((await enrolMode(await rowsOf(t.core), PASS, t.f.plugin, 'phone-lock')).kind, 'Enrolled');
+    await lockAndResume(t.machine);
+    assert.deepEqual(t.machine.state, { kind: 'Locked', offered: [], unanswered: true });
+    t.seen.length = 0;
+    await until(() => q.asked >= 4);
+    assert.ok(t.seen.every(s => s.kind === 'Locked' && s.offered !== undefined), 'the screen never goes black in between');
+    q.quiet = false;
+    await until(() => (offeredBy(t.machine)?.length ?? 0) > 0);
+    assert.deepEqual(t.machine.state, { kind: 'Locked', offered: ['phone-lock'] });
+    const asked = q.asked;
+    await new Promise(r => setTimeout(r, 60));
+    assert.equal(q.asked, asked, 'answered: it is left alone');
+    assert.deepEqual(await t.machine.unlock({ mode: 'phone-lock' }), { kind: 'Open' });
+  });
+}
+
+test('a device without a passphrase of its own is never told that nothing opens it, only that its lock is silent', async () => {
+  const { q, plugin } = quietPhone('silent');
+  const t = await setup({ answerMs: 10, plugin });
+  assert.equal((await enrolMode(await rowsOf(t.core), PASS, t.f.plugin, 'phone-lock')).kind, 'Enrolled');
+  await t.machine.leave();
+  await t.db.wrappers.clear();
+  await t.machine.resume();
+  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: [], passphrase: false, unanswered: true });
+  q.quiet = false;
+  await t.machine.askAgain();                                       // "Try again"
+  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: ['phone-lock'], passphrase: false });
+});
+
+test('leaving, or unlocking, ends the asking: nothing is asked of the phone while nobody is there', async () => {
+  const { q, plugin } = quietPhone('refuses');
+  const t = await setup({ askAgainMs: 30, plugin });
+  await lockAndResume(t.machine);
+  assert.equal(q.asked, 2);
+  await t.machine.leave();
+  assert.deepEqual(t.machine.state, { kind: 'Locked', offered: undefined });
+  await new Promise(r => setTimeout(r, 90));
+  assert.equal(q.asked, 2);
+  await t.machine.askAgain();
+  assert.equal(q.asked, 2, 'not on request either');
+  await t.machine.resume();
+  assert.deepEqual(await t.machine.unlock(PASS), { kind: 'Open' });
+  const asked = q.asked;
+  await new Promise(r => setTimeout(r, 90));
+  assert.equal(q.asked, asked);
+  assert.equal(t.machine.state.kind, 'Open');
+});
+
+test('asked again while a passphrase is being tried: the unlock is left alone', async () => {
+  const { q, plugin } = quietPhone('refuses');
+  const t = await setup({ plugin });
+  await lockAndResume(t.machine);
+  q.quiet = false;
+  const unlocking = t.machine.unlock(PASS), asked = q.asked;
+  await t.machine.askAgain();
+  assert.equal(t.machine.state.kind, 'Unlocking');
+  assert.equal(q.asked, asked, 'the phone is not asked in the middle of it');
+  assert.deepEqual(await unlocking, { kind: 'Open' });
 });
 
 test('R5-10: a device copy opens a record that holds no copy of M (joined by approval, or words off); the passphrase is not offered there', async () => {

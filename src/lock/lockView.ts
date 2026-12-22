@@ -31,3 +31,11 @@ export const NO_PASSPHRASE_WORDS = {
   title: 'Locked',
   text: 'This device opens only with its own unlock, and none is set up here now. Join it again from another of your devices to get back in.',
 } as const;
+
+/** The same device while its own unlock can't be asked: nothing is known to be gone, so nobody is told to join again. */
+export const NO_ANSWER_WORDS = {
+  title: 'Locked',
+  text: "Your phone's lock isn't answering, and this device opens only with it. Nothing was changed. It is asked again every few seconds.",
+  again: 'Try again',
+  asking: 'Asking…',
+} as const;

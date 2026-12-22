@@ -1,7 +1,9 @@
 import { I } from '../ui/icons.tsx';
-import { TOO_OLD_WORDS as W } from './tooOldWords.ts';
+import { said } from './pcWords.ts';
+import { TOO_OLD_WORDS } from './tooOldWords.ts';
 
-export function TooOld({ version }: { readonly version: string }) {
+export function TooOld({ onWindows, version }: { readonly onWindows: boolean; readonly version: string }) {
+  const W = said(TOO_OLD_WORDS, onWindows);
   return (
     <div className="center-col first" data-a="too-old">
       <div className="fr-mark">{I.brand()}</div>

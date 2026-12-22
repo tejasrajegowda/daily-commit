@@ -5,7 +5,9 @@
 // a window app: no console window in a release build
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod clipboard;
 mod engine;
+mod files;
 mod lockwatch;
 mod probe;
 mod single;
@@ -17,7 +19,7 @@ use drive_sync::drive::{Drive, RealClock, RealPause};
 use drive_sync::error::Kind;
 use drive_sync::http::UreqHttp;
 use drive_sync::oauth::{self, Client, DRIVE, Secret};
-use hello_keys::hello::WindowsHello;
+use hello_keys::hello::{self, WindowsHello};
 use hello_keys::{KeyProvider, KeyStore, StoreError, wire};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -32,9 +34,15 @@ use zeroize::Zeroize;
 const HELLO_KEY_NAME: &str = "app.dailycommit";
 /// The device copies, in the app's own local folder (never roamed, never in the page's storage).
 const COPIES_FILE: &str = "device-copies.json";
+/// The record's private files, beside them.
+const FILES_FOLDER: &str = "files";
 
 /// The device copies (Task 7.2): one store, one call at a time, as on the phone.
 struct Vault(Arc<Mutex<KeyStore<WindowsHello>>>);
+
+/// The same copies, for the one question that is answered from the file alone: which there are. It never waits for a
+/// Hello prompt that is open, which holds the store: a page that got no answer would take it for "none are here".
+struct VaultStatus(Arc<KeyStore<WindowsHello>>);
 
 /// Runs a store call off the window's thread (a Hello prompt waits for the person), and answers the page with a
 /// refusal's kind only.
@@ -54,8 +62,12 @@ fn read<T>(r: Result<T, StoreError>) -> Result<T, String> {
 }
 
 #[tauri::command]
-async fn vault_status(vault: State<'_, Vault>) -> Result<Value, String> {
-    on_store(&vault, |s| s.status().map(|st| wire::status(&st))).await
+async fn vault_status(vault: State<'_, VaultStatus>) -> Result<Value, String> {
+    let store = vault.0.clone();
+    tauri::async_runtime::spawn_blocking(move || store.status().map(|st| wire::status(&st)))
+        .await
+        .map_err(|_| wire::error(&StoreError::Io).to_string())?
+        .map_err(|e| wire::error(&e).to_string())
 }
 
 /// The PC has no own code, so `code` is never used.
@@ -84,6 +96,70 @@ async fn vault_verify_code(vault: State<'_, Vault>, mut code: String) -> Result<
 async fn vault_remove(vault: State<'_, Vault>, mode: String) -> Result<(), String> {
     let mode = read(wire::mode(&mode))?;
     on_store(&vault, move |s| s.remove(mode)).await
+}
+
+/// The record's private files (`files.rs`): one call at a time, as on the phone.
+struct RecordFiles(Arc<Mutex<files::Files>>);
+
+/// Runs a file call off the window's thread (it waits for the disk itself), and answers a refusal's kind only.
+async fn on_files<T: Send + 'static>(files: &RecordFiles, call: impl FnOnce(&files::Files) -> Result<T, files::Fail> + Send + 'static) -> Result<T, String> {
+    let files = files.0.clone();
+    tauri::async_runtime::spawn_blocking(move || call(&files.lock().unwrap_or_else(|e| e.into_inner())))
+        .await
+        .map_err(|_| files::Fail::Io.id().to_owned())?
+        .map_err(|e| e.id().to_owned())
+}
+
+#[tauri::command]
+async fn files_write(files: State<'_, RecordFiles>, path: String, data: String) -> Result<(), String> {
+    let bytes = B64.decode(data).map_err(|_| files::Fail::Io.id().to_owned())?;
+    on_files(&files, move |f| f.write(&path, &bytes)).await
+}
+
+#[tauri::command]
+async fn files_read(files: State<'_, RecordFiles>, path: String) -> Result<Option<String>, String> {
+    on_files(&files, move |f| Ok(f.read(&path)?.map(|bytes| B64.encode(bytes)))).await
+}
+
+#[tauri::command]
+async fn files_rename(files: State<'_, RecordFiles>, from: String, to: String) -> Result<(), String> {
+    on_files(&files, move |f| f.rename(&from, &to)).await
+}
+
+#[tauri::command]
+async fn files_list(files: State<'_, RecordFiles>, dir: String) -> Result<Vec<String>, String> {
+    on_files(&files, move |f| f.list(&dir)).await
+}
+
+#[tauri::command]
+async fn files_remove(files: State<'_, RecordFiles>, path: String) -> Result<(), String> {
+    on_files(&files, move |f| f.remove(&path)).await
+}
+
+/// The app's copies on Windows' clipboard (`clipboard.rs`).
+#[derive(Default)]
+struct Clipboard(Arc<clipboard::Copies>);
+
+/// The longest a copy may stay.
+const LONGEST_COPY: Duration = Duration::from_secs(5 * 60);
+
+/// Copies a line, on the window's own thread, and clears it when its time is up.
+#[tauri::command]
+fn clipboard_copy(window: tauri::WebviewWindow, clipboard: State<'_, Clipboard>, mut text: String, clear_after_ms: u64) -> bool {
+    let copied = window.hwnd().ok().and_then(|hwnd| clipboard.0.copy(hwnd.0, &text));
+    text.zeroize();
+    let Some(copy) = copied else { return false };
+    let copies = clipboard.0.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(clear_after_ms).min(LONGEST_COPY));
+        let there = window.clone();
+        let _ = window.run_on_main_thread(move || {
+            if let Ok(hwnd) = there.hwnd() {
+                copies.clear(hwnd.0, copy);
+            }
+        });
+    });
+    true
 }
 
 /// The PC's Drive (Task 7.3): the one network part, one call at a time, behind a door no lock is overtaken at.
@@ -235,6 +311,9 @@ fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>,
     let end: Arc<lockwatch::End> = Arc::default();
     let helper = lockwatch::helper_window().ok_or_else(|| std::io::Error::other("the framework's helper window isn't there"))?;
     let mut registered = lockwatch::listen(window.hwnd()?.0, Some(helper), sender.clone(), end.clone()).map_err(std::io::Error::other)?;
+    // an app closed by Windows or an installer ends with that message: a copy still on the clipboard goes then
+    let (copies, own) = (window.state::<Clipboard>().0.clone(), window.hwnd()?.0 as usize);
+    end.do_last(move || drop(copies.clear_any(own as *mut core::ffi::c_void)));
     let hidden = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -252,9 +331,12 @@ fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>,
             lockwatch::Act::TellLeave => drop(window.eval(lockwatch::TELL_LEAVE)),
             lockwatch::Act::TellResume => drop(window.eval(lockwatch::TELL_RESUME)),
             lockwatch::Act::Forget => {
-                // apart, since a Hello prompt may hold the copies for a while
+                // a Hello prompt still open holds the copies: it goes, and nobody is asked for a page that has locked
                 let copies = window.state::<Vault>().0.clone();
-                std::thread::spawn(move || copies.lock().unwrap_or_else(|e| e.into_inner()).forget_waiting());
+                std::thread::spawn(move || {
+                    hello::close_prompt();
+                    copies.lock().unwrap_or_else(|e| e.into_inner()).forget_waiting();
+                });
             }
             lockwatch::Act::Reload => {
                 window.state::<DriveState>().0.ask_lock();
@@ -262,7 +344,19 @@ fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>,
                     window.app_handle().exit(1);
                 }
             }
-            lockwatch::Act::Exit => window.app_handle().exit(0),
+            lockwatch::Act::Exit => {
+                // the clearing that was still to come can't come any more, so it comes now
+                let (copies, there) = (window.state::<Clipboard>().0.clone(), window.clone());
+                let last = window.run_on_main_thread(move || {
+                    if let Ok(hwnd) = there.hwnd() {
+                        copies.clear_any(hwnd.0);
+                    }
+                    there.app_handle().exit(0);
+                });
+                if last.is_err() {
+                    window.app_handle().exit(0);
+                }
+            }
         });
     });
     Ok(())
@@ -331,7 +425,11 @@ fn main() {
                     std::process::exit(0);
                 }
             };
-            app.manage(Vault(Arc::new(Mutex::new(KeyStore::new(WindowsHello, folders.app.join(COPIES_FILE), HELLO_KEY_NAME)))));
+            let copies = || KeyStore::new(WindowsHello, folders.app.join(COPIES_FILE), HELLO_KEY_NAME);
+            app.manage(Vault(Arc::new(Mutex::new(copies()))));
+            app.manage(VaultStatus(Arc::new(copies())));
+            app.manage(RecordFiles(Arc::new(Mutex::new(files::Files::new(folders.app.join(FILES_FOLDER))))));
+            app.manage(Clipboard::default());
             let drive = Drive::new(Arc::new(UreqHttp::system()), Client::built(), Box::new(RealPause), Box::new(RealClock::new()));
             app.manage(DriveState(Arc::new(Door::new(drive))));
             let (events, watched) = channel();
@@ -398,7 +496,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             vault_status, vault_enrol, vault_unwrap, vault_verify_code, vault_remove, drive_status, drive_unlock, drive_lock, drive_authorize,
-            drive_sign_in, drive_list, drive_generate_ids, drive_create, drive_update, drive_read, drive_remove, drive_forget, lock_ready, lock_done
+            drive_sign_in, drive_list, drive_generate_ids, drive_create, drive_update, drive_read, drive_remove, drive_forget, lock_ready, lock_done,
+            files_write, files_read, files_rename, files_list, files_remove, clipboard_copy
         ])
         .run(tauri::generate_context!())
         .expect("the Windows app failed to start");

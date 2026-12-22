@@ -20,9 +20,10 @@ export type LockState =
   /**
    * `offered` is the device unlock choices; undefined while the phone hasn't answered yet. `passphrase: false` (and
    * only then present): the passphrase can't open this record (it holds no copy of M yet, or the device holds no words,
-   * R5-10), so the screen offers only the device copies.
+   * R5-10), so the screen offers only the device copies. `unanswered: true` (and only then present): the device didn't
+   * say which copies there are, so none is offered now; it is asked again by itself.
    */
-  | { readonly kind: 'Locked'; readonly offered: readonly DeviceMode[] | undefined; readonly passphrase?: false }
+  | { readonly kind: 'Locked'; readonly offered: readonly DeviceMode[] | undefined; readonly passphrase?: false; readonly unanswered?: true }
   | { readonly kind: 'Unlocking' }
   | { readonly kind: 'Open' }
   | { readonly kind: 'Locking' };
@@ -55,6 +56,8 @@ export interface LockDeps {
   readonly close: CloseDeps;
   /** how long the phone may take to answer a call that needs no finger (15 s) */
   readonly answerMs?: number;
+  /** how long after a silence, or a refusal, it is asked again by itself which copies there are; without it, never */
+  readonly askAgainMs?: number;
   /**
    * Sync (app/sync.ts): told when the record opened, with the keys the unlock made, and when it starts locking, with a
    * budget that ends with the lock's own (the snapshot's cap, or the lock being through). The lock never waits for it.
@@ -69,6 +72,8 @@ export interface LockMachine {
   readonly state: LockState;
   /** the phone says the app came to the front: it is asked which device copies exist */
   resume(): Promise<void>;
+  /** asks again which device copies exist, with the lock screen left as it is meanwhile */
+  askAgain(): Promise<void>;
   /** opens the record with the passphrase, the recovery code or a device copy */
   unlock(how: Secret | DeviceAuth): Promise<UnlockOutcome>;
   /** the phone says the app was left or the screen went off */
@@ -78,6 +83,9 @@ export interface LockMachine {
   /** called with every new state; returns the way to stop listening */
   listen(listener: (state: LockState) => void): () => void;
 }
+
+/** What the app waits before it asks a silent phone again. */
+export const ASK_AGAIN_MS = 5_000;
 
 export function lockMachine(deps: LockDeps): LockMachine {
   const { core } = deps;
@@ -89,6 +97,7 @@ export function lockMachine(deps: LockDeps): LockMachine {
   let inFront = true;
   let unlocking: Promise<UnlockOutcome> | undefined;
   let leaving: Promise<SnapshotOutcome> | undefined;
+  let again: ReturnType<typeof setTimeout> | undefined;
   const listeners = new Set<(state: LockState) => void>();
 
   const set = (next: LockState) => {
@@ -112,25 +121,39 @@ export function lockMachine(deps: LockDeps): LockMachine {
     }
   }
 
-  /** Asks the phone which device copies exist; asked once more if it refuses, then the passphrase is offered. */
+  /**
+   * Asks the phone which device copies exist; asked once more if it refuses, then the passphrase is offered. No answer is
+   * never taken for "none are here": the screen knows it, and it is asked again a little later.
+   */
   async function askPhone(mine: number): Promise<void> {
-    let status: PluginStatus;
+    clearTimeout(again);
+    let status: PluginStatus = { modes: [] };
+    let unanswered = false;
     try {
       status = await plugin.status();
     } catch (e) {
-      if (isSilent(e)) status = { modes: [] };           // a give-up is not asked again (C-6)
+      if (isSilent(e)) unanswered = true;                // a give-up is not asked again at once (C-6)
       else {
         try {
           status = await plugin.status();
         } catch {
-          status = { modes: [] };                        // the phone didn't say twice: the passphrase opens it (U4 follow-up)
+          unanswered = true;                             // the phone didn't say twice: the passphrase opens it (U4 follow-up)
         }
       }
     }
     // a data copy says this device holds no words; the record says it too, and whether both copies of M are here
     const dataCopy = status.modes.some(m => status.flavours?.[m] === 'data');
     const passphrase = !dataCopy && await passphraseOpensHere(core).catch(() => true);
-    if (mine === turn && inFront && state.kind === 'Locked') set({ kind: 'Locked', offered: status.modes, ...(passphrase ? {} : { passphrase: false as const }) });
+    if (mine !== turn || !inFront || state.kind !== 'Locked') return;
+    set({ kind: 'Locked', offered: status.modes, ...(passphrase ? {} : { passphrase: false as const }), ...(unanswered ? { unanswered: true as const } : {}) });
+    if (unanswered && deps.askAgainMs !== undefined) {
+      clearTimeout(again);
+      again = setTimeout(() => void askAgain(), deps.askAgainMs);
+    }
+  }
+
+  async function askAgain(): Promise<void> {
+    if (inFront && state.kind === 'Locked' && state.offered !== undefined) await askPhone(turn);
   }
 
   async function opening(how: Secret | DeviceAuth, mine: number): Promise<UnlockOutcome> {
@@ -242,6 +265,7 @@ export function lockMachine(deps: LockDeps): LockMachine {
   return {
     get state() { return state; },
     resume,
+    askAgain,
     unlock,
     leave,
     follow,

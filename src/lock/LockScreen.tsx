@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { NOTE_WORDS, useApp, useLockNote, type DeviceMode, type LockNote } from '../app/context.ts';
+import { NOTE_WORDS, useApp, useLockNote, useSay, type DeviceMode, type LockNote } from '../app/context.ts';
 import { I } from '../ui/icons.tsx';
 import { CodePad, MAX_DIGITS, MIN_DIGITS } from '../ui/CodePad.tsx';
-import { fingerprintKey, lockLayout, NO_PASSPHRASE_WORDS, OPENING_WORDS, SLOW_MS } from './lockView.ts';
+import { fingerprintKey, lockLayout, NO_ANSWER_WORDS, NO_PASSPHRASE_WORDS, OPENING_WORDS, SLOW_MS } from './lockView.ts';
 
 // The lock screen. What it offers comes only from the device copies that exist. The passphrase is
 // read from its field once, when Open is pressed, and the field is emptied; it is never kept. An
@@ -24,6 +24,9 @@ export interface LockScreenProps {
    * only the device copies are offered, and with none a calm line says how to get back in
    */
   readonly passphrase?: boolean;
+  /** the device didn't say which copies there are; `onAskAgain` asks it once more */
+  readonly unanswered?: boolean;
+  onAskAgain(): Promise<void>;
 }
 
 /** True once `busy` has lasted SLOW_MS; false again the moment it ends. */
@@ -52,15 +55,16 @@ export function LockScreen(props: LockScreenProps) {
   const { offered, busy, passphraseOnly, setPassphraseOnly, byCode, setByCode, onRestore } = props;
   const passphrase = props.passphrase !== false;
   const { lock, device } = useApp();
+  const say = useSay();
   const note = useLockNote();
   const slow = useSlow(busy);
   const layout = passphraseOnly && passphrase ? 'passphrase' : lockLayout(offered);
   if (slow) return <Opening />;
 
-  if (layout === 'passphrase' && !passphrase) return <NoWayHere />;
+  if (layout === 'passphrase' && !passphrase) return props.unanswered === true ? <NoAnswerHere onAskAgain={props.onAskAgain} /> : <NoWayHere />;
   if (layout === 'passphrase') {
     const back = offered.length > 0 && passphraseOnly;
-    return <PassphraseLock computer={!device.deviceModes} note={note} busy={busy} onRestore={onRestore} code={byCode} setCode={setByCode} back={back ? (offered.includes('own-code') ? 'Use your code' : 'Use fingerprint') : undefined} onBack={() => setPassphraseOnly(false)} />;
+    return <PassphraseLock computer={!device.deviceModes} note={note} busy={busy} onRestore={onRestore} code={byCode} setCode={setByCode} back={back ? (offered.includes('own-code') ? 'Use your code' : say('Use fingerprint')) : undefined} onBack={() => setPassphraseOnly(false)} />;
   }
   if (layout === 'code') return <CodeLock bio={fingerprintKey(offered)} note={note} busy={busy} onRestore={onRestore} onPassphrase={passphrase ? () => setPassphraseOnly(true) : undefined} />;
   return (
@@ -68,9 +72,10 @@ export function LockScreen(props: LockScreenProps) {
       <div className="lk-mark">{I.brand()}</div>
       <p className="eb lk-eb" style={note ? { marginBottom: 22 } : undefined}>Locked</p>
       {note && <NoteCard note={note} busy={busy} onRestore={onRestore} />}
-      <button type="button" className="lk-finger" data-a="bio" aria-label="Unlock with fingerprint" disabled={busy} onClick={() => void lock.unlock({ mode: 'phone-lock' })}>{I.finger()}</button>
-      <p className="lk-hint">Touch the sensor</p>
-      <button type="button" className="btn btn--text lk-alt" data-a="devcred" disabled={busy} onClick={() => void lock.unlock({ mode: 'phone-lock' })}>Use your phone's PIN or pattern</button>
+      <button type="button" className="lk-finger" data-a="bio" aria-label={say('Unlock with fingerprint')} disabled={busy} onClick={() => void lock.unlock({ mode: 'phone-lock' })}>{I.finger()}</button>
+      <p className="lk-hint">{say('Touch the sensor')}</p>
+      {/* Windows Hello asks for the PIN in the same place as the finger, so the PC needs no second button */}
+      {!device.onWindows && <button type="button" className="btn btn--text lk-alt" data-a="devcred" disabled={busy} onClick={() => void lock.unlock({ mode: 'phone-lock' })}>Use your phone's PIN or pattern</button>}
       {passphrase && <button type="button" className="btn btn--text" data-a="lockpass" style={{ fontSize: 13, color: 'var(--ink-4)' }} onClick={() => setPassphraseOnly(true)}>Use your passphrase</button>}
     </div>
   );
@@ -87,8 +92,25 @@ function NoWayHere() {
   );
 }
 
+/** The same device while its own unlock doesn't answer: it is asked again by itself, and at once when pressed. */
+function NoAnswerHere({ onAskAgain }: { onAskAgain(): Promise<void> }) {
+  const words = useSay()(NO_ANSWER_WORDS);
+  const [asking, setAsking] = useState(false);
+  const live = useRef(true);
+  useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
+  const ask = () => { setAsking(true); void onAskAgain().finally(() => { if (live.current) setAsking(false); }); };
+  return (
+    <div className="lock" data-a="no-answer-here">
+      <div className="lk-mark">{I.brand()}</div>
+      <p className="eb lk-eb" style={{ marginBottom: 22 }}>{words.title}</p>
+      <p className="lk-hint">{words.text}</p>
+      <button type="button" className="btn btn--text lk-alt" data-a="ask-again" disabled={asking} onClick={ask}>{asking ? words.asking : words.again}</button>
+    </div>
+  );
+}
+
 function NoteCard({ note, busy, onRestore }: { readonly note: LockNote; readonly busy: boolean; onRestore(): void }) {
-  const words = NOTE_WORDS[note];
+  const words = useSay()(NOTE_WORDS[note]);
   return (
     <div className="panel note lk-note">
       {words.title && <p className="eb">{words.title}</p>}
@@ -104,6 +126,7 @@ function RestoreLink({ busy, onRestore, style }: { readonly busy: boolean; onRes
 
 function PassphraseLock(p: { readonly computer: boolean; readonly note: LockNote | undefined; readonly busy: boolean; onRestore(): void; readonly code: boolean; setCode(on: boolean): void; readonly back?: string; onBack(): void }) {
   const { lock } = useApp();
+  const say = useSay();
   const field = useRef<HTMLInputElement>(null);
   // the recovery code stands in for a forgotten passphrase: the first day's "the only way back"
   const { code, setCode } = p;
@@ -128,7 +151,7 @@ function PassphraseLock(p: { readonly computer: boolean; readonly note: LockNote
           autoComplete="off" autoCapitalize={code ? 'characters' : 'off'} autoCorrect="off" spellCheck={false} disabled={p.busy} />
         <button type="submit" className="btn btn--primary wide" data-a="unlock" disabled={p.busy}>{p.busy ? 'Opening…' : 'Open'}</button>
       </form>
-      <p className="lk-hint">{code ? "The code from the first day, as written on paper. Spaces don't matter." : p.computer ? 'This computer never remembers it, and the app locks again when you leave the tab.' : 'Your passphrase. Your phone never stores it.'}</p>
+      <p className="lk-hint">{code ? "The code from the first day, as written on paper. Spaces don't matter." : p.computer ? 'This computer never remembers it, and the app locks again when you leave the tab.' : say('Your passphrase. Your phone never stores it.')}</p>
       <button type="button" className="btn btn--text lk-alt" data-a="usecode" disabled={p.busy} onClick={() => switchTo(!code)}>{code ? 'Use the passphrase instead' : 'Use the recovery code instead'}</button>
       {p.back && <button type="button" className="btn btn--text lk-alt" data-a="lockbio" onClick={p.onBack}>{p.back}</button>}
     </div>
@@ -137,6 +160,7 @@ function PassphraseLock(p: { readonly computer: boolean; readonly note: LockNote
 
 function CodeLock(p: { readonly bio: boolean; readonly note: LockNote | undefined; readonly busy: boolean; onRestore(): void; readonly onPassphrase: (() => void) | undefined }) {
   const { lock } = useApp();
+  const say = useSay();
   const digits = useRef('');
   const [count, setCount] = useState(0);
   const [fading, setFading] = useState(false);
@@ -174,7 +198,7 @@ function CodeLock(p: { readonly bio: boolean; readonly note: LockNote | undefine
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const hint = p.note && p.note !== 'code-off' ? NOTE_WORDS[p.note].text : undefined;
+  const hint = p.note && p.note !== 'code-off' ? say(NOTE_WORDS[p.note].text) : undefined;
   return (
     <div className="lock">
       <div className="lk-mark">{I.brand()}</div>

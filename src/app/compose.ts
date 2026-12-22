@@ -8,7 +8,7 @@ import type { DriveOptions } from '../device/drive.ts';
 import { systemRandom, type Random } from '../vault/random.ts';
 import { minuteClock } from './clock.ts';
 import type { AppDeps, DevicePort } from './context.ts';
-import { lockMachine } from './lockMachine.ts';
+import { ASK_AGAIN_MS, lockMachine } from './lockMachine.ts';
 import { lockActions } from './lockNotes.ts';
 import { PHONE_ANSWER_MS } from './phoneAnswer.ts';
 import { recordStore } from './store.ts';
@@ -65,7 +65,7 @@ export function assemble(core: RecordCore, device: DevicePort, random: Random = 
     network: () => networkWatch(),
     notify: async body => { await device.reminders?.showNow?.(SYNC_NOTICE_ID, body); },
   });
-  const machine = lockMachine({ core, plugin: device.plugin, close: { files: device.files, sleep, appVersion }, answerMs, sync });
+  const machine = lockMachine({ core, plugin: device.plugin, close: { files: device.files, sleep, appVersion }, answerMs, askAgainMs: ASK_AGAIN_MS, sync });
   const join = appJoin({ core, drive, plugin: device.plugin, random, tokens: () => sync?.tokens() });
   return { core, machine, lock: lockActions(machine, device.timing), store, clock: minuteClock(core.now), device, random, appVersion, sync, join };
 }

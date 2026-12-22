@@ -1,7 +1,7 @@
 import { CheckTag } from '../ui/CheckTag.tsx';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  CONFIRM_KEY_WORDS, LOST_DEVICE_STEPS, noteWords, passphraseDoor, removeWords, STATUS_WORDS, SURE_LOST_WORDS, useApp,
+  CONFIRM_KEY_WORDS, LOST_DEVICE_STEPS, noteWords, passphraseDoor, removeWords, STATUS_WORDS, SURE_LOST_WORDS, useApp, useSay,
   type ApprovalHandle, type AppSync, type DeviceListed, type SyncView,
 } from '../app/context.ts';
 import { countDriveFiles, deleteDriveFiles, forceDeleteLine, modelDigests, removeFromPanel, sweepWithTestClock } from './syncTestsActions.ts';
@@ -278,6 +278,7 @@ function Devices({ sync, canRemove }: { readonly sync: AppSync; readonly canRemo
 
 /** R5-6: a device without the words keeps the new sync key by confirming it with its own unlock. */
 function ConfirmKey({ sync }: { readonly sync: AppSync }) {
+  const say = useSay();
   const field = useRef<HTMLInputElement>(null);
   const [said, setSaid] = useState<Said>(undefined);
   const confirm = async (mode: 'own-code' | 'phone-lock') => {
@@ -295,7 +296,7 @@ function ConfirmKey({ sync }: { readonly sync: AppSync }) {
           <input id="confirm-code" ref={field} type="password" inputMode="numeric" autoComplete="off" data-a="confirm-code" />
         </span>
         <button type="button" className="btn" data-a="confirm-own-code" onClick={() => void confirm('own-code')}>Confirm with the code</button>
-        <button type="button" className="btn" data-a="confirm-phone-lock" onClick={() => void confirm('phone-lock')}>Confirm with the phone's lock</button>
+        <button type="button" className="btn" data-a="confirm-phone-lock" onClick={() => void confirm('phone-lock')}>{say("Confirm with the phone's lock")}</button>
       </div>
       <Said a="confirm-said" said={said} />
     </div>

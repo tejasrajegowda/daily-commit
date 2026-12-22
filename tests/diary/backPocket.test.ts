@@ -92,6 +92,11 @@ test('the words after a copy say honestly when the clipboard forgets it', () => 
   assert.match(inFront.text, /in front/);
   assert.match(inFront.text, /your keyboard may keep its own copy\.$/);
   assert.doesNotMatch(inFront.text, /^The clipboard/);
-  assert.equal(copyNote('not-copied', 'always').title, 'Not copied');
-  assert.equal(copyNote('locked', 'always').title, 'Not copied');
+  // on the PC it goes with the app as well, and no history or cloud keeps it (desktop/src-tauri/src/clipboard.rs)
+  const pc = copyNote('copied', 'always', true);
+  assert.deepEqual(pc, { title: 'Copied', text: 'Windows forgets it in a minute, or when Daily Commit closes, and keeps it out of its clipboard history.' });
+  for (const onWindows of [false, true]) {
+    assert.equal(copyNote('not-copied', 'always', onWindows).title, 'Not copied');
+    assert.equal(copyNote('locked', 'always', onWindows).title, 'Not copied');
+  }
 });

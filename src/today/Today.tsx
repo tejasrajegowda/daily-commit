@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { againTo, HAND_OFF_WORDS, LEAVE_IT, resultWords, shapesOf, useApp, useBackLayer, useClockMinute, useHandOff, useModel, useNav, useSaveAtLeave, useToday } from '../app/context.ts';
+import { againTo, HAND_OFF_WORDS, LEAVE_IT, resultWords, shapesOf, useApp, useBackLayer, useClockMinute, useHandOff, useModel, useNav, useSaveAtLeave, useSay, useToday } from '../app/context.ts';
 import type { Result } from '../record/results.ts';
 import type { RecordCore } from '../record/core.ts';
 import { sheetNow } from '../record/ops/common.ts';
@@ -57,6 +57,7 @@ export function Today({ asked = '' }: { readonly asked?: string }) {
   const { core, store } = useApp();
   const { go } = useNav();
   const cut = useHandOff();
+  const say = useSay();
   const model = useModel();
   const today = useToday();
   const t = useClockMinute();
@@ -395,7 +396,7 @@ export function Today({ asked = '' }: { readonly asked?: string }) {
       <div className="scr scr-3 today">
         <aside className="col wide-only">{shapeAside}</aside>
         <main className="col">
-          {cut.kind && <HandOffNote kind={cut.kind} {...HAND_OFF_WORDS[cut.kind]} leave={LEAVE_IT} onLeave={cut.dismiss} onAgain={() => { const to = againTo(cut.kind!); cut.dismiss(); go(to.screen, to.variant); }} />}
+          {cut.kind && <HandOffNote kind={cut.kind} {...say(HAND_OFF_WORDS[cut.kind])} leave={LEAVE_IT} onLeave={cut.dismiss} onAgain={() => { const to = againTo(cut.kind!); cut.dismiss(); go(to.screen, to.variant); }} />}
           {top}
           <div className="sky">
             {heading}

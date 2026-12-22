@@ -54,6 +54,7 @@ test('the good shell passes, and the constants are the rulings\' (T0-2, T0-3)', 
     'allow-vault-status', 'allow-vault-enrol', 'allow-vault-unwrap', 'allow-vault-verify-code', 'allow-vault-remove',
     'allow-drive-status', 'allow-drive-unlock', 'allow-drive-lock', 'allow-drive-authorize', 'allow-drive-sign-in', 'allow-drive-list',
     'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget', 'allow-lock-ready', 'allow-lock-done',
+    'allow-files-write', 'allow-files-read', 'allow-files-rename', 'allow-files-list', 'allow-files-remove', 'allow-clipboard-copy',
   ]);
   assert.deepEqual(PINNED_CRATES, [['tauri', '2.12.7'], ['wry', '0.57.4']]);
 });
@@ -178,6 +179,13 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
     'let mut registered = lockwatch::listen(window.hwnd()?.0, sender.clone());',
     'lockwatch::run(&events, idle, look, |act| {});',
     'if let WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = sender.send(lockwatch::Event::Closing); }',
+    'end.do_last(move || drop(copies.clear_any(own)));',
+    'lockwatch::Act::Exit => { let there = window.clone(); if let Ok(hwnd) = there.hwnd() { copies.clear_any(hwnd.0); } }',
+    'if let Ok(hwnd) = there.hwnd() { copies.clear(hwnd.0, copy); }',
+    'lockwatch::Act::Forget => { let copies = 1; std::thread::spawn(move || { hello::close_prompt(); copies.forget_waiting(); }); }',
+    "async fn vault_status(vault: State<'_, VaultStatus>) -> Result<Value, String> {",
+    'const FILES_FOLDER: &str = "files";',
+    'app.manage(RecordFiles(files::Files::new(folders.app.join(FILES_FOLDER))));',
   ].join('\n');
   const lockwatch = ['pub const IDLE_LIMIT_MS: u64 = 5 * 60 * 1000;', 'SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(', 'ShutdownBlockReasonCreate('].join('\n');
   const walls = ['s8.SetIsReputationCheckingRequired(false)?;', 's3.SetAreBrowserAcceleratorKeysEnabled(false)?;', 'core(webview)?.add_ProcessFailed(&handler, &mut token)'].join('\n');
@@ -197,6 +205,8 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
   assert.ok(has(sourceProblems({ ...good, lockwatch: lockwatch.replace('5 * 60', '50 * 60') }), 'five minutes'));
   assert.ok(has(sourceProblems({ ...good, main: main.replace('api.prevent_close(); ', '') }), 'closed window'));
   assert.ok(has(sourceProblems({ ...good, main: main.replace('NewWindowResponse::Deny', 'NewWindowResponse::Allow') }), 'new window'));
+  assert.ok(has(sourceProblems({ ...good, main: main.replace("'_, VaultStatus>", "'_, Vault>") }), 'vault_status'));
+  assert.ok(has(sourceProblems({ ...good, main: main.replace('folders.app.join(FILES_FOLDER)', 'folders.app') }), 'own folder'));
   // a command the app manifest doesn't declare is allowed by Tauri without any capability: every handled command must be declared
   assert.ok(has(sourceProblems({ ...good, main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])` }), 'vault_unwrap'));
   assert.deepEqual(sourceProblems({ ...good, main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, build: 'const COMMANDS: &[&str] = &["vault_unwrap"];' }), []);
