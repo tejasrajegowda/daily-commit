@@ -11,7 +11,7 @@
 import type { ClockMinute, DayMinute, LocalDate } from './types.ts';
 import { clockOfDay, toDayMinute } from './clock.ts';
 import { addDays, weekdayOf } from './dates.ts';
-import { rowProblem, type RowKind } from './timetable.ts';
+import { rowProblem, timeWords, type RowKind } from './timetable.ts';
 
 export interface Sentence {
   /** what is left when the day and the time are taken out */
@@ -49,9 +49,6 @@ interface Time {
 }
 interface Found { from: number; readonly to: number; readonly start: Time; readonly end?: Time; readonly dashed: boolean; readonly said: string; by: boolean; day?: Day; open: boolean }
 interface Day { readonly from: number; readonly to: number; readonly date: LocalDate; readonly short: boolean; readonly weekday: boolean; readonly said: string }
-
-const two = (n: number): string => String(n).padStart(2, '0');
-const clock = (m: DayMinute): string => `${two(Math.floor(clockOfDay(m) / 60))}:${two(clockOfDay(m) % 60)}`;
 
 function tokensOf(text: string): Token[] {
   const quoted = [...text.matchAll(/"[^"]*"|“[^”]*”/g)].map(m => [m.index, m.index + m[0].length] as const);
@@ -210,14 +207,14 @@ export function readSentence(text: string, today: LocalDate, boundary: ClockMinu
       if (!range) { unsure.push(`“${t.said}” does not fit in one day; it stays in the title`); continue; }
       [start, end] = range;
       kind = 'stretch';
-      if (loose(t.start) || loose(t.end)) unsure.push(`“${t.said}” is read as ${clock(start)}–${clock(end)}`);
+      if (loose(t.start) || loose(t.end)) unsure.push(`“${t.said}” is read as ${timeWords(start)}–${timeWords(end)}`);
     } else {
       end = toDayMinute(clockTime(t.start), 'evening', boundary);
       kind = t.by ? 'by' : 'moment';
       start = t.by ? undefined : end;
-      if (loose(t.start)) unsure.push(`“${t.said}” is read as ${clock(end)}, in the ${clockOfDay(end) < HALF ? 'morning' : 'afternoon'}`);
+      if (loose(t.start)) unsure.push(`“${t.said}” is read as ${timeWords(end)}, in the ${clockOfDay(end) < HALF ? 'morning' : 'afternoon'}`);
     }
-    if ((start ?? end) >= DAY) unsure.push(`${clock(start ?? end)} is after midnight, at the end of that day`);
+    if ((start ?? end) >= DAY) unsure.push(`${timeWords(start ?? end)} is after midnight, at the end of that day`);
     time = t;
   }
 

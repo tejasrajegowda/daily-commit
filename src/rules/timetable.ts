@@ -12,7 +12,7 @@
 // Pure: no storage, no screen, no clock.
 import type { ClockMinute, DayMinute, LocalDate } from './types.ts';
 import { weekdayOf } from './dates.ts';
-import { isDayMinute } from './clock.ts';
+import { clockOfDay, isDayMinute } from './clock.ts';
 import type { DayShape, DayShapes } from './dayLine.ts';
 
 /** moment: one time (`end` = `start`) · stretch: from one time to another · by: a nudge at `start`, a deadline at `end` */
@@ -116,6 +116,12 @@ export interface PlanRow {
 }
 
 const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/** A minute of the day as the clock shows it: 960 is "16:00", and 1470 is "00:30". */
+export function timeWords(minute: DayMinute): string {
+  const m = clockOfDay(minute);
+  return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+}
 
 const prefixOf = (date: LocalDate): string => `t.${date}.`;
 

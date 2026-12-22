@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fc from 'fast-check';
 import {
-  alarmOnly, dayOf, dayPlan, defaultGoogle, firstVersion, instanceKey, rowProblem, versionInForce,
+  alarmOnly, dayOf, dayPlan, defaultGoogle, firstVersion, instanceKey, rowProblem, timeWords, versionInForce,
   type BlockRow, type RowKind, type ShapeVersion, type TemplateRow,
 } from '../../src/rules/timetable.ts';
 import type { DayShapes } from '../../src/rules/dayLine.ts';
@@ -166,6 +166,10 @@ test('the day of a kept row is the one in its key, or its own', () => {
   assert.equal(dayOf({ key: instanceKey(WED, 'wd.0'), localDate: TUE }), WED);
   assert.equal(dayOf({ key: '0190-own', localDate: TUE }), TUE);
   assert.equal(dayOf({ key: '0190-own' }), undefined);
+});
+
+test('a minute is written as the clock shows it, past midnight too', () => {
+  assert.deepEqual([0, 65, 960, 1439, 1470].map(timeWords), ['00:00', '01:05', '16:00', '23:59', '00:30']);
 });
 
 test('own rows of the day are in the plan, of another day are not, and need no template', () => {

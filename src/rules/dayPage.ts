@@ -10,10 +10,9 @@
 // Pure: no storage, no screen, no clock (the caller says what day and minute it is).
 import type { DayMinute, Habit, LocalDate, Observation, Weekday } from './types.ts';
 import type { DayEntry, DaySource } from './modules.ts';
-import { clockOfDay } from './clock.ts';
 import { isSealed } from './dates.ts';
 import { askedOn, isAsked, lookup, stateOf } from './state.ts';
-import { dayPlan, type BlockRow, type PlanRow, type RowDone, type ShapeVersion } from './timetable.ts';
+import { dayPlan, timeWords, type BlockRow, type PlanRow, type RowDone, type ShapeVersion } from './timetable.ts';
 
 /** What came of a row, and whose word it is: the commitment's answer, or the row's own tick. */
 export interface Done {
@@ -117,13 +116,10 @@ export function dayView(plan: readonly PlanRow[], rows: readonly BlockRow[], inp
   };
 }
 
-const two = (n: number): string => String(n).padStart(2, '0');
-
 /** "Next: 16:00 study"; a row with no title to show is only "Next: something at 16:00". */
 export function nextWords(next: DayView['next']): string {
   if (next === undefined) return '';
-  const m = clockOfDay(next.at);
-  const at = `${two(Math.floor(m / 60))}:${two(m % 60)}`;
+  const at = timeWords(next.at);
   return next.title === undefined ? `Next: something at ${at}` : `Next: ${at} ${next.title}`;
 }
 
