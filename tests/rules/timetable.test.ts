@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fc from 'fast-check';
 import {
-  alarmOnly, dayPlan, defaultGoogle, firstVersion, instanceKey, rowProblem, versionInForce,
+  alarmOnly, dayOf, dayPlan, defaultGoogle, firstVersion, instanceKey, rowProblem, versionInForce,
   type BlockRow, type RowKind, type ShapeVersion, type TemplateRow,
 } from '../../src/rules/timetable.ts';
 import type { DayShapes } from '../../src/rules/dayLine.ts';
@@ -160,6 +160,12 @@ test('a template row belongs to the day in its key, for ever; a stray date on it
   assert.equal(dayPlan([v], [row], WED)[0]?.tk, 'wd.0', 'a key with a dot in it is read whole');
   assert.equal(dayPlan([v], [row], TUE)[0]?.title, 'row wd.0');
   assert.equal(dayPlan([v], [row], TUE).length, 1);
+});
+
+test('the day of a kept row is the one in its key, or its own', () => {
+  assert.equal(dayOf({ key: instanceKey(WED, 'wd.0'), localDate: TUE }), WED);
+  assert.equal(dayOf({ key: '0190-own', localDate: TUE }), TUE);
+  assert.equal(dayOf({ key: '0190-own' }), undefined);
 });
 
 test('own rows of the day are in the plan, of another day are not, and need no template', () => {

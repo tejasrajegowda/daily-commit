@@ -122,6 +122,11 @@ const prefixOf = (date: LocalDate): string => `t.${date}.`;
 /** The name of a template row on one day. */
 export const instanceKey = (date: LocalDate, tk: string): string => `${prefixOf(date)}${tk}`;
 
+/** The day a kept row is on: the one in its key for a template row, else its own. */
+export function dayOf(row: Pick<BlockRow, 'key' | 'localDate'>): LocalDate | undefined {
+  return row.key.startsWith('t.') ? row.key.slice(2, 12) : row.localDate;
+}
+
 /** The older of two versions first; two that start on one day go by stamp. The id settles what can't tie. */
 function compareVersions(a: ShapeVersion, b: ShapeVersion): number {
   return byText(a.from, b.from) || a.stamp[0] - b.stamp[0] || a.stamp[1] - b.stamp[1] || byText(a.stamp[2], b.stamp[2]) || byText(a.id, b.id);
