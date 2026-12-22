@@ -15,8 +15,19 @@ function shell() {
   const page = new EventTarget();
   const calls: string[] = [];
   const invoke = async <T>(cmd: string): Promise<T> => { calls.push(cmd); return undefined as T; };
-  return { page, calls, port: desktopLock(invoke, page), say: (name: string) => page.dispatchEvent(new Event(name)) };
+  const port = desktopLock(invoke, page);
+  assert.deepEqual(calls.splice(0), ['lock_ready'], 'the shell is told at once that the page listens');
+  return { page, calls, port, say: (name: string) => page.dispatchEvent(new Event(name)) };
 }
+
+test('the page says that it listens only once it does', () => {
+  const page = new EventTarget();
+  let heard = 0;
+  const calls: string[] = [];
+  desktopLock(async <T>(cmd: string): Promise<T> => { calls.push(cmd); if (cmd === 'lock_ready') { heard += 1; page.dispatchEvent(new Event(LEAVE_EVENT)); } return undefined as T; }, page);
+  assert.equal(heard, 1);
+  return quiet().then(() => assert.deepEqual(calls, ['lock_ready', 'lock_done'], 'a leave in that same moment is heard'));
+});
 
 test('the shell saying “left” locks at once, and is answered only when the lock is through', async () => {
   const s = shell();
@@ -84,5 +95,7 @@ test('a page going away (a reload) is a leave too, and a page merely hidden is n
 test('the shell sends the events the page listens for, and has the command the page answers with', () => {
   const rust = readFileSync(join(ROOT, 'desktop/src-tauri/src/lockwatch.rs'), 'utf8');
   for (const name of [LEAVE_EVENT, RESUME_EVENT]) assert.ok(rust.includes(`new CustomEvent('${name}')`), name);
-  assert.deepEqual([...LOCK_COMMANDS], ['lock_done']);
+  assert.deepEqual([...LOCK_COMMANDS], ['lock_ready', 'lock_done']);
+  const main = readFileSync(join(ROOT, 'desktop/src-tauri/src/main.rs'), 'utf8');
+  for (const name of LOCK_COMMANDS) assert.match(main, new RegExp(`fn ${name}\\(`));
 });

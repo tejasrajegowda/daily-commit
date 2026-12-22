@@ -53,7 +53,7 @@ test('the good shell passes, and the constants are the rulings\' (T0-2, T0-3)', 
   assert.deepEqual(ALLOWED_PERMISSIONS, [
     'allow-vault-status', 'allow-vault-enrol', 'allow-vault-unwrap', 'allow-vault-verify-code', 'allow-vault-remove',
     'allow-drive-status', 'allow-drive-unlock', 'allow-drive-lock', 'allow-drive-authorize', 'allow-drive-sign-in', 'allow-drive-list',
-    'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget', 'allow-lock-done',
+    'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget', 'allow-lock-ready', 'allow-lock-done',
   ]);
   assert.deepEqual(PINNED_CRATES, [['tauri', '2.12.7'], ['wry', '0.57.4']]);
 });
@@ -166,29 +166,40 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
     '.on_navigation(|url| walls::allow_navigation(url))',
     '.on_new_window(|_url, _features| NewWindowResponse::Deny)',
     '.initialization_script(walls::STRIP_PAGE_PATHS)',
-    'walls::show_after_smartscreen_off(&window);',
-    'fn page_started(app: &tauri::AppHandle) { door.ask_lock(); }',
+    'let start = match single::start(&folders.app, single::WAIT, single::show)? {};',
+    'let crashes = engine::crash_folder(&environment)?; engine::forget_crashes(&crashes);',
+    '.with_environment(environment)',
+    '.general_autofill_enabled(false)',
+    'walls::show_once_settled(&window, report, tell);',
+    'fn page_started(app: &tauri::AppHandle) { let_go(door, copies); }',
+    'fn let_go<P: KeyProvider>(door: Arc<Door>) { door.ask_lock(); }',
     'if payload.event() == PageLoadEvent::Started { page_started(window.app_handle()); }',
     'let window = builder.build()?; watch_lock(&window, watched, probing)?;',
     'let mut registered = lockwatch::listen(window.hwnd()?.0, sender.clone());',
     'lockwatch::run(&events, idle, look, |act| {});',
     'if let WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = sender.send(lockwatch::Event::Closing); }',
   ].join('\n');
-  const lockwatch = ['pub const IDLE_LIMIT_MS: u64 = 5 * 60 * 1000;', 'SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo('].join('\n');
-  const walls = 's8.SetIsReputationCheckingRequired(false)?;';
+  const lockwatch = ['pub const IDLE_LIMIT_MS: u64 = 5 * 60 * 1000;', 'SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(', 'ShutdownBlockReasonCreate('].join('\n');
+  const walls = ['s8.SetIsReputationCheckingRequired(false)?;', 's3.SetAreBrowserAcceleratorKeysEnabled(false)?;', 'core(webview)?.add_ProcessFailed(&handler, &mut token)'].join('\n');
+  const engine = 'options.set_is_custom_crash_reporting_enabled(true);';
+  const single = 'OpenOptions::new().share_mode(FILE_SHARE_READ)';
   const build = 'const COMMANDS: &[&str] = &[];';
-  assert.deepEqual(sourceProblems({ main, walls, lockwatch, build }), []);
-  for (const gone of ['.on_navigation(', '.on_new_window(', 'STRIP_PAGE_PATHS', 'show_after_smartscreen_off', 'PageLoadEvent::Started', 'ask_lock', 'watch_lock', 'lockwatch::listen', 'lockwatch::run', 'CloseRequested']) {
-    assert.ok(sourceProblems({ main: main.split('\n').filter(l => !l.includes(gone)).join('\n'), walls, lockwatch, build }).length > 0, gone);
-  }
-  for (const line of lockwatch.split('\n')) assert.ok(has(sourceProblems({ main, walls, lockwatch: lockwatch.replace(line, ''), build }), 'lockwatch.rs'), line);
-  assert.ok(has(sourceProblems({ main, walls, lockwatch: lockwatch.replace('5 * 60', '50 * 60'), build }), 'five minutes'));
-  assert.ok(has(sourceProblems({ main: main.replace('api.prevent_close(); ', ''), walls, lockwatch, build }), 'closed window'));
-  assert.ok(has(sourceProblems({ main: main.replace('NewWindowResponse::Deny', 'NewWindowResponse::Allow'), walls, lockwatch, build }), 'new window'));
-  assert.ok(has(sourceProblems({ main, walls: '', lockwatch, build }), 'SmartScreen'));
+  const good = { main, walls, lockwatch, engine, single, build };
+  assert.deepEqual(sourceProblems(good), []);
+  for (const line of main.split('\n')) assert.ok(has(sourceProblems({ ...good, main: main.replace(line, '') }), 'main.rs'), line);
+  for (const line of lockwatch.split('\n')) assert.ok(has(sourceProblems({ ...good, lockwatch: lockwatch.replace(line, '') }), 'lockwatch.rs'), line);
+  for (const line of walls.split('\n')) assert.ok(has(sourceProblems({ ...good, walls: walls.replace(line, '') }), 'walls.rs'), line);
+  assert.ok(has(sourceProblems({ ...good, walls: walls.replaceAll('(false)', '(true)') }), 'SmartScreen'));
+  assert.ok(has(sourceProblems({ ...good, walls: walls.replaceAll('(false)', '(true)') }), 'F5'));
+  assert.ok(has(sourceProblems({ ...good, engine: engine.replace('true', 'false') }), 'reported'));
+  assert.ok(has(sourceProblems({ ...good, single: 'OpenOptions::new()' }), 'second copy'));
+  assert.ok(has(sourceProblems({ ...good, main: main.replace('general_autofill_enabled(false)', 'general_autofill_enabled(true)') }), 'typed'));
+  assert.ok(has(sourceProblems({ ...good, lockwatch: lockwatch.replace('5 * 60', '50 * 60') }), 'five minutes'));
+  assert.ok(has(sourceProblems({ ...good, main: main.replace('api.prevent_close(); ', '') }), 'closed window'));
+  assert.ok(has(sourceProblems({ ...good, main: main.replace('NewWindowResponse::Deny', 'NewWindowResponse::Allow') }), 'new window'));
   // a command the app manifest doesn't declare is allowed by Tauri without any capability: every handled command must be declared
-  assert.ok(has(sourceProblems({ main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, walls, lockwatch, build }), 'vault_unwrap'));
-  assert.deepEqual(sourceProblems({ main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, walls, lockwatch, build: 'const COMMANDS: &[&str] = &["vault_unwrap"];' }), []);
+  assert.ok(has(sourceProblems({ ...good, main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])` }), 'vault_unwrap'));
+  assert.deepEqual(sourceProblems({ ...good, main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, build: 'const COMMANDS: &[&str] = &["vault_unwrap"];' }), []);
 });
 
 test('the desktop page: its meta CSP gains exactly the IPC origin, and every other page rule still holds', () => {
@@ -245,7 +256,7 @@ test('the repo\'s own shell passes its release check', async () => {
   const shell = readShell(ROOT, WRY_DEFAULTS);
   assert.deepEqual(configProblems(shell), []);
   const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
-  assert.deepEqual(sourceProblems({ main: read('desktop/src-tauri/src/main.rs'), walls: read('desktop/src-tauri/src/walls.rs'), lockwatch: read('desktop/src-tauri/src/lockwatch.rs'), build: read('desktop/src-tauri/build.rs') }), []);
+  assert.deepEqual(sourceProblems({ main: read('desktop/src-tauri/src/main.rs'), walls: read('desktop/src-tauri/src/walls.rs'), lockwatch: read('desktop/src-tauri/src/lockwatch.rs'), engine: read('desktop/src-tauri/src/engine.rs'), single: read('desktop/src-tauri/src/single.rs'), build: read('desktop/src-tauri/build.rs') }), []);
   assert.deepEqual(lockProblems(read('desktop/src-tauri/Cargo.lock')), []);
   // the npm pins are exact, never a range
   const pkg = JSON.parse(read('package.json')) as { dependencies: Json; devDependencies: Json };

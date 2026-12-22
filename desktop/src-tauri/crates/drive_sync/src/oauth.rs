@@ -389,6 +389,9 @@ pub fn sign_in_with(
     let mut verifier = random_token();
     let state = random_token();
     let result = (|| {
+        if stop() {
+            return Err(Kind::Refused);
+        }
         open(&auth_url(client, &redirect, &pkce_challenge(&verifier), &state, purpose))?;
         let mut code = wait_for_redirect(listener, &state, timeout, stop).map_err(SignInError::kind)?;
         let tokens = exchange(http, client, &code, &redirect, &verifier);

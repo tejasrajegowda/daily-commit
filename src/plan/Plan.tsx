@@ -290,7 +290,7 @@ function Editor(p: {
       <p className="eb">{habit ? 'Editing' : 'New in Log'}</p>
       <h2 className="t-l" style={{ margin: '6px 0 20px' }}>{habit ? habit.name : 'Something new'}</h2>
       <div className="fgrp"><label className="eb field-l" htmlFor="h-name">Name</label>
-        <input id="h-name" className="inp" value={form.name} maxLength={60} onChange={e => set({ name: e.currentTarget.value })} /></div>
+        <input id="h-name" className="inp" autoComplete="off" value={form.name} maxLength={60} onChange={e => set({ name: e.currentTarget.value })} /></div>
       <div className="fgrp"><label className="eb field-l">What gets recorded</label>
         <div className="seg" style={{ flexWrap: 'wrap' }}>
           {KINDS.map(([k, label]) => <button key={k} type="button" data-a="kind" data-x={k} className={form.kind === k ? 'on' : ''} disabled={habit !== undefined && form.kind !== k} onClick={() => set({ kind: k })}>{label}</button>)}

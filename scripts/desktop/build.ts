@@ -137,8 +137,8 @@ async function probe(env: Record<string, string>): Promise<number> {
   const code = report.exitCode;
   if (code === undefined) { console.log(`probe: no verdict after ${PROBE_TIMEOUT_S} s; the app's tree was stopped`); return 1; }
   if (!existsSync(result)) { console.log(`probe: exit ${code} with no verdict file`); return 1; }
-  const verdict = JSON.parse(readFileSync(result, 'utf8')) as { pass?: boolean; csp?: number; kinds?: Record<string, number>; origin_ok?: boolean; filled?: boolean; smartscreen_off?: boolean; problems?: string[] };
-  console.log(`probe: exit ${code} after ${((Date.now() - started) / 1000).toFixed(1)} s; csp violations ${verdict.csp ?? '?'} ${JSON.stringify(verdict.kinds ?? {})}; origin ok ${verdict.origin_ok}; page drawn ${verdict.filled}; smartscreen off ${verdict.smartscreen_off}`);
+  const verdict = JSON.parse(readFileSync(result, 'utf8')) as { pass?: boolean; csp?: number; kinds?: Record<string, number>; origin_ok?: boolean; filled?: boolean; smartscreen_off?: boolean; browser_keys_off?: boolean; problems?: string[] };
+  console.log(`probe: exit ${code} after ${((Date.now() - started) / 1000).toFixed(1)} s; csp violations ${verdict.csp ?? '?'} ${JSON.stringify(verdict.kinds ?? {})}; origin ok ${verdict.origin_ok}; page drawn ${verdict.filled}; smartscreen off ${verdict.smartscreen_off}; reload keys off ${verdict.browser_keys_off}`);
   for (const p of verdict.problems ?? []) console.log(`  probe problem: ${p}`);
   return code === 0 && verdict.pass === true ? 0 : 1;
 }

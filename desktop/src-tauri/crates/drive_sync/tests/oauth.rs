@@ -220,3 +220,13 @@ fn secrets_never_print() {
     assert!(!format!("{s:?}").contains("very"));
     assert!(!format!("{:?}", client()).contains("test-secret"));
 }
+
+#[test]
+fn a_sign_in_stopped_before_it_began_never_opens_the_browser() {
+    let mut opened = 0;
+    let got = sign_in_with(&FakeHttp::new(), &client(), &DRIVE, Duration::from_secs(10), &|| true, &mut |_url: &str| {
+        opened += 1;
+        Ok(())
+    });
+    assert_eq!((got.err(), opened), (Some(Kind::Refused), 0));
+}

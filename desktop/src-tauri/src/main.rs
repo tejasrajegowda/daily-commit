@@ -5,8 +5,10 @@
 // a window app: no console window in a release build
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod engine;
 mod lockwatch;
 mod probe;
+mod single;
 mod walls;
 
 use base64::Engine;
@@ -16,8 +18,9 @@ use drive_sync::error::Kind;
 use drive_sync::http::UreqHttp;
 use drive_sync::oauth::{self, Client, DRIVE, Secret};
 use hello_keys::hello::WindowsHello;
-use hello_keys::{KeyStore, StoreError, wire};
+use hello_keys::{KeyProvider, KeyStore, StoreError, wire};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -216,11 +219,22 @@ fn lock_done(lock: State<'_, LockWatch>) {
     let _ = lock.0.send(lockwatch::Event::LockDone);
 }
 
+/// The page listens: from now on it must answer when the app is left.
+#[tauri::command]
+fn lock_ready(lock: State<'_, LockWatch>) {
+    let _ = lock.0.send(lockwatch::Event::Ready);
+}
+
+/// Where the web engine keeps what it writes about a crash.
+struct Crashes(PathBuf);
+
 /// Starts the watch over the built window, on the window's own thread. A probe start has nobody at the keyboard, so
 /// there the time without input counts for nothing.
 fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>, probing: bool) -> tauri::Result<()> {
     let sender = window.state::<LockWatch>().0.clone();
-    let mut registered = lockwatch::listen(window.hwnd()?.0, sender.clone()).map_err(std::io::Error::other)?;
+    let end: Arc<lockwatch::End> = Arc::default();
+    let helper = lockwatch::helper_window().ok_or_else(|| std::io::Error::other("the framework's helper window isn't there"))?;
+    let mut registered = lockwatch::listen(window.hwnd()?.0, Some(helper), sender.clone(), end.clone()).map_err(std::io::Error::other)?;
     let hidden = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
@@ -234,7 +248,7 @@ fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>,
         let idle = || if probing { 0 } else { lockwatch::idle_now() };
         let mut listening = false;
         let look = || listening = listening || registered();
-        lockwatch::run(&events, idle, look, |act| match act {
+        lockwatch::run(&events, &end, idle, look, |act| match act {
             lockwatch::Act::TellLeave => drop(window.eval(lockwatch::TELL_LEAVE)),
             lockwatch::Act::TellResume => drop(window.eval(lockwatch::TELL_RESUME)),
             lockwatch::Act::Forget => {
@@ -254,28 +268,70 @@ fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>,
     Ok(())
 }
 
-/// The page starts over (a reload, F5 included): it comes back locked, with nothing of the last one, so nothing of it is
-/// held here either. Off the window's thread, since a Hello prompt may hold the copies for a while.
+/// The page starts over (loaded anew): it comes back locked, with nothing of the last one, so nothing of it is held here
+/// either. Off the window's thread, since a Hello prompt may hold the copies for a while, and each on its own, since the
+/// door waits for a call that is out on the network and the last page's key must not.
 fn page_started(app: &tauri::AppHandle) {
-    let (door, copies) = (app.state::<DriveState>().0.clone(), app.state::<Vault>().0.clone());
-    door.ask_lock();
     let _ = app.state::<LockWatch>().0.send(lockwatch::Event::PageStarted);
-    std::thread::spawn(move || {
-        door.lock();
-        copies.lock().unwrap_or_else(|e| e.into_inner()).forget_waiting();
+    let_go(app.state::<DriveState>().0.clone(), app.state::<Vault>().0.clone());
+}
+
+/// Lets go of all that is held for a page: Drive's tokens, and a key still waiting for its first use.
+fn let_go<P: KeyProvider + Send + 'static>(door: Arc<Door>, copies: Arc<Mutex<KeyStore<P>>>) {
+    door.ask_lock();
+    std::thread::spawn(move || copies.lock().unwrap_or_else(|e| e.into_inner()).forget_waiting());
+    std::thread::spawn(move || door.lock());
+}
+
+/// The page's process, or the engine, went: the watch decides what comes next, and what the crash wrote goes too, once
+/// the engine has had time to write it.
+fn page_died(app: &tauri::AppHandle, what: walls::Died) {
+    app.state::<DriveState>().0.ask_lock();
+    let _ = app.state::<LockWatch>().0.send(match what {
+        walls::Died::Page => lockwatch::Event::PageDied,
+        walls::Died::Engine => lockwatch::Event::EngineDied,
     });
+    let crashes = app.state::<Crashes>().0.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        engine::forget_crashes(&crashes);
+    });
+}
+
+/// The two folders of this start: the app's own files', and the web engine's.
+struct Folders {
+    app: PathBuf,
+    engine: PathBuf,
+}
+
+/// A probe start keeps both in its throwaway folder. So does any other check: it names a folder for the web engine in
+/// the engine's own variable, which the engine obeys by itself, and the app's files go along. A check never touches the
+/// real record, nor anything beside it.
+fn folders(app: &tauri::App, probe: Option<&PathBuf>) -> tauri::Result<Folders> {
+    if let Some(folder) = probe {
+        return Ok(Folders { app: folder.join("vault"), engine: folder.join("webview") });
+    }
+    if let Some(folder) = std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        return Ok(Folders { app: folder.join("app"), engine: folder });
+    }
+    let own = app.path().app_local_data_dir()?;
+    Ok(Folders { app: own.clone(), engine: own })
 }
 
 fn main() {
     let probe_folder = probe::folder();
     tauri::Builder::default()
         .setup(move |app| {
-            // a probe start keeps even its (unused) copy file in its throwaway folder
-            let copies = match &probe_folder {
-                Some(folder) => folder.join("vault"),
-                None => app.path().app_local_data_dir()?,
+            let folders = folders(app, probe_folder.as_ref())?;
+            match single::start(&folders.app, single::WAIT, single::show)? {
+                single::Start::First(only) => app.manage(only),
+                single::Start::Shown => std::process::exit(0),
+                single::Start::Elsewhere => {
+                    single::say_elsewhere();
+                    std::process::exit(0);
+                }
             };
-            app.manage(Vault(Arc::new(Mutex::new(KeyStore::new(WindowsHello, copies.join(COPIES_FILE), HELLO_KEY_NAME)))));
+            app.manage(Vault(Arc::new(Mutex::new(KeyStore::new(WindowsHello, folders.app.join(COPIES_FILE), HELLO_KEY_NAME)))));
             let drive = Drive::new(Arc::new(UreqHttp::system()), Client::built(), Box::new(RealPause), Box::new(RealClock::new()));
             app.manage(DriveState(Arc::new(Door::new(drive))));
             let (events, watched) = channel();
@@ -288,16 +344,24 @@ fn main() {
                 .find(|w| w.label == walls::MAIN)
                 .cloned()
                 .ok_or("tauri.conf.json has no main window")?;
+            let args = cfg.additional_browser_args.as_deref().ok_or("tauri.conf.json has no browser arguments")?;
+            let environment = engine::environment(&folders.engine, args)?;
+            let crashes = engine::crash_folder(&environment)?;
+            engine::forget_crashes(&crashes);
+            app.manage(Crashes(crashes));
             let mut builder = WebviewWindowBuilder::from_config(app.handle(), &cfg)?
+                .with_environment(environment)
+                .data_directory(folders.engine)
+                .general_autofill_enabled(false) // or the engine keeps what was typed, outside the record
                 .initialization_script(walls::STRIP_PAGE_PATHS)
                 .on_navigation(|url| walls::allow_navigation(url))
                 .on_new_window(|_url, _features| NewWindowResponse::Deny);
 
-            let smartscreen: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
-            if let Some(folder) = &probe_folder {
-                builder = builder.data_directory(folder.join("webview")).initialization_script(probe::COUNT_SCRIPT);
+            let settled: Arc<Mutex<walls::Settled>> = Arc::default();
+            if probe_folder.is_some() {
+                builder = builder.initialization_script(probe::COUNT_SCRIPT);
             }
-            let (probing, seen) = (probe_folder.clone(), smartscreen.clone());
+            let (probing, seen) = (probe_folder.clone(), settled.clone());
             builder = builder.on_page_load(move |window, payload| {
                 if payload.event() == PageLoadEvent::Started {
                     page_started(window.app_handle());
@@ -324,15 +388,88 @@ fn main() {
 
             let window = builder.build()?;
             watch_lock(&window, watched, probe_folder.is_some())?;
-            walls::show_after_smartscreen_off(&window, move |after| {
-                *smartscreen.lock().unwrap_or_else(|e| e.into_inner()) = after;
-            });
+            let handle = app.handle().clone();
+            walls::show_once_settled(
+                &window,
+                move |after| *settled.lock().unwrap_or_else(|e| e.into_inner()) = after,
+                move |what| page_died(&handle, what),
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             vault_status, vault_enrol, vault_unwrap, vault_verify_code, vault_remove, drive_status, drive_unlock, drive_lock, drive_authorize,
-            drive_sign_in, drive_list, drive_generate_ids, drive_create, drive_update, drive_read, drive_remove, drive_forget, lock_done
+            drive_sign_in, drive_list, drive_generate_ids, drive_create, drive_update, drive_read, drive_remove, drive_forget, lock_ready, lock_done
         ])
         .run(tauri::generate_context!())
         .expect("the Windows app failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drive_sync::drive::{Clock, Pause};
+    use drive_sync::http::{Http, NetFail, Response};
+    use drive_sync::routes::Request;
+    use hello_keys::{Flavour, MASTER_BYTES, Mode, Opened, SignOutcome};
+
+    /// A network that holds its one call until told.
+    struct Held {
+        reached: Mutex<Sender<()>>,
+        go: Mutex<Receiver<()>>,
+    }
+    impl Http for Held {
+        fn send(&self, _request: &Request) -> Result<Response, NetFail> {
+            self.reached.lock().unwrap().send(()).unwrap();
+            self.go.lock().unwrap().recv_timeout(Duration::from_secs(20)).unwrap();
+            Ok(Response { status: 500, body: Vec::new() })
+        }
+    }
+    struct Still;
+    impl Clock for Still {
+        fn now_ms(&self) -> u64 {
+            0
+        }
+    }
+    impl Pause for Still {
+        fn sleep(&self, _ms: u64) {}
+    }
+    /// A Hello that always agrees.
+    struct Agrees;
+    impl KeyProvider for Agrees {
+        fn supported(&self) -> bool {
+            true
+        }
+        fn open_or_create_and_sign(&self, _name: &str, challenge: &[u8; 32]) -> SignOutcome {
+            SignOutcome::Signed(challenge.repeat(8).into())
+        }
+        fn open_and_sign(&self, name: &str, challenge: &[u8; 32]) -> SignOutcome {
+            self.open_or_create_and_sign(name, challenge)
+        }
+        fn delete(&self, _name: &str) {}
+    }
+
+    #[test]
+    fn a_page_that_starts_over_finds_no_key_waiting_even_while_a_call_is_out() {
+        let ((reached, at), (go, wait)) = (channel(), channel());
+        let http = Arc::new(Held { reached: Mutex::new(reached), go: Mutex::new(wait) });
+        let door = Arc::new(Door::new(Drive::new(http, Some(Client::new("cid", "csecret")), Box::new(Still), Box::new(Still))));
+        door.call(door.now(), |d| {
+            d.unlock(&DRIVE, Secret::new("RT-1"));
+            Ok(())
+        })
+        .unwrap();
+        let (one, asked) = (door.clone(), door.now());
+        let call = std::thread::spawn(move || one.call(asked, |d| d.authorize(&DRIVE).map(|_| ())));
+        at.recv_timeout(Duration::from_secs(5)).unwrap(); // out on the network, holding the door
+        let folder = std::env::temp_dir().join("dc-desktop-shell").join(std::process::id().to_string());
+        let copies = Arc::new(Mutex::new(KeyStore::new(Agrees, folder.join(COPIES_FILE), "dc-test")));
+        copies.lock().unwrap().enrol(Mode::PhoneLock, Flavour::Master, &mut vec![7; MASTER_BYTES]).unwrap();
+        let_go(door, copies.clone());
+        std::thread::sleep(Duration::from_millis(300));
+        // the copy itself is written only once it has opened, so only a key still waiting could come back
+        let got = copies.lock().unwrap().unwrap(Mode::PhoneLock);
+        go.send(()).unwrap();
+        let _ = call.join();
+        assert!(!matches!(got, Ok(Opened::Key(_))), "the last page's key was still there");
+    }
 }

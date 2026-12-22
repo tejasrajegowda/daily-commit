@@ -2,7 +2,7 @@
 // The page gets no network of its own: one origin (https://tauri.localhost), one exact content policy, no plugin
 // that reaches the network, the disk or the shell, no capability beyond the app's own commands, WebView2's own
 // defaults kept with WebRTC and a proxy that leads nowhere, navigation and new windows refused in code, and
-// SmartScreen off before the window shows. The desktop copy of the built page is checked by the same rules as
+// SmartScreen and the browser's own keys off before the window shows. The desktop copy of the built page is checked by the same rules as
 // the phone's, with the IPC origin as the only addition.
 // Task 7.3: the PC's one network part is the drive_sync crate: an HTTP or TLS crate reached from anywhere else, or a
 // Windows network feature named anywhere else, is refused; the OAuth client id is in the built app and in no
@@ -29,8 +29,8 @@ export const ALLOWED_PERMISSIONS: readonly string[] = [
   // the Drive, the app's one network part (Task 7.3)
   'allow-drive-status', 'allow-drive-unlock', 'allow-drive-lock', 'allow-drive-authorize', 'allow-drive-sign-in', 'allow-drive-list',
   'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget',
-  // the page's answer that it has locked (Task 7.4)
-  'allow-lock-done',
+  // the page's word that it listens, and its answer that it has locked (Task 7.4)
+  'allow-lock-ready', 'allow-lock-done',
 ];
 /** The one crate that may reach the network (design §7.4). */
 export const NETWORK_CRATE = 'drive_sync';
@@ -69,7 +69,7 @@ export function configProblems(files: ShellFiles): string[] {
   const app = obj(conf.app) ?? {};
   const security = obj(app.security) ?? {};
 
-  // the window: one, built by the shell's code with its hooks, hidden until SmartScreen is off
+  // the window: one, built by the shell's code with its hooks, hidden until its settings hold
   const windows = Array.isArray(app.windows) ? app.windows.map(obj) : [];
   const main = windows.find(w => w?.label === MAIN);
   if (windows.length > 1) problems.push(`tauri.conf.json: ${windows.length} windows (one window only: Tauri would make the others without the walls)`);
@@ -77,7 +77,7 @@ export function configProblems(files: ShellFiles): string[] {
   else {
     if (main.useHttpsScheme !== true) problems.push('tauri.conf.json: useHttpsScheme is not true (the origin must stay https://tauri.localhost)');
     if (main.create !== false) problems.push('tauri.conf.json: the main window is not create: false (the shell\'s code must build it with the navigation and new-window walls)');
-    if (main.visible !== false) problems.push('tauri.conf.json: the main window is not visible: false (it shows only after SmartScreen is off)');
+    if (main.visible !== false) problems.push('tauri.conf.json: the main window is not visible: false (it shows only once its settings hold)');
     problems.push(...argsProblems(main.additionalBrowserArgs, files.wryFeatures));
   }
 
@@ -176,23 +176,39 @@ export function lockProblems(lock: string): string[] {
 
 /**
  * The hooks no config can hold, read from the Rust source: navigation and new windows refused in code, the
- * page's peer-connection paths stripped before its scripts, the window shown only after SmartScreen is off, nothing
- * of an unlocked page kept by the shell when the page starts over (a reload), the lock's watch on the window from the
- * start with a closed window waiting for it (Task 7.4), and every command the app handles declared in its manifest (Tauri lets an undeclared command through any capability).
+ * page's peer-connection paths stripped before its scripts, the window shown only once SmartScreen and the browser's own
+ * keys (F5) are off, one app on one record, no crash report to anybody, nothing typed kept by the engine, nothing of an
+ * unlocked page kept by the shell when the page starts over (a reload), the lock's watch on the window from the start with
+ * a closed window and the end of a session waiting for it (Task 7.4), and every command the app handles declared in its
+ * manifest (Tauri lets an undeclared command through any capability).
  */
-export function sourceProblems(src: { readonly main: string; readonly walls: string; readonly lockwatch: string; readonly build: string }): string[] {
+export interface ShellSource {
+  readonly main: string;
+  readonly walls: string;
+  readonly lockwatch: string;
+  readonly engine: string;
+  readonly single: string;
+  readonly build: string;
+}
+export function sourceProblems(src: ShellSource): string[] {
   const problems: string[] = [];
   if (!/\.on_navigation\(\s*\|[^|]*\|\s*walls::allow_navigation\(/.test(src.main)) problems.push('main.rs: navigation is not checked by walls::allow_navigation');
   const newWindow = /\.on_new_window\(([^)]*\)?[^)]*)\)/.exec(src.main);
   if (!newWindow || !/NewWindowResponse::Deny/.test(newWindow[0]) || /Allow/.test(newWindow[0])) problems.push('main.rs: a new window is not always refused');
   if (!/\.initialization_script\(\s*walls::STRIP_PAGE_PATHS\s*\)/.test(src.main)) problems.push('main.rs: the page paths are not stripped before the page runs (walls::STRIP_PAGE_PATHS)');
-  if (!/PageLoadEvent::Started\s*\{\s*page_started\(/.test(src.main) || !/fn page_started\([^{]*\{[^}]*\.ask_lock\(\)/.test(src.main)) problems.push('main.rs: a page that starts over does not lock the shell (page_started)');
-  if (!/walls::show_after_smartscreen_off\(/.test(src.main)) problems.push('main.rs: the window is not shown through walls::show_after_smartscreen_off');
+  if (!/PageLoadEvent::Started\s*\{\s*page_started\(/.test(src.main) || !/fn page_started\([^{]*\{[^}]*let_go\(/.test(src.main) || !/fn let_go[^{]*\{[^}]*\.ask_lock\(\)/.test(src.main)) problems.push('main.rs: a page that starts over does not lock the shell (page_started)');
+  if (!/walls::show_once_settled\(/.test(src.main)) problems.push('main.rs: the window is not shown through walls::show_once_settled');
   if (!/SetIsReputationCheckingRequired\(\s*false\s*\)/.test(src.walls)) problems.push('walls.rs: SmartScreen is never turned off');
+  if (!/SetAreBrowserAcceleratorKeysEnabled\(\s*false\s*\)/.test(src.walls)) problems.push('walls.rs: the browser\'s own keys are never turned off (F5 loads the page anew under what is typed)');
+  if (!/add_ProcessFailed\(/.test(src.walls)) problems.push('walls.rs: a page whose process goes is never heard of');
+  if (!/match single::start\(&folders\.app,/.test(src.main) || !/share_mode\(FILE_SHARE_READ\)/.test(src.single)) problems.push('main.rs: a second copy may open the same record (single::start)');
+  if (!/\.with_environment\(environment\)/.test(src.main) || !/set_is_custom_crash_reporting_enabled\(true\)/.test(src.engine)) problems.push('main.rs: a crash of the web engine may be reported (engine::environment)');
+  if (!/engine::crash_folder\(&environment\)\?;\s*engine::forget_crashes\(/.test(src.main)) problems.push('main.rs: what a crash left is not removed at the start (engine::forget_crashes)');
+  if (!/\.general_autofill_enabled\(false\)/.test(src.main)) problems.push('main.rs: the web engine may keep what is typed (general_autofill_enabled)');
   if (!/builder\.build\(\)\?;\s*watch_lock\(&window,/.test(src.main) || !/lockwatch::listen\(/.test(src.main) || !/lockwatch::run\(/.test(src.main)) problems.push('main.rs: the lock\'s watch does not start with the window (watch_lock)');
   if (!/CloseRequested\s*\{[^}]*\}\s*=\s*event\s*\{\s*api\.prevent_close\(\);[^}]*Event::Closing\)/.test(src.main)) problems.push('main.rs: a closed window does not wait for the page to lock');
   if (!/IDLE_LIMIT_MS: u64 = 5 \* 60 \* 1000;/.test(src.lockwatch)) problems.push('lockwatch.rs: the time without input is not five minutes (P11)');
-  for (const call of ['SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(']) {
+  for (const call of ['SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(', 'ShutdownBlockReasonCreate(']) {
     if (!src.lockwatch.includes(call)) problems.push(`lockwatch.rs: ${call.slice(0, -1)} is gone`);
   }
   const declared = new Set([...(/const COMMANDS: &\[&str\] = &\[([^\]]*)\]/.exec(src.build)?.[1] ?? '').matchAll(/"([^"]+)"/g)].map(m => m[1]));
@@ -391,7 +407,7 @@ export function shellProblems(root: string): string[] {
   return [
     ...configProblems(readShell(root, installedWryFeatures(lock))),
     ...lockProblems(lock),
-    ...sourceProblems({ main: read('src/main.rs'), walls: read('src/walls.rs'), lockwatch: read('src/lockwatch.rs'), build: read('build.rs') }),
+    ...sourceProblems({ main: read('src/main.rs'), walls: read('src/walls.rs'), lockwatch: read('src/lockwatch.rs'), engine: read('src/engine.rs'), single: read('src/single.rs'), build: read('build.rs') }),
     ...networkProblems(root),
     ...(existsSync(dist) ? desktopPageProblems(readBuilt(dist)) : ['desktop/dist: missing (node scripts/desktop/build.ts writes it)']),
   ];

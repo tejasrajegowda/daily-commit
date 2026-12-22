@@ -116,3 +116,26 @@ fn a_sign_in_a_lock_overtakes_ends_and_keeps_nothing() {
     assert_eq!(d.call(d.now(), |x| Ok(x.holds(&DRIVE))), Ok(false));
     assert!(http.sent().is_empty());
 }
+
+#[test]
+fn a_sign_in_that_a_lock_overtook_in_the_queue_never_opens_the_browser() {
+    let (d, fake, at, go) = held();
+    fake.ok(200, &token_json("AT-1", None));
+    let (one, asked) = (d.clone(), d.now());
+    let call = std::thread::spawn(move || one.call(asked, |x| x.authorize(&DRIVE).map(|_| ())));
+    at.recv_timeout(Duration::from_secs(10)).unwrap(); // a call is out: the sign-in waits for its turn
+    let (two, asked) = (d.clone(), d.now());
+    let sign_in = std::thread::spawn(move || {
+        let mut opened = 0;
+        let got = two.sign_in(asked, &DRIVE, Duration::from_secs(10), &mut |_url| {
+            opened += 1;
+            Err(Kind::Refused)
+        });
+        (got.err(), opened)
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    d.ask_lock();
+    go.send(()).unwrap();
+    let _ = call.join();
+    assert_eq!(sign_in.join().unwrap(), (Some(Kind::Refused), 0));
+}
