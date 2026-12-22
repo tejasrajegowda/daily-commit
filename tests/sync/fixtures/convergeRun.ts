@@ -4,8 +4,8 @@
 // while its app doesn't know reminders, then updates it, checks they converged, and carries on for a while before
 // the last exchange. Reports what the run met (coverage, counts, time) as plain data, or the failure as text.
 // Invented data only.
-import { parentPort, workerData } from 'node:worker_threads';
 import { assertConverged, assertOlderWaits, coverageOf, makeSim, runDays, settle, updateApp, type Coverage, type DeviceKind, type Sim } from '../sim.ts';
+import { answer } from './inWorker.ts';
 
 /** How long a run carries on after an older device's update. */
 const AFTER_UPDATE_DAYS = 15;
@@ -54,11 +54,4 @@ export async function convergeRun(job: ConvergeJob): Promise<ConvergeReport> {
   return { coverage, stats: sim.stats, tally: sim.tally, ms: Date.now() - started, waited, waitedWipes };
 }
 
-// as a worker: run the job it was started with and post the report, or the failure as text (a long diff cut short)
-if (parentPort && workerData !== null && typeof workerData === 'object' && 'kinds' in workerData) {
-  const port = parentPort;
-  convergeRun(workerData as ConvergeJob).then(
-    report => port.postMessage({ report }),
-    (e: unknown) => port.postMessage({ failed: (e instanceof Error ? e.stack ?? e.message : String(e)).slice(0, 12_000) }),
-  );
-}
+answer(convergeRun);

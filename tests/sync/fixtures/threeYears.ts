@@ -30,15 +30,13 @@ import type { HabitRecord } from '../../../src/record/model.ts';
 import { firstRun } from '../../../src/record/ops/firstRun.ts';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { SETTINGS, VAULT, WRAPPERS, testClock } from '../../record/fixtures.ts';
-import { soon, stubCipher } from '../../record/stubCipher.ts';
+import { stubCipher } from '../../record/stubCipher.ts';
 import { stubBackup } from '../../record/stubBackup.ts';
+import { working } from './inWorker.ts';
 import { guarded, guardedBackup } from '../../record/txGuard.ts';
 
-/**
- * The stand-in cipher for a long run: it answers on the next turn of the event loop, as the usual one does, but
- * without a timer, whose minimum delay (up to ~16 ms on Windows) would make thousands of writes take many minutes.
- */
-export const quickCipher = (): RowCipher => guarded(stubCipher(undefined, soon));
+/** The stand-in cipher, guarded. */
+export const quickCipher = (): RowCipher => guarded(stubCipher());
 
 /**
  * A fresh in-memory database for a long run. fake-indexeddb keeps every transaction it ever ran and looks through
@@ -47,7 +45,7 @@ export const quickCipher = (): RowCipher => guarded(stubCipher(undefined, soon))
  * counts them as done). And when a row is overwritten, fake-indexeddb finds its old index entries by walking every
  * entry of every index, so each overwrite costs more as the tables grow; here each index also keeps its entries by
  * row key (`indexedByRow`), so they are found directly. Storage behaves exactly as before; only the test database's
- * own bookkeeping is kept short.
+ * own bookkeeping is kept short. Each transaction is also a sign that a run in a worker is getting on (`working`).
  */
 export async function longRunDb(name = 'daily-commit-long-run'): Promise<RecordDb> {
   const db = openDb({ name, indexedDB: new IDBFactory(), IDBKeyRange });
@@ -56,6 +54,7 @@ export async function longRunDb(name = 'daily-commit-long-run'): Promise<RecordD
   const list = raw.transactions;
   const push = list.push.bind(list);
   list.push = (...added) => {
+    working();
     for (let i = list.length - 1; i >= 0; i--) if (list[i]!._state === 'finished') list.splice(i, 1);
     return push(...added);
   };

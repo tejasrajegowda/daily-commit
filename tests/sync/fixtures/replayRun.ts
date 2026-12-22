@@ -2,7 +2,6 @@
 // run side by side: writes the seed's three-year record, replays every line of it into an empty record through
 // `apply`, and reports what it found as plain data: every row that differs, both open models, what the generator
 // did, and sizes and timings. It judges nothing; the test does, by design §5.1's exceptions. Invented data only.
-import { parentPort, workerData } from 'node:worker_threads';
 import assert from 'node:assert/strict';
 import type { SyncedTable } from '../../../src/record/db.ts';
 import { openRecord, type RecordCore } from '../../../src/record/core.ts';
@@ -15,6 +14,7 @@ import { stubBackup } from '../../record/stubBackup.ts';
 import { guardedBackup } from '../../record/txGuard.ts';
 import { longRunDb, quickCipher, threeYears, type Device, type Tally } from './threeYears.ts';
 import { readRows, type ReadRow } from './rows.ts';
+import { answer, working } from './inWorker.ts';
 
 export type { ReadRow } from './rows.ts';
 
@@ -53,6 +53,7 @@ async function differences(stored: RecordCore, replayed: RecordCore, a: Map<stri
   const logged = new Set((await stored.db.changes.toArray()).flatMap(r => (r.ref !== undefined ? [r.ref] : [])));
   const out: Difference[] = [];
   for (const ref of new Set([...a.keys(), ...b.keys()])) {
+    working();
     const x = a.get(ref), y = b.get(ref);
     let same = x !== undefined && y !== undefined;
     if (same) {
@@ -128,11 +129,4 @@ export async function replayRun(job: ReplayJob): Promise<ReplayReport> {
   };
 }
 
-// as a worker: run the job it was started with and post the report, or the failure as text
-if (parentPort && workerData !== null && typeof workerData === 'object') {
-  const port = parentPort;
-  replayRun(workerData as ReplayJob).then(
-    report => port.postMessage({ report }),
-    (e: unknown) => port.postMessage({ failed: e instanceof Error ? e.stack ?? e.message : String(e) }),
-  );
-}
+answer(replayRun);

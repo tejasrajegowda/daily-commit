@@ -5,7 +5,6 @@
 // worker thread (fixtures/replayRun.ts), so the five run side by side; the judging is all here. Invented data only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Worker } from 'node:worker_threads';
 import Dexie from 'dexie';
 import { SCHEMAS, SYNCED, type RecordDb } from '../../src/record/db.ts';
 import { MIGRATIONS } from '../../src/record/migrations.ts';
@@ -13,6 +12,7 @@ import type { Model } from '../../src/record/model.ts';
 import { addDays } from '../../src/rules/dates.ts';
 import { freshDb } from '../record/helpers.ts';
 import { longRunDb, seeded } from './fixtures/threeYears.ts';
+import { inWorker, LONG_RUN } from './fixtures/inWorker.ts';
 import type { Difference, ReadRow, ReplayJob, ReplayReport } from './fixtures/replayRun.ts';
 
 /**
@@ -106,24 +106,11 @@ const SEEDS: readonly { readonly seed: number; readonly preLogDays: number }[] =
 
 const DAYS = Number(process.env.REPLAY_DAYS ?? 3 * 365);
 
-/** Runs one seed in its own worker thread and gives its report. */
-function inWorker(job: ReplayJob): Promise<ReplayReport> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./fixtures/replayRun.ts', import.meta.url), { workerData: job });
-    worker.once('message', (m: { readonly report?: ReplayReport; readonly failed?: string }) => {
-      void worker.terminate();
-      if (m.report) resolve(m.report); else reject(new Error(`seed ${job.seed}: ${m.failed}`));
-    });
-    worker.once('error', reject);
-    worker.once('exit', code => reject(new Error(`seed ${job.seed}: the worker stopped (${code}) without a report`)));
-  });
-}
-
 /** Every seed's run, all started together the first time one is asked for. */
 let runs: Map<number, Promise<ReplayReport>> | undefined;
 function runOf(seed: number): Promise<ReplayReport> {
   runs ??= new Map(SEEDS.map(s => {
-    const run = inWorker({ seed: s.seed, preLogDays: s.preLogDays, days: DAYS });
+    const run = inWorker<ReplayJob, ReplayReport>(new URL('./fixtures/replayRun.ts', import.meta.url), { seed: s.seed, preLogDays: s.preLogDays, days: DAYS }, `seed ${s.seed}`);
     run.catch(() => undefined);   // each test awaits its own; one failing never leaves another's rejection unheard
     return [s.seed, run] as const;
   }));
@@ -131,7 +118,7 @@ function runOf(seed: number): Promise<ReplayReport> {
 }
 
 for (const { seed, preLogDays } of SEEDS) {
-  test(`seed ${seed}: replaying every line from an empty record gives the stored rows${preLogDays > 0 ? `, the record starting ${preLogDays} days before the log` : ''}`, async t => {
+  test(`seed ${seed}: replaying every line from an empty record gives the stored rows${preLogDays > 0 ? `, the record starting ${preLogDays} days before the log` : ''}`, LONG_RUN, async t => {
     const report = await runOf(seed);
 
     // every difference is one of design §5.1's exceptions, by name

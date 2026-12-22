@@ -10,7 +10,6 @@
 // their wipes, and after its update converges with the others. Invented data only.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Worker } from 'node:worker_threads';
 import type { Model } from '../../src/record/model.ts';
 import { restMarks } from '../../src/record/mapping.ts';
 import { planKeepsRun, restDayCounts } from '../../src/record/counted.ts';
@@ -22,6 +21,7 @@ import { deleteCue, saveCue } from '../../src/record/ops/cues.ts';
 import { addDays } from '../../src/rules/dates.ts';
 import { readRows } from './fixtures/rows.ts';
 import type { ConvergeJob, ConvergeReport } from './fixtures/convergeRun.ts';
+import { inWorker, LONG_RUN } from './fixtures/inWorker.ts';
 import { assertConverged, assertOlderWaits, deliver, makeSim, restart, settle, updateApp, type DeviceKind, type Sim, type SimDevice } from './sim.ts';
 import { waitingCount } from '../../src/record/waiting.ts';
 
@@ -39,24 +39,11 @@ const RUNS: readonly ConvergeJob[] = [
   { kinds: ['full', 'older', 'words-off'], seed: 402, days: 45 },
 ];
 
-/** Runs one job in its own worker thread and gives its report. */
-function inWorker(job: ConvergeJob): Promise<ConvergeReport> {
-  return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL('./fixtures/convergeRun.ts', import.meta.url), { workerData: job });
-    worker.once('message', (m: { readonly report?: ConvergeReport; readonly failed?: string }) => {
-      void worker.terminate();
-      if (m.report) resolve(m.report); else reject(new Error(`${job.kinds.join('+')} seed ${job.seed}: ${m.failed}`));
-    });
-    worker.once('error', reject);
-    worker.once('exit', code => reject(new Error(`${job.kinds.join('+')} seed ${job.seed}: the worker stopped (${code}) without a report`)));
-  });
-}
-
 /** Every run, all started together the first time one is asked for. */
 let runs: Promise<ConvergeReport>[] | undefined;
 function runsStarted(): Promise<ConvergeReport>[] {
   runs ??= RUNS.map(job => {
-    const run = inWorker(job);
+    const run = inWorker<ConvergeJob, ConvergeReport>(new URL('./fixtures/convergeRun.ts', import.meta.url), job, `${job.kinds.join('+')} seed ${job.seed}`);
     run.catch(() => undefined);   // each test awaits its own; one failing never leaves another's rejection unheard
     return run;
   });
@@ -64,7 +51,7 @@ function runsStarted(): Promise<ConvergeReport>[] {
 }
 
 for (const [i, job] of RUNS.entries()) {
-  test(`${job.kinds.length} devices (${job.kinds.join(', ')}), seed ${job.seed}, ${job.days} days: after a full exchange they hold one record`, async t => {
+  test(`${job.kinds.length} devices (${job.kinds.join(', ')}), seed ${job.seed}, ${job.days} days: after a full exchange they hold one record`, LONG_RUN, async t => {
     const report = await runsStarted()[i]!;
     assert.ok(report.stats.repeats > 0, 'lines were sent again');
     assert.ok(report.coverage.longestOffline >= 2, 'a device was offline for days');
@@ -73,7 +60,7 @@ for (const [i, job] of RUNS.entries()) {
   });
 }
 
-test('together, the random runs met concurrent changes of every rule kind, wipes, reorders and reminder privacy switches', async () => {
+test('together, the random runs met concurrent changes of every rule kind, wipes, reorders and reminder privacy switches', LONG_RUN, async () => {
   const reports = await Promise.all(runsStarted());
   const kinds = new Set(reports.flatMap(r => r.coverage.concurrent));
   for (const kind of ['lww', 'order', 'text', 'alive', 'habitDay', 'restState']) assert.ok(kinds.has(kind), `concurrent heads ruled '${kind}'`);
