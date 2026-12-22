@@ -13,6 +13,7 @@ import { saveCue } from '../../src/record/ops/cues.ts';
 import { createHabit } from '../../src/record/ops/habits.ts';
 import { saveEntry } from '../../src/record/ops/words.ts';
 import { EVENTS_LOGGED_TO, readLoggedTo, writeUsage } from '../../src/record/ops/usage.ts';
+import { DATA_POINTS, INSIGHTS } from '../../src/rules/insightsData.ts';
 import { testDeps } from './deps.ts';
 import { PASSPHRASE, realRecord } from './realRecord.ts';
 
@@ -216,17 +217,30 @@ test('a failing event write never stops the hand-over or the unlock', async () =
 
 test('no screen and no rule reads the usage events', () => {
   const root = fileURLToPath(new URL('../../src/', import.meta.url));
+  // The list of what is recorded names them, each on a line that declares it and nothing more: event(id, name, release).
+  // `event` marks a point as never shown, which the next test holds. Any other mention there is refused as anywhere else.
+  const list = join(root, 'rules', 'insightsData.ts');
+  const declared = /^  event\('[a-z_.]+', '(?:reminder-shown|reminder-tapped)', '[a-z0-9.-]+'\),/gm;
   const offenders: string[] = [];
   const walk = (dir: string) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, e.name);
       if (e.isDirectory()) walk(p);
       else if (/\.(ts|tsx)$/.test(e.name) && /[\\/](screens|rules|features)[\\/]/.test(p)) {
-        const text = readFileSync(p, 'utf8');
+        const text = p === list ? readFileSync(p, 'utf8').replace(declared, '') : readFileSync(p, 'utf8');
         if (/usage\.ts'|reminder-shown|reminder-tapped|kind === 'event'/.test(text)) offenders.push(p);
       }
     }
   };
   walk(root);
   assert.deepEqual(offenders, []);
+});
+
+test('the usage events are listed as recorded and never shown, and no chart reads one', () => {
+  const events = DATA_POINTS.filter(p => 'event' in p.from);
+  const names = events.map(p => ('event' in p.from ? p.from.event : ''));
+  assert.deepEqual([...new Set(names)].sort(), ['opened', 'reminder-shown', 'reminder-tapped']);
+  assert.deepEqual(events.filter(p => p.shown !== 'never'), []);
+  const ids = new Set(events.map(p => p.id));
+  assert.deepEqual(INSIGHTS.filter(c => c.reads.some(id => ids.has(id))).map(c => c.id), []);
 });
