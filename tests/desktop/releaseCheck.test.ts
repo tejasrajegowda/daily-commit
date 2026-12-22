@@ -7,8 +7,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_PERMISSIONS, BROWSER_ARGS, PAGE_IPC, PINNED_CRATES, REFUSED_PLUGINS, TAURI_CSP,
-  NETWORK_CRATE, NETWORK_CRATES, clientProblems, configProblems, desktopPageProblems, lockProblems, networkCrateProblems,
-  networkFeatureProblems, sourceProblems, withIpc, wryDefaultFeatures, type CargoMetadata, type ShellFiles,
+  ALLOWED_FEATURES, NETWORK_CRATE, NETWORK_CRATES, clientProblems, configProblems, crateListProblems, desktopPageProblems, featureProblems, installerProblems,
+  lockProblems, networkCrateProblems, readRust, rustCode, sourceProblems, wayOutProblems, withIpc, wryDefaultFeatures, type CargoMetadata, type ShellFiles,
 } from '../../scripts/desktop/release-check.ts';
 import { cargoTestSummary, checksumLine, clientEnv, installerName } from '../../scripts/desktop/build.ts';
 
@@ -26,7 +26,7 @@ function goodConf(): Json {
       windows: [{ label: 'main', create: false, visible: false, useHttpsScheme: true, additionalBrowserArgs: GOOD_ARGS }],
       security: { csp: TAURI_CSP, capabilities: ['main'] },
     },
-    bundle: { active: true, targets: ['nsis'], windows: { nsis: { installMode: 'currentUser' }, webviewInstallMode: { type: 'skip' }, allowDowngrades: false } },
+    bundle: { active: true, targets: ['nsis'], windows: { nsis: { installMode: 'currentUser', template: 'installer.nsi' }, webviewInstallMode: { type: 'skip' }, allowDowngrades: false } },
   };
 }
 function goodFiles(change: (f: { conf: Json; caps: Map<string, Json>; cargo: string; pkg: Json }) => void = () => {}): ShellFiles {
@@ -57,6 +57,11 @@ test('the good shell passes, and the constants are the rulings\' (T0-2, T0-3)', 
     'allow-files-write', 'allow-files-read', 'allow-files-rename', 'allow-files-list', 'allow-files-remove', 'allow-clipboard-copy',
   ]);
   assert.deepEqual(PINNED_CRATES, [['tauri', '2.12.7'], ['wry', '0.57.4']]);
+});
+
+test('the app\'s identity is held: another id would look for the record in another folder', () => {
+  for (const id of ['app.other', undefined]) assert.ok(has(configProblems(goodFiles(f => { f.conf.identifier = id; })), 'app.dailycommit'));
+  for (const on of [true, undefined]) assert.ok(has(configProblems(goodFiles(f => { (f.conf.app as Json).withGlobalTauri = on; })), 'withGlobalTauri'));
 });
 
 test('useHttpsScheme false or missing is refused (the origin https://tauri.localhost is permanent)', () => {
@@ -144,7 +149,7 @@ test('the installer is for this user, downloads nothing, never goes back a versi
   for (const mode of [{ type: 'downloadBootstrapper' }, { type: 'skip', silent: true }, undefined]) broken(f => { windows(f).webviewInstallMode = mode; }, 'download WebView2');
   for (const down of [true, undefined]) broken(f => { windows(f).allowDowngrades = down; }, 'older version');
   broken(f => { (windows(f).nsis as Json).installerHooks = 'x.nsh'; }, 'installerHooks');
-  broken(f => { (windows(f).nsis as Json).template = 'x.nsi'; }, 'template');
+  for (const other of ['x.nsi', undefined]) broken(f => { (windows(f).nsis as Json).template = other; }, 'template');
   for (const on of [true, 'v1Compatible']) broken(f => { bundle(f).createUpdaterArtifacts = on; }, 'updater');
 });
 
@@ -173,21 +178,24 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
     '.general_autofill_enabled(false)',
     'walls::show_once_settled(&window, report, tell);',
     'fn page_started(app: &tauri::AppHandle) { let_go(door, copies); }',
-    'fn let_go<P: KeyProvider>(door: Arc<Door>) { door.ask_lock(); }',
+    'fn let_go<P: KeyProvider>(door: Arc<Door>) { door.ask_lock(); spawn(move || copies.forget_waiting()); spawn(move || door.lock()); }',
     'if payload.event() == PageLoadEvent::Started { page_started(window.app_handle()); }',
     'let window = builder.build()?; watch_lock(&window, watched, probing)?;',
     'let mut registered = lockwatch::listen(window.hwnd()?.0, sender.clone());',
     'lockwatch::run(&events, idle, look, |act| {});',
     'if let WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = sender.send(lockwatch::Event::Closing); }',
-    'end.do_last(move || drop(copies.clear_any(own)));',
-    'lockwatch::Act::Exit => { let there = window.clone(); if let Ok(hwnd) = there.hwnd() { copies.clear_any(hwnd.0); } }',
+    'end.do_last(move || { let _ = copies.clear_any(own); });',
+    'lockwatch::Act::Exit => { let last = window.run_on_main_thread(move || { if let Ok(hwnd) = there.hwnd() { copies.clear_any(hwnd.0); } there.app_handle().exit(0); }); if last.is_err() { window.app_handle().exit(0); } }',
+    'lockwatch::Act::Reload => { window.state::<DriveState>().0.ask_lock(); if window.reload().is_err() { window.app_handle().exit(1); } }',
+    "async fn drive_lock(drive: State<'_, DriveState>) -> Result<(), String> { let door = drive.0.clone(); door.ask_lock(); spawn_blocking(move || door.lock()); }",
     'if let Ok(hwnd) = there.hwnd() { copies.clear(hwnd.0, copy); }',
     'lockwatch::Act::Forget => { let copies = 1; std::thread::spawn(move || { hello::close_prompt(); copies.forget_waiting(); }); }',
     "async fn vault_status(vault: State<'_, VaultStatus>) -> Result<Value, String> {",
     'const FILES_FOLDER: &str = "files";',
     'app.manage(RecordFiles(files::Files::new(folders.app.join(FILES_FOLDER))));',
   ].join('\n');
-  const lockwatch = ['pub const IDLE_LIMIT_MS: u64 = 5 * 60 * 1000;', 'SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(', 'ShutdownBlockReasonCreate('].join('\n');
+  const lockwatch = ['pub const IDLE_LIMIT_MS: u64 = 5 * 60 * 1000;', 'SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(&mut last) == 0 { 0 } else { idle_between(last.dwTime, GetTickCount()) }', 'ShutdownBlockReasonCreate(',
+    'pub const LEAVE_CAP_MS: u64 = 10_000;', 'pub const LOADING_CAP_MS: u64 = 2_000;', 'pub const END_CAP_MS: u64 = 4_000;'].join('\n');
   const walls = ['s8.SetIsReputationCheckingRequired(false)?;', 's3.SetAreBrowserAcceleratorKeysEnabled(false)?;', 'core(webview)?.add_ProcessFailed(&handler, &mut token)'].join('\n');
   const engine = 'options.set_is_custom_crash_reporting_enabled(true);';
   const single = 'OpenOptions::new().share_mode(FILE_SHARE_READ)';
@@ -197,6 +205,17 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
   for (const line of main.split('\n')) assert.ok(has(sourceProblems({ ...good, main: main.replace(line, '') }), 'main.rs'), line);
   for (const line of lockwatch.split('\n')) assert.ok(has(sourceProblems({ ...good, lockwatch: lockwatch.replace(line, '') }), 'lockwatch.rs'), line);
   for (const line of walls.split('\n')) assert.ok(has(sourceProblems({ ...good, walls: walls.replace(line, '') }), 'walls.rs'), line);
+  // a wall that is only a comment, or only in a test, is no wall
+  for (const [file, text] of [['main', main], ['lockwatch', lockwatch], ['walls', walls]] as const) for (const line of text.split('\n')) {
+    assert.ok(has(sourceProblems({ ...good, [file]: text.replace(line, () => `// ${line}`) }), `${file}.rs`), `a comment: ${line}`);
+    assert.ok(has(sourceProblems({ ...good, [file]: text.replace(line, () => `#[cfg(test)]\nmod tests { fn t() { ${line} } }`) }), `${file}.rs`), `a test: ${line}`);
+  }
+  assert.ok(has(sourceProblems({ ...good, main: main.replaceAll('.exit(0);', ';') }), 'does not end'));
+  for (const gone of ['door.ask_lock(); spawn(move || copies', 'copies.forget_waiting()); spawn', 'spawn(move || door.lock()); }']) assert.ok(has(sourceProblems({ ...good, main: main.replace(gone, '') }), 'does not lock the shell'), gone);
+  assert.ok(has(sourceProblems({ ...good, main: main.replace('if window.reload().is_err()', 'if false') }), 'loaded anew'));
+  assert.ok(has(sourceProblems({ ...good, main: main.replace('door.ask_lock(); spawn_blocking', 'spawn_blocking') }), 'drive_lock'));
+  assert.ok(has(sourceProblems({ ...good, lockwatch: lockwatch.replace('== 0 { 0 }', '!= 9 { 0 }') }), 'last input'));
+  assert.ok(has(sourceProblems({ ...good, lockwatch: lockwatch.replace('10_000', '86_400_000') }), 'LEAVE_CAP_MS'));
   assert.ok(has(sourceProblems({ ...good, walls: walls.replaceAll('(false)', '(true)') }), 'SmartScreen'));
   assert.ok(has(sourceProblems({ ...good, walls: walls.replaceAll('(false)', '(true)') }), 'F5'));
   assert.ok(has(sourceProblems({ ...good, engine: engine.replace('true', 'false') }), 'reported'));
@@ -210,6 +229,64 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
   // a command the app manifest doesn't declare is allowed by Tauri without any capability: every handled command must be declared
   assert.ok(has(sourceProblems({ ...good, main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])` }), 'vault_unwrap'));
   assert.deepEqual(sourceProblems({ ...good, main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, build: 'const COMMANDS: &[&str] = &["vault_unwrap"];' }), []);
+});
+
+test('Rust source is read as the compiler takes it: no comments, no tests, and text in quotes is never code', () => {
+  const same = (source: string, want: string) => assert.equal(rustCode(source).replace(/\s+/g, ' ').trim(), want, source);
+  same('a(); // b();\nc();', 'a(); c();');
+  same('a(); /* b(); /* c(); */ d(); */ e();', 'a(); e();');
+  same('let url = "https://x"; b();', 'let url = "https://x"; b();');
+  same('let q = "a \\" // b"; c(); // d', 'let q = "a \\" // b"; c();');
+  same('let r = r#"a " // b"#; c(); /* d */', 'let r = r#"a " // b"#; c();');
+  same("let c = '\"'; b(); // c", "let c = '\"'; b();");
+  same("fn f<'a>(x: &'a str) {} // y", "fn f<'a>(x: &'a str) {}");
+  same('a();\n#[cfg(test)]\nmod tests {\n  fn t() { let s = "}"; b(); }\n}\nc();', 'a(); c();');
+  same('#[cfg(test)]\nuse x::{a, b};\nc();', 'c();');
+  same('#[cfg(all(test, windows))]\n#[allow(unused)]\npub(crate) fn t(a: [u8; 2]) -> u8 { b() }\nc();', 'c();');
+  same('#[cfg(windows)]\nmod w { a(); }', '#[cfg(windows)] mod w { a(); }');
+  same('a(); /* never closed', 'a();');
+});
+
+test('a way out of the app in the code outside drive_sync is refused, whatever crate or feature it comes from', () => {
+  const at = 'desktop/src-tauri/src/main.rs';
+  const said = (code: string) => wayOutProblems(new Map([[at, `fn main() {}\n${code}`]]));
+  for (const code of [
+    'fn a() { std::net::TcpStream::connect("192.0.2.1:443"); }', 'use std::net;', 'use std::{fs, net::UdpSocket};', 'use std :: net :: ToSocketAddrs;',
+    'fn a() { std::process::Command::new("curl"); }', 'use std::process::{self, Command};', 'fn a() { ShellExecuteW(); }', 'fn a() { CreateProcessW(); }',
+    'fn a() { LoadLibraryW(); }', '#[link(name = "winhttp")]\nunsafe extern "system" { fn WinHttpOpen(); }', 'extern "system" {}', 'windows_core::link!("winhttp.dll" "system" fn WinHttpOpen());',
+    'include!("other.rs");', '#[path = "../other.rs"]\nmod other;', 'fn a() { window.open_devtools(); }', 'fn a() { builder.devtools(true); }',
+  ]) assert.ok(has(said(code), at), code);
+  for (const code of ['// std::net::TcpStream', '#[cfg(test)]\nmod tests { fn t() { std::process::Command::new("cmd"); } }', 'unsafe extern "system" fn hook() {}', 'fn a() { std::process::exit(0); }', 'const COMMANDS: u8 = 1;']) assert.deepEqual(said(code), [], code);
+  // the repo's own code has none; every Rust file outside drive_sync is read, and drive_sync's own never is
+  assert.deepEqual(wayOutProblems(readRust(ROOT)), []);
+  const files = [...readRust(ROOT).keys()];
+  assert.ok(files.includes(at) && files.includes('desktop/src-tauri/crates/hello_keys/src/hello.rs') && !files.some(f => f.includes('drive_sync')));
+});
+
+test('the installer\'s own script: this user only, no older version, nothing fetched, and the record deleted in one place only', () => {
+  const good = readFileSync(join(ROOT, 'desktop', 'src-tauri', 'installer.nsi'), 'utf8').replace(/\r\n/g, '\n');
+  assert.deepEqual(installerProblems(good), []);
+  assert.notDeepEqual(installerProblems(''), []);
+  const broken = (from: string, to: string, part: string) => {
+    assert.ok(good.includes(from), from);
+    assert.ok(has(installerProblems(good.replace(from, () => to)), part), `${from} → ${to}`);
+  };
+  broken('RequestExecutionLevel user', 'RequestExecutionLevel admin', 'this user');
+  broken('WriteRegStr SHCTX "${UNINSTKEY}" "Publisher"', 'WriteRegStr HKLM "${UNINSTKEY}" "Publisher"', 'this user');
+  broken('${If} $0 = -1', '${If} $0 = 1', 'older version');
+  broken('      Quit\n', '', 'older version');
+  broken('      Quit\n', '      ; Quit\n', 'older version');
+  broken('AllowSkipFiles off', 'AllowSkipFiles on', 'can\'t be written');
+  broken('Section "Install"\n', 'Section "Install"\n  NSISdl::download "http://x" "$TEMP\\x"\n', 'fetches');
+  broken('Section "Install"\n', 'Section "Install"\n  ExecWait "$INSTDIR\\uninstall.exe"\n', 'starts a program');
+  broken('RunAsUser "$INSTDIR\\${MAINBINARYNAME}.exe" ""', 'RunAsUser "$TEMP\\x.exe" ""', 'other than the app');
+  broken('Section "Install"\n', 'Section "Install"\n  RMDir /r "$LOCALAPPDATA\\${BUNDLEID}"\n', 'deleted elsewhere');
+  broken('  ${If} $DeleteRecord = ${BST_CHECKED}\n    RMDir /r', '  ${If} 1 = 1\n    RMDir /r', 'deleted elsewhere');
+  broken('/SD IDNO IDYES sure', '/SD IDYES IDYES sure', 'second question');
+  broken('MB_DEFBUTTON2', 'MB_DEFBUTTON1', 'second question');
+  broken('    StrCpy $DeleteRecord 0\n', '', 'second question');
+  broken('  Pop $DeleteBox\n', '  Pop $DeleteBox\n  ${NSD_Check} $DeleteBox\n', 'second question');
+  broken('Function un.onInit\n', 'Function un.onInit\n  StrCpy $DeleteRecord 1\n', 'second question');
 });
 
 test('the desktop page: its meta CSP gains exactly the IPC origin, and every other page rule still holds', () => {
@@ -240,14 +317,17 @@ test('the cargo test summary adds every crate\'s result line', () => {
 
 test('the installer is named by its version, and its checksum is the one sha256sum reads', () => {
   assert.equal(installerName('Daily Commit', '0.2.0'), 'Daily Commit_0.2.0_x64-setup.exe');
+  assert.equal(installerName('Daily Commit', '0.2.0', true), 'Daily Commit_0.2.0_x64-setup-TESTS-ONLY.exe', 'one with the tests project\'s client can\'t be taken for the other');
   assert.equal(checksumLine(Buffer.from('abc'), 'x.exe'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *x.exe\n');
 });
 
 test('an installer gets its checksum only after every check of the release build', () => {
   const src = readFileSync(join(ROOT, 'scripts', 'desktop', 'build.ts'), 'utf8');
   const at = (text: string) => { const i = src.indexOf(text); assert.notEqual(i, -1, text); return i; };
-  assert.ok(at('renameSync(checksum') < at("'--bundles', 'nsis'"), 'the old one goes before the build');
-  assert.ok(at("'--bundles', 'nsis'") < at('code = await probe(env)') && at('code = await probe(env)') < at("builtProblems('.')") && at("builtProblems('.')") < at('writeFileSync(checksum'));
+  assert.ok(at('for (const old of [made, `${made}.sha256`, checksum])') < at("'--bundles', 'nsis'"), 'the old one goes before the build');
+  assert.ok(at("shellProblems('.')") < at("logged('cargo-test'") && at("logged('cargo-test'") < at("'--bundles', 'nsis'"), 'the checks and the crates\' own tests come first');
+  assert.ok(at('renameSync(DESKTOP_DIST') < at("copy('dist', DESKTOP_DIST)"), 'nothing of an older page is built in');
+  assert.ok(at("'--bundles', 'nsis'") < at('code = await probe(env)') && at('code = await probe(env)') < at("builtProblems('.', testsClient)") && at("builtProblems('.', testsClient)") < at('writeFileSync(checksum'));
 });
 
 test('the desktop scripts start processes only through scripts/android/proc.ts, which refuses adb', () => {
@@ -325,30 +405,53 @@ test('an HTTP or TLS crate reached from anywhere but drive_sync is refused (the 
   assert.ok(has(networkCrateProblems({ workspace_members: [], packages: [], resolve: { nodes: [] } }), 'drive_sync'));
 });
 
-test('the Windows network features are refused in every Cargo.toml but the one of drive_sync', () => {
+test('only the features on the list may be named outside drive_sync: Windows has more ways to a network than anybody lists', () => {
+  const APP_TOML = 'desktop/src-tauri/Cargo.toml', HELLO_TOML = 'desktop/src-tauri/crates/hello_keys/Cargo.toml';
   const files = (extra: string) => new Map([
     ['desktop/src-tauri/crates/drive_sync/Cargo.toml', 'windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp"] }'],
-    ['desktop/src-tauri/Cargo.toml', extra],
+    [APP_TOML, extra],
   ]);
-  assert.deepEqual(networkFeatureProblems(files('windows-core = "0.62"')), []);
-  for (const f of ['Win32_Networking_WinHttp', 'Win32_Networking_WinInet', 'Win32_Networking_WinSock', 'Web_Http', 'Networking_Sockets']) {
-    assert.ok(has(networkFeatureProblems(files(`windows = { version = "0.62", features = ["Foundation", "${f}"] }`)), f), f);
+  assert.deepEqual(featureProblems(files('windows-core = "0.62"')), []);
+  assert.deepEqual(featureProblems(files('windows-sys = { version = "0.61", features = ["Win32_Foundation"] } # "Win32_Networking_WinHttp"')), []);
+  for (const f of ['Win32_Networking_WinHttp', 'Win32_Networking_WinInet', 'Win32_Networking_WinSock', 'Win32_Networking_BackgroundIntelligentTransferService', 'Win32_System_Com_Urlmon', 'Web_Http', 'Networking_Sockets', 'Win32_Networking']) {
+    assert.ok(has(featureProblems(files(`windows = { version = "0.62", features = ["Win32_Foundation", "${f}"] }`)), f), f);
+    assert.ok(has(featureProblems(files(`[dependencies.windows]\nfeatures = [\n  '${f}',\n]`)), f), `${f} as a table`);
+  }
+  assert.ok(has(featureProblems(files('[features]\ndefault = ["windows/Networking"]')), 'features of its own'));
+  assert.ok(has(featureProblems(new Map([['desktop/src-tauri/crates/other/Cargo.toml', '']])), 'doesn\'t know'));
+  // the lists hold what the repo's own files name, and nothing left over
+  for (const path of [APP_TOML, HELLO_TOML]) {
+    const text = readFileSync(join(ROOT, path), 'utf8');
+    assert.deepEqual(featureProblems(new Map([[path, text]])), []);
+    for (const f of ALLOWED_FEATURES.get(path) ?? []) assert.ok(text.includes(`"${f}"`), `${path}: ${f} is on the list and in no use`);
   }
 });
 
-test('the OAuth client id is in the built app and in no committed file', () => {
-  const id = 'CANARY-123.apps.example';
+test('the crates built into the app are held by name: one that came or went is named', () => {
+  const list = '# a comment\ntauri\nwry\n';
+  assert.deepEqual(crateListProblems(['tauri', 'wry'], list), []);
+  assert.deepEqual(crateListProblems(['tauri', 'wry'], list.replaceAll('\n', '\r\n')), []);
+  for (const c of ['socket2', 'nanoreq', 'wtransport']) assert.ok(has(crateListProblems(['tauri', 'wry', c], list), `${c} is new`), c);
+  assert.ok(has(crateListProblems(['tauri'], list), 'wry is no longer'));
+  assert.ok(has(crateListProblems([], list), 'could not be read'), 'no answer is never a pass');
+  const own = readFileSync(join(ROOT, 'scripts', 'desktop', 'allowed-crates.txt'), 'utf8').split(/\r?\n/).filter(l => l && !l.startsWith('#'));
+  for (const c of [...NETWORK_CRATES, NETWORK_CRATE, 'socket2', 'mio']) assert.ok(!own.includes(c), c);
+});
+
+test('the OAuth client id asked for is in the built app, the other project\'s is not, and neither is in a committed file', () => {
+  const id = 'CANARY-123.apps.example', other = 'CANARY-456.apps.example';
   const exe = Buffer.concat([Buffer.from('MZ....'), Buffer.from(id), Buffer.from('....')]);
-  assert.deepEqual(clientProblems({ ids: [id], exe, tracked: [] }), []);
-  assert.ok(has(clientProblems({ ids: [id], exe: Buffer.from('MZ no client'), tracked: [] }), 'not in the built app'));
-  assert.ok(has(clientProblems({ ids: [id], exe, tracked: ['src/x.ts'] }), 'src/x.ts'));
-  assert.ok(has(clientProblems({ ids: [], exe, tracked: [] }), '.local/google-oauth.json'));
-  assert.ok(has(clientProblems({ ids: [id], exe: undefined, tracked: [] }), 'release build'));
-  // either client (the owner's or the tests project's) may be the one built in, and neither may be committed
-  const tests = 'CANARY-456.apps.example';
-  assert.deepEqual(clientProblems({ ids: [id, tests], exe: Buffer.from(tests), tracked: [] }), []);
+  const good = { id, others: [other], exe, tracked: [] };
+  assert.deepEqual(clientProblems(good), []);
+  assert.deepEqual(clientProblems({ ...good, others: [] }), []);
+  assert.ok(has(clientProblems({ ...good, exe: Buffer.from('MZ no client') }), 'not in the built app'));
+  assert.ok(has(clientProblems({ ...good, exe: Buffer.from(other) }), 'not in the built app'), 'the other project\'s client is not the one asked for');
+  assert.ok(has(clientProblems({ ...good, exe: Buffer.concat([exe, Buffer.from(other)]) }), 'other project'));
+  assert.ok(has(clientProblems({ ...good, tracked: ['src/x.ts'] }), 'src/x.ts'));
+  assert.ok(has(clientProblems({ ...good, id: undefined }), 'no Desktop client id'));
+  assert.ok(has(clientProblems({ ...good, exe: undefined }), 'release build'));
   // the problem names a file, never the id
-  assert.ok(clientProblems({ ids: [id], exe, tracked: ['a.ts'] }).every(p => !p.includes(id)));
+  assert.ok(clientProblems({ ...good, exe: Buffer.from(other), tracked: ['a.ts'] }).every(p => !p.includes(id) && !p.includes(other)));
 });
 
 test('the drive commands are in the capability allowlist, one each', () => {

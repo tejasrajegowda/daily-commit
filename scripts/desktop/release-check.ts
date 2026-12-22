@@ -7,7 +7,10 @@
 // Task 7.3: the PC's one network part is the drive_sync crate: an HTTP or TLS crate reached from anywhere else, or a
 // Windows network feature named anywhere else, is refused; the OAuth client id is in the built app and in no
 // committed file (P9).
-// node scripts/desktop/release-check.ts → one line per problem, exit 1 if there is any.
+// The Rust source is read as the compiler takes it (rustCode): a wall in a comment or in a test is no wall. What each
+// wall does is proven by the crates' own tests, which a release runs first (build.ts); this check proves it is wired in.
+// node scripts/desktop/release-check.ts [--tests-client] → one line per problem, exit 1 if there is any.
+// node scripts/desktop/release-check.ts --crates → the crates of the app now, for allowed-crates.txt.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { extname, join, relative, sep } from 'node:path';
@@ -42,8 +45,35 @@ export const NETWORK_CRATES: readonly string[] = [
   'attohttpc', 'minreq', 'surf', 'ehttp', 'ws', 'tungstenite', 'rustls', 'rustls-webpki', 'webpki', 'webpki-roots', 'rustls-native-certs',
   'rustls-platform-verifier', 'native-tls', 'openssl', 'openssl-sys', 'schannel', 'security-framework', 'tokio-rustls', 'tokio-native-tls',
 ];
-/** Windows API features that open a network path of their own (WinHTTP, WinINet, sockets, WinRT's HTTP client). */
-const NETWORK_FEATURES = ['Win32_Networking_WinHttp', 'Win32_Networking_WinInet', 'Win32_Networking_WinSock', 'Web_Http', 'Networking_Sockets'];
+/**
+ * Every feature a Cargo.toml outside drive_sync may name. Windows has many ways to a network beside its sockets (BITS,
+ * URLMON, WinRT's own), so the list is of what is used, not of what is feared. A new one is looked at, then added here.
+ */
+export const ALLOWED_FEATURES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['desktop/src-tauri/Cargo.toml', [
+    'derive', 'Win32_Foundation', 'Win32_Globalization', 'Win32_Storage_FileSystem', 'Win32_System_Com', 'Win32_System_DataExchange', 'Win32_System_Memory',
+    'Win32_System_Power', 'Win32_System_RemoteDesktop', 'Win32_System_Shutdown', 'Win32_System_SystemInformation', 'Win32_System_Threading',
+    'Win32_UI_Input_KeyboardAndMouse', 'Win32_UI_Shell', 'Win32_UI_WindowsAndMessaging',
+    'Win32_Graphics_Gdi', 'Win32_Security', 'Win32_System_StationsAndDesktops',   // the clipboard's test only
+  ]],
+  ['desktop/src-tauri/crates/hello_keys/Cargo.toml', [
+    'derive', 'Foundation', 'Security_Credentials', 'Security_Cryptography', 'Storage_Streams', 'Win32_Foundation', 'Win32_UI_WindowsAndMessaging',
+  ]],
+]);
+/** The crates the app may reach without drive_sync, one name a line. */
+const CRATE_LIST = 'scripts/desktop/allowed-crates.txt';
+/** What no Rust code outside drive_sync may name: a way out of the app that no crate list and no feature shows. */
+const NO_WAY_OUT: readonly (readonly [RegExp, string])[] = [
+  [/\bstd\s*::\s*net\b|\bnet\s*::|\b(?:TcpStream|TcpListener|UdpSocket|ToSocketAddrs)\b/, 'a socket'],
+  [/\bCommand\b|\bShellExecute\w*|\bCreateProcess\w*|\bWinExec\b/, 'another program started'],
+  [/\bLoadLibrary\w*|\bGetProcAddress\b|#\s*\[\s*link\b|\bextern\s+"[^"]*"\s*\{|\blink!/, 'a part of Windows that no feature names'],
+  [/\binclude!|#\s*\[\s*path\b/, 'code from a file this check doesn\'t read'],
+  [/\bopen_devtools\b|\.\s*devtools\s*\(/, 'the DevTools'],
+];
+/** The app's identity: its data folder and its Hello key live under it. */
+export const APP_ID = 'app.dailycommit';
+/** The installer's own script beside the config: Tauri's own offers an uninstall first, and the record with it. */
+const INSTALLER_SCRIPT = 'installer.nsi';
 /** Crate versions proven in spike 0D.1, pinned in the lockfile (T0-2 note). */
 export const PINNED_CRATES: readonly (readonly [string, string])[] = [['tauri', '2.12.7'], ['wry', '0.57.4']];
 /** Tauri features that open a path past the walls: the DevTools in a release, and the file-serving asset protocol. */
@@ -70,6 +100,9 @@ export function configProblems(files: ShellFiles): string[] {
   const conf = obj(files.conf) ?? {};
   const app = obj(conf.app) ?? {};
   const security = obj(app.security) ?? {};
+
+  if (conf.identifier !== APP_ID) problems.push(`tauri.conf.json: the identifier is not ${APP_ID} (the record would be looked for in another folder)`);
+  if (app.withGlobalTauri !== false) problems.push('tauri.conf.json: withGlobalTauri is not false (the shell\'s commands on the page\'s own window)');
 
   // the window: one, built by the shell's code with its hooks, hidden until its settings hold
   const windows = Array.isArray(app.windows) ? app.windows.map(obj) : [];
@@ -109,7 +142,8 @@ export function configProblems(files: ShellFiles): string[] {
   if (obj(forWindows.nsis)?.installMode !== 'currentUser') problems.push('tauri.conf.json: the installer is not for the current user only (it would ask for an administrator)');
   if (JSON.stringify(forWindows.webviewInstallMode) !== '{"type":"skip"}') problems.push('tauri.conf.json: the installer may download WebView2 (webviewInstallMode is not skip; Windows 11 has it)');
   if (forWindows.allowDowngrades !== false) problems.push('tauri.conf.json: the installer may put an older version over a newer record (allowDowngrades is not false)');
-  for (const hook of ['installerHooks', 'template']) if (obj(forWindows.nsis)?.[hook] !== undefined) problems.push(`tauri.conf.json: the installer has its own ${hook}`);
+  if (obj(forWindows.nsis)?.template !== INSTALLER_SCRIPT) problems.push(`tauri.conf.json: the installer's template is not ${INSTALLER_SCRIPT} (an update would offer to delete the record)`);
+  if (obj(forWindows.nsis)?.installerHooks !== undefined) problems.push('tauri.conf.json: the installer has its own installerHooks');
   if (bundle.createUpdaterArtifacts !== undefined && bundle.createUpdaterArtifacts !== false) problems.push('tauri.conf.json: updater files are made (no in-app updater, D-45)');
 
   // capabilities: only the files the config names, only the main window, local only, only our commands
@@ -177,6 +211,84 @@ export function lockProblems(lock: string): string[] {
 }
 
 /**
+ * Rust source as the compiler takes it into the app: comments gone, and every item under #[cfg(test)] gone. Text in
+ * quotes stays, and is never taken for code.
+ */
+export function rustCode(source: string): string {
+  let code = '', shape = '';                                    // the same length; in `shape` what is in quotes is blank too
+  const blank = (s: string) => s.replace(/[^\n]/g, ' ');
+  const text = source.replace(/\r\n/g, '\n');
+  for (let i = 0; i < text.length;) {
+    let end = i + 1, quoted = false;
+    const rest = (r: RegExp) => { r.lastIndex = i; return r.exec(text)?.[0]; };
+    if (text.startsWith('//', i)) { end = text.indexOf('\n', i); if (end < 0) end = text.length; }
+    else if (text.startsWith('/*', i)) {
+      for (let depth = 1, k = i + 2; ; k++) {
+        if (depth === 0 || k >= text.length) { end = Math.min(k, text.length); break; }
+        if (text.startsWith('/*', k)) { depth++; k++; } else if (text.startsWith('*/', k)) { depth--; k++; }
+      }
+    } else {
+      const raw = /\w/.test(text[i - 1] ?? '') ? undefined : rest(/[bc]?r#*"/y);
+      const word = raw ?? rest(/"(?:\\[\s\S]|[^"\\])*"|'(?:\\(?:u\{[^}]*\}|x[\da-fA-F]{2}|[^ux])|[^\\'\n])'/y);
+      if (raw !== undefined) { const close = `"${'#'.repeat(raw.split('#').length - 1)}`, at = text.indexOf(close, i + raw.length); end = at < 0 ? text.length : at + close.length; }
+      else if (word !== undefined) end = i + word.length;
+      quoted = word !== undefined;
+      code += text.slice(i, end); shape += quoted ? blank(text.slice(i, end)) : text.slice(i, end); i = end; continue;
+    }
+    code += blank(text.slice(i, end)); shape += blank(text.slice(i, end)); i = end;
+  }
+  for (;;) {
+    const from = shape.search(/#\s*\[\s*cfg\s*\(\s*(?:all\s*\(\s*)?test\b/);
+    if (from < 0) return code;
+    let depth = 0, end = from;
+    const list = /^(?:\s*#\s*\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?(?:use|const|static|type)\b/.test(shape.slice(from));   // ends at its ";", whatever braces it has
+    for (; end < shape.length; end++) {
+      const c = shape[end]!;
+      if ('([{'.includes(c)) depth++;
+      else if (')]}'.includes(c)) { depth--; if (c === '}' && depth === 0 && !list) break; }
+      else if (c === ';' && depth === 0) break;
+    }
+    const cut = (s: string) => s.slice(0, from) + blank(s.slice(from, end + 1)) + s.slice(end + 1);
+    code = cut(code); shape = cut(shape);
+  }
+}
+
+/** Ways out of the app in Rust code outside drive_sync (paths with "/"). */
+export function wayOutProblems(rust: ReadonlyMap<string, string>): string[] {
+  const problems: string[] = [];
+  for (const [path, source] of rust) {
+    const code = rustCode(source);
+    for (const [pattern, what] of NO_WAY_OUT) {
+      const found = pattern.exec(code);
+      if (found) problems.push(`${path}: ${what} (${found[0].replace(/\s+/g, ' ')}), which only ${NETWORK_CRATE} may have`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * What the installer's own script must keep to: this user only, no older version over a newer one, nothing fetched and
+ * nothing run but the app, and the record deleted in one place, behind the box and the second question.
+ */
+export function installerProblems(script: string): string[] {
+  const code = script.replace(/\r\n/g, '\n').replace(/^\s*[;#].*$/gm, '');
+  const problems: string[] = [];
+  const say = (what: string) => problems.push(`${INSTALLER_SCRIPT}: ${what}`);
+  if (!/^RequestExecutionLevel user$/m.test(code) || /\bHKLM\b|\bSetShellVarContext\s+all\b/i.test(code)) say('it is not for this user alone');
+  if (!/Function \.onInit\n(?:(?!FunctionEnd)[\s\S])*SemverCompare "\$\{VERSION\}" "\$Installed"\n\s*Pop \$0\n\s*\$\{If\} \$0 = -1\n(?:(?!\$\{(?:Else|EndIf))[\s\S])*\bQuit\b/.test(code)) say('an older version can be put over a newer one');
+  if (!/^AllowSkipFiles off$/m.test(code)) say('a file that can\'t be written may be left as it was, under the new number');
+  if (/NSISdl|inetc|INetC|nsis_tauri_utils::Download|https?:/i.test(code)) say('it fetches something');
+  if (/\b(?:Exec|ExecWait|ExecShell|ExecShellWait|nsExec\S*|UnRegDLL|RegDLL)\b/.test(code)) say('it starts a program');
+  if ([...code.matchAll(/RunAsUser\b.*/g)].some(m => m[0] !== 'RunAsUser "$INSTDIR\\${MAINBINARYNAME}.exe" ""')) say('it starts something other than the app');
+  const gone = [...code.matchAll(/^.*\bRMDir\s+\/r\b.*$/gm)].map(m => m[0].trim());
+  const asked = /\$\{If\} \$DeleteRecord = \$\{BST_CHECKED\}\n\s*RMDir \/r "\$LOCALAPPDATA\\\$\{BUNDLEID\}"\n\s*\$\{EndIf\}\nSectionEnd/.test(code);
+  if (gone.length !== 1 || !asked) say('a folder is deleted elsewhere than behind the box in the uninstaller');
+  if (!/\$\{NSD_GetState\} \$DeleteBox \$DeleteRecord\n\s*\$\{If\} \$DeleteRecord = \$\{BST_CHECKED\}\n\s*MessageBox MB_YESNO\|MB_ICONEXCLAMATION\|MB_DEFBUTTON2 "\$\(unSure\)" \/SD IDNO IDYES sure\n\s*StrCpy \$DeleteRecord 0\n/.test(code)
+    || (code.match(/\$DeleteRecord\b/g) ?? []).length !== 4 || /NSD_(?:Check|SetState)\b/.test(code)) say('the record can be deleted without the second question');
+  return problems;
+}
+
+/**
  * The hooks no config can hold, read from the Rust source: navigation and new windows refused in code, the
  * page's peer-connection paths stripped before its scripts, the window shown only once SmartScreen and the browser's own
  * keys (F5) are off, one app on one record, no crash report to anybody, nothing typed kept by the engine, nothing of an
@@ -192,13 +304,14 @@ export interface ShellSource {
   readonly single: string;
   readonly build: string;
 }
-export function sourceProblems(src: ShellSource): string[] {
+export function sourceProblems(files: ShellSource): string[] {
   const problems: string[] = [];
+  const src: ShellSource = { main: rustCode(files.main), walls: rustCode(files.walls), lockwatch: rustCode(files.lockwatch), engine: rustCode(files.engine), single: rustCode(files.single), build: rustCode(files.build) };
   if (!/\.on_navigation\(\s*\|[^|]*\|\s*walls::allow_navigation\(/.test(src.main)) problems.push('main.rs: navigation is not checked by walls::allow_navigation');
   const newWindow = /\.on_new_window\(([^)]*\)?[^)]*)\)/.exec(src.main);
   if (!newWindow || !/NewWindowResponse::Deny/.test(newWindow[0]) || /Allow/.test(newWindow[0])) problems.push('main.rs: a new window is not always refused');
   if (!/\.initialization_script\(\s*walls::STRIP_PAGE_PATHS\s*\)/.test(src.main)) problems.push('main.rs: the page paths are not stripped before the page runs (walls::STRIP_PAGE_PATHS)');
-  if (!/PageLoadEvent::Started\s*\{\s*page_started\(/.test(src.main) || !/fn page_started\([^{]*\{[^}]*let_go\(/.test(src.main) || !/fn let_go[^{]*\{[^}]*\.ask_lock\(\)/.test(src.main)) problems.push('main.rs: a page that starts over does not lock the shell (page_started)');
+  if (!/PageLoadEvent::Started\s*\{\s*page_started\(/.test(src.main) || !/fn page_started\([^{]*\{[^}]*let_go\(/.test(src.main) || !/fn let_go[^{]*\{[^}]*\.ask_lock\(\);[^}]*\.forget_waiting\(\)\);[^}]*door\.lock\(\)\);/.test(src.main)) problems.push('main.rs: a page that starts over does not lock the shell (page_started)');
   if (!/walls::show_once_settled\(/.test(src.main)) problems.push('main.rs: the window is not shown through walls::show_once_settled');
   if (!/SetIsReputationCheckingRequired\(\s*false\s*\)/.test(src.walls)) problems.push('walls.rs: SmartScreen is never turned off');
   if (!/SetAreBrowserAcceleratorKeysEnabled\(\s*false\s*\)/.test(src.walls)) problems.push('walls.rs: the browser\'s own keys are never turned off (F5 loads the page anew under what is typed)');
@@ -213,6 +326,13 @@ export function sourceProblems(src: ShellSource): string[] {
   if (!/Act::Forget => \{[^}]*hello::close_prompt\(\);[^}]*forget_waiting\(\)/.test(src.main)) problems.push('main.rs: a lock leaves an open Hello prompt behind (hello::close_prompt)');
   if (!/fn vault_status\(vault: State<'_, VaultStatus>\)/.test(src.main)) problems.push('main.rs: an open Hello prompt holds up vault_status, which is then taken for no answer');
   if (!/files::Files::new\(folders\.app\.join\(FILES_FOLDER\)\)/.test(src.main) || !/const FILES_FOLDER: &str = "files";/.test(src.main)) problems.push('main.rs: the record\'s files are not in their own folder of the app\'s data');
+  if (!/Act::Exit => \{(?:(?!Act::)[\s\S])*app_handle\(\)\.exit\(0\);\s*\}\);\s*if last\.is_err\(\) \{\s*window\.app_handle\(\)\.exit\(0\);/.test(src.main)) problems.push('main.rs: the app does not end at Act::Exit');
+  if (!/Act::Reload => \{\s*window\.state::<DriveState>\(\)\.0\.ask_lock\(\);\s*if window\.reload\(\)\.is_err\(\) \{\s*window\.app_handle\(\)\.exit\(1\);/.test(src.main)) problems.push('main.rs: a page that gives no answer is not loaded anew (Act::Reload)');
+  if (!/async fn drive_lock\([^)]*\)[^{]*\{[^}]*door\.ask_lock\(\);[^}]*door\.lock\(\)/.test(src.main)) problems.push('main.rs: drive_lock leaves the Drive\'s tokens');
+  if (!/GetLastInputInfo\(&mut last\) == 0 \{ 0 \} else \{ idle_between\(last\.dwTime, GetTickCount\(\)\) \}/.test(src.lockwatch)) problems.push('lockwatch.rs: the time since the last input is not Windows\' own');
+  for (const [name, ms] of [['LEAVE_CAP_MS', '10_000'], ['LOADING_CAP_MS', '2_000'], ['END_CAP_MS', '4_000']]) {
+    if (!src.lockwatch.includes(`${name}: u64 = ${ms};`)) problems.push(`lockwatch.rs: ${name} is not ${ms} (a page that gives no answer is waited for that long)`);
+  }
   if (!/IDLE_LIMIT_MS: u64 = 5 \* 60 \* 1000;/.test(src.lockwatch)) problems.push('lockwatch.rs: the time without input is not five minutes (P11)');
   for (const call of ['SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(', 'ShutdownBlockReasonCreate(']) {
     if (!src.lockwatch.includes(call)) problems.push(`lockwatch.rs: ${call.slice(0, -1)} is gone`);
@@ -261,69 +381,125 @@ export function networkCrateProblems(meta: CargoMetadata): string[] {
   return [...problems];
 }
 
-/** Windows network features named in any Cargo.toml but drive_sync's (paths with "/"). */
-export function networkFeatureProblems(cargoTomls: ReadonlyMap<string, string>): string[] {
+/**
+ * No list of network crates is ever whole, so the crates built into the app are held by name (`names`: what `cargo tree`
+ * says without drive_sync): one that came, or went, is looked at by a person, and the list says so.
+ */
+export function crateListProblems(names: readonly string[], list: string): string[] {
+  if (names.length === 0) return ['cargo tree: no crates (the list could not be read)'];
+  const allowed = new Set(list.split(/\r?\n/).map(l => l.trim()).filter(l => l !== '' && !l.startsWith('#')));
+  return [
+    ...names.filter(name => !allowed.has(name)).map(name => `Cargo: ${name} is new in the app (cargo tree -i ${name}): see what it does, then add it to ${CRATE_LIST}`),
+    ...[...allowed].filter(name => !names.includes(name)).map(name => `${CRATE_LIST}: ${name} is no longer in the app`),
+  ];
+}
+
+/** Features named in a Cargo.toml outside drive_sync that are not in its list (paths with "/"). */
+export function featureProblems(cargoTomls: ReadonlyMap<string, string>): string[] {
   const problems: string[] = [];
   for (const [path, text] of cargoTomls) {
     if (path.endsWith(`crates/${NETWORK_CRATE}/Cargo.toml`)) continue;
-    for (const f of NETWORK_FEATURES) if (new RegExp(`"${f}"`).test(text)) problems.push(`${path}: the ${f} feature (network code belongs in ${NETWORK_CRATE} only)`);
+    const allowed = ALLOWED_FEATURES.get(path);
+    if (allowed === undefined) { problems.push(`${path}: a crate this check doesn't know (ALLOWED_FEATURES)`); continue; }
+    const code = text.replace(/^\s*#.*$/gm, '');
+    for (const list of code.matchAll(/features\s*=\s*\[([^\]]*)\]/g)) for (const f of (list[1] ?? '').matchAll(/["']([^"']+)["']/g)) {
+      if (!allowed.includes(f[1]!)) problems.push(`${path}: the feature ${f[1]} is not in its list (network code belongs in ${NETWORK_CRATE} only)`);
+    }
+    if (/^\s*\[features\]/m.test(code)) problems.push(`${path}: features of its own (one could turn on what the list doesn't show)`);
   }
   return problems;
 }
 
-/** P9: a client id from .local is in the built app, and no committed file holds one. Problems name files, never an id. */
-export function clientProblems(c: { readonly ids: readonly string[]; readonly exe: Uint8Array | undefined; readonly tracked: readonly string[] }): string[] {
+/**
+ * P9: the client asked for is in the built app, no other one is, and no committed file holds one. Problems name files,
+ * never an id.
+ */
+export function clientProblems(c: { readonly id: string | undefined; readonly others: readonly string[]; readonly exe: Uint8Array | undefined; readonly tracked: readonly string[] }): string[] {
   const problems: string[] = [];
-  if (c.ids.length === 0) problems.push('.local/google-oauth.json: no Desktop client id (the build puts it in; P9)');
+  const holds = (id: string) => Buffer.from(c.exe!).includes(Buffer.from(id, 'utf8'));
+  if (c.id === undefined) problems.push('.local: no Desktop client id of the project asked for (the build puts it in; P9)');
   if (c.exe === undefined) problems.push('the built app is missing: run a release build first');
-  else if (c.ids.length > 0 && !c.ids.some(id => Buffer.from(c.exe!).includes(Buffer.from(id, 'utf8')))) problems.push('the OAuth client id is not in the built app (it can\'t sign in)');
+  else {
+    if (c.id !== undefined && !holds(c.id)) problems.push('the OAuth client id asked for is not in the built app (it can\'t sign in)');
+    if (c.others.some(holds)) problems.push('the built app holds the client id of the other project (the owner\'s and the tests\' are never mixed)');
+  }
   for (const file of c.tracked) problems.push(`${file}: a committed file holds an OAuth client id (P9: .local only)`);
   return problems;
 }
 
-/** The Desktop client ids in .local (the owner's project's, and the tests project's), as Google's downloaded files hold them. */
-export function localClientIds(root: string): string[] {
-  const ids: string[] = [];
-  for (const name of ['google-oauth.json', 'google-oauth.tests.json']) {
-    const p = join(root, '.local', name);
-    if (!existsSync(p)) continue;
-    try {
-      const id = (JSON.parse(readFileSync(p, 'utf8')) as { installed?: { client_id?: unknown } }).installed?.client_id;
-      if (typeof id === 'string' && id.length > 0) ids.push(id);
-    } catch { /* an unreadable file holds no id */ }
+/** Google's downloaded file of the Desktop client: the owner's project's, or the tests project's. */
+export const clientFile = (tests: boolean): string => (tests ? 'google-oauth.tests.json' : 'google-oauth.json');
+
+/** The Desktop client id in one of .local's two files; undefined when there is none to read. */
+export function localClientId(root: string, tests: boolean): string | undefined {
+  const p = join(root, '.local', clientFile(tests));
+  if (!existsSync(p)) return undefined;
+  try {
+    const id = (JSON.parse(readFileSync(p, 'utf8')) as { installed?: { client_id?: unknown } }).installed?.client_id;
+    return typeof id === 'string' && id.length > 0 ? id : undefined;
+  } catch {
+    return undefined;
   }
-  return ids;
 }
 
 const CARGO = join(process.env.CARGO_HOME ?? join(homedir(), '.cargo'), 'bin', 'cargo.exe');
 /** The graph as built for the PC, as `cargo tree` reads it (a crate Tauri takes only on Android or iOS, reqwest, is never built here). */
 const WINDOWS_TARGET = 'x86_64-pc-windows-msvc';
 
-/** The network checks on the repo's own crates: cargo's resolved graph (no compile) and every Cargo.toml's features. */
-export function networkProblems(root: string): string[] {
+/** cargo's resolved graph of the repo's crates (nothing is compiled); undefined when it can't be read. */
+function readGraph(root: string): CargoMetadata | undefined {
   const tauri = join(root, 'desktop', 'src-tauri');
   const r = runSync(CARGO, ['metadata', '--format-version', '1', '--locked', '--filter-platform', WINDOWS_TARGET, '--manifest-path', join(tauri, 'Cargo.toml')], { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
-  let meta: CargoMetadata | undefined;
-  try { meta = r.status === 0 ? JSON.parse(String(r.stdout)) as CargoMetadata : undefined; } catch { meta = undefined; }
+  try { return r.status === 0 ? JSON.parse(String(r.stdout)) as CargoMetadata : undefined; } catch { return undefined; }
+}
+
+/** The names of the crates built into the app without drive_sync, in order; none when cargo can't say. */
+function readCrates(root: string): string[] {
+  const r = runSync(CARGO, ['tree', '--locked', '-p', 'daily-commit-desktop', '-e', 'normal', '--prune', NETWORK_CRATE, '--prefix', 'none', '--format', '{p}', '--target', WINDOWS_TARGET,
+    '--manifest-path', join(root, 'desktop', 'src-tauri', 'Cargo.toml')], { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+  return r.status === 0 ? [...new Set(String(r.stdout).split(/\r?\n/).map(l => l.split(' ')[0] ?? '').filter(Boolean))].sort() : [];
+}
+
+/** The Rust files of the app outside drive_sync, by their path in the repo with "/". */
+export function readRust(root: string): Map<string, string> {
+  const files = new Map<string, string>();
+  const crates = join(root, 'desktop', 'src-tauri', 'crates');
+  const folders = [join(root, 'desktop', 'src-tauri', 'src'), ...(existsSync(crates) ? readdirSync(crates).filter(c => c !== NETWORK_CRATE).map(c => join(crates, c, 'src')) : [])];
+  for (const folder of folders) for (const name of readdirSync(folder, { recursive: true, encoding: 'utf8' }).filter(n => n.endsWith('.rs'))) {
+    const p = join(folder, name);
+    files.set(relative(root, p).split(sep).join('/'), readFileSync(p, 'utf8'));
+  }
+  return files;
+}
+
+/** The network checks on the repo's own crates: cargo's graph, every Cargo.toml's features, and the code itself. */
+export function networkProblems(root: string): string[] {
+  const tauri = join(root, 'desktop', 'src-tauri');
+  const meta = readGraph(root);
+  const listPath = join(root, ...CRATE_LIST.split('/'));
+  const list = existsSync(listPath) ? readFileSync(listPath, 'utf8') : '';
   const tomls = new Map<string, string>([['desktop/src-tauri/Cargo.toml', readFileSync(join(tauri, 'Cargo.toml'), 'utf8')]]);
   const crates = join(tauri, 'crates');
   if (existsSync(crates)) for (const c of readdirSync(crates)) {
     const p = join(crates, c, 'Cargo.toml');
     if (existsSync(p)) tomls.set(`desktop/src-tauri/crates/${c}/Cargo.toml`, readFileSync(p, 'utf8'));
   }
-  return [...(meta ? networkCrateProblems(meta) : ['cargo metadata failed: the dependency graph could not be read']), ...networkFeatureProblems(tomls)];
+  return [
+    ...(meta ? networkCrateProblems(meta) : ['cargo metadata failed: the dependency graph could not be read']), ...crateListProblems(readCrates(root), list),
+    ...featureProblems(tomls), ...wayOutProblems(readRust(root)),
+  ];
 }
 
-/** The client checks on a release build in the repo at `root`. */
-export function builtProblems(root: string): string[] {
-  const ids = localClientIds(root);
+/** The client checks on a release build in the repo at `root`, made with the owner's client or the tests project's. */
+export function builtProblems(root: string, tests: boolean): string[] {
+  const id = localClientId(root, tests), other = localClientId(root, !tests);
   const exePath = join(root, 'desktop', 'src-tauri', 'target', 'release', 'daily-commit-desktop.exe');
   const tracked = new Set<string>();
-  for (const id of ids) {
-    const g = runSync('git', ['grep', '-l', '-F', '-e', id], { cwd: root, encoding: 'utf8', windowsHide: true });
+  for (const one of [id, other].filter(i => i !== undefined)) {
+    const g = runSync('git', ['grep', '-l', '-F', '-e', one], { cwd: root, encoding: 'utf8', windowsHide: true });
     for (const f of String(g.stdout ?? '').split(/\r?\n/).filter(Boolean)) tracked.add(f);
   }
-  return clientProblems({ ids, exe: existsSync(exePath) ? readFileSync(exePath) : undefined, tracked: [...tracked] });
+  return clientProblems({ id, others: other === undefined || other === id ? [] : [other], exe: existsSync(exePath) ? readFileSync(exePath) : undefined, tracked: [...tracked] });
 }
 
 const META_CSP = /(<meta\s+http-equiv="Content-Security-Policy"\s+content=")([^"]*)(")/i;
@@ -414,13 +590,18 @@ export function shellProblems(root: string): string[] {
     ...configProblems(readShell(root, installedWryFeatures(lock))),
     ...lockProblems(lock),
     ...sourceProblems({ main: read('src/main.rs'), walls: read('src/walls.rs'), lockwatch: read('src/lockwatch.rs'), engine: read('src/engine.rs'), single: read('src/single.rs'), build: read('build.rs') }),
+    ...installerProblems(existsSync(join(tauri, INSTALLER_SCRIPT)) ? read(INSTALLER_SCRIPT) : ''),
     ...networkProblems(root),
     ...(existsSync(dist) ? desktopPageProblems(readBuilt(dist)) : ['desktop/dist: missing (node scripts/desktop/build.ts writes it)']),
   ];
 }
 
-if (import.meta.main) {
-  const problems = [...shellProblems('.'), ...builtProblems('.')];
+if (import.meta.main && process.argv.includes('--crates')) {
+  const names = readCrates('.');
+  for (const name of names) console.log(name);
+  process.exitCode = names.length ? 0 : 1;
+} else if (import.meta.main) {
+  const problems = [...shellProblems('.'), ...builtProblems('.', process.argv.includes('--tests-client'))];
   for (const p of problems) console.log(p);
   console.log(problems.length ? `desktop release check: ${problems.length} problem(s)` : 'desktop release check: clean');
   process.exitCode = problems.length ? 1 : 0;

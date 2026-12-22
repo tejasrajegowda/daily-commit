@@ -1,12 +1,14 @@
 <#
   Starts the PC app on a Windows desktop of its own (nothing appears on the screen in use) and watches it with every
-  process it ever starts: each TCP connection to an address beyond this PC, and each UDP socket bound to one. No admin
-  needed. The IP Helper tables and a process snapshot are read from C#, some 50 times a second; the app starts paused and
+  process it ever starts: each TCP connection to an address beyond this PC, and each UDP socket that is not on this PC's own
+  loopback, "any address" included: a program that only sends has just that. Not seen: a name asked of Windows' own DNS
+  service, which asks for everybody. No admin needed. The IP Helper tables and a process snapshot are read from C#, some 50 times a second; the app starts paused and
   runs only after the first look, so nothing is missed.
 
   -UntilExit: watches until the app ends by itself (the start-up probe), at most DurationSec.
   Otherwise watches DurationSec, then closes the window as a person would and goes on watching until the app has ended.
-  Prints one line of JSON (scripts/desktop/outbound.ts reads and judges it). No page text, no command line.
+  Prints one line of JSON (scripts/desktop/outbound.ts reads and judges it). No page text, no command line: of that, only
+  what kind of process it is, and for the web engine's own whether the shell's two network walls are in it.
 #>
 param(
   [Parameter(Mandatory)][string]$Exe,
@@ -30,7 +32,7 @@ using System.Threading;
 
 namespace DailyCommit {
 public static class WatchApp {
-  const uint CREATE_SUSPENDED = 0x4, GENERIC_ALL = 0x10000000, QUERY_LIMITED = 0x1000, PROCESS_TERMINATE = 0x1, WM_CLOSE = 0x10;
+  const uint CREATE_SUSPENDED = 0x4, CREATE_NO_WINDOW = 0x08000000, GENERIC_ALL = 0x10000000, QUERY_LIMITED = 0x1000, PROCESS_TERMINATE = 0x1, WM_CLOSE = 0x10;
   const int CLOSE_WAIT_MS = 20000;
 
   [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr t, ref int size, bool order, int af, int cls, uint r);
@@ -68,7 +70,7 @@ public static class WatchApp {
   [StructLayout(LayoutKind.Sequential)]
   struct PI { public IntPtr process, thread; public uint pid, tid; }
 
-  public class Proc { public string exe, type; }
+  public class Proc { public string exe, type; public bool walls; }
   public class Finding { public string kind, process, type, remote, state; public int port; public long firstSeenMs; public int samples; }
   public class Report {
     public int wantedMs; public long watchedMs; public int samples; public long longestGapMs;
@@ -92,7 +94,8 @@ public static class WatchApp {
   }
 
   // What kind of web-engine process this is, from its command line's own two switches; nothing else of it is kept.
-  static string TypeOf(uint pid) {
+  static string TypeOf(uint pid, out bool walls) {
+    walls = false;
     IntPtr h = OpenProcess(QUERY_LIMITED, false, pid); if (h == IntPtr.Zero) return "?";
     try {
       int need; NtQueryInformationProcess(h, 60, IntPtr.Zero, 0, out need); if (need <= 0) return "?";
@@ -100,6 +103,7 @@ public static class WatchApp {
       try {
         if (NtQueryInformationProcess(h, 60, buf, need, out need) != 0) return "?";
         int len = Marshal.ReadInt16(buf) & 0xFFFF; string line = Marshal.PtrToStringUni(Marshal.ReadIntPtr(buf, IntPtr.Size), len / 2);
+        walls = line.Contains("--proxy-server=http://127.0.0.1:9") && line.Contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
         Match sub = Regex.Match(line, @"--utility-sub-type=([\w.]+)"); if (sub.Success) return sub.Groups[1].Value;
         Match type = Regex.Match(line, @"--type=([\w-]+)"); return type.Success ? type.Groups[1].Value : "";
       } finally { Marshal.FreeHGlobal(buf); }
@@ -127,7 +131,7 @@ public static class WatchApp {
     CloseHandle(h); return d;
   }
   static int Port(byte[] b, int o) { return (b[o] << 8) | b[o + 1]; }
-  static bool Outside(IPAddress a) { return !IPAddress.IsLoopback(a) && !a.Equals(IPAddress.Any) && !a.Equals(IPAddress.IPv6Any); }
+  static bool Any(IPAddress a) { return a.Equals(IPAddress.Any) || a.Equals(IPAddress.IPv6Any); }   // of a TCP connection: none yet
 
   // The app's own window, by its class: the framework keeps a helper window that nobody sees and Windows calls visible.
   const string APP_WINDOW = "Tauri Window";
@@ -153,12 +157,13 @@ public static class WatchApp {
     IntPtr desk = CreateDesktopW(name, IntPtr.Zero, IntPtr.Zero, 0, GENERIC_ALL, IntPtr.Zero);
     if (desk == IntPtr.Zero) throw new Win32Exception();
     var si = new SI(); si.cb = Marshal.SizeOf(typeof(SI)); si.desktop = "WinSta0\\" + name; PI pi;
-    if (!CreateProcessW(exe, "\"" + exe + "\"", IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi)) throw new Win32Exception();
+    if (!CreateProcessW(exe, "\"" + exe + "\"", IntPtr.Zero, IntPtr.Zero, false, CREATE_SUSPENDED | CREATE_NO_WINDOW, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi)) throw new Win32Exception();
     uint root = pi.pid;
     var tree = new HashSet<uint> { root }; var starts = new Dictionary<uint, long>(); starts[root] = Started(root);
     var procs = new Dictionary<uint, Proc>(); var seen = new Dictionary<string, Finding>();
     var clock = Stopwatch.StartNew(); long last = 0, closing = -1, looked = -1000; bool resumed = false;
     timeBeginPeriod(1);                       // or a wait of 20 ms may take 31
+    Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High;   // a busy PC must not make it look away
     try {
       while (true) {
         long now = clock.ElapsedMilliseconds;
@@ -170,10 +175,10 @@ public static class WatchApp {
         foreach (var pid in tree) {
           PE p; Proc known; if (!all.TryGetValue(pid, out p)) continue;
           if (!procs.TryGetValue(pid, out known)) procs[pid] = known = new Proc { exe = p.exe, type = "?" };
-          if (known.type == "?") known.type = pid == root ? "" : TypeOf(pid);
+          if (known.type == "?") known.type = pid == root ? "" : TypeOf(pid, out known.walls);
         }
         Action<string, uint, IPAddress, int, string> hit = (kind, pid, addr, port, state) => {
-          if (!tree.Contains(pid) || !Outside(addr)) return;
+          if (!tree.Contains(pid) || IPAddress.IsLoopback(addr) || (state != "bound" && Any(addr))) return;
           string key = kind + "|" + pid + "|" + addr + "|" + port; Finding f;
           if (!seen.TryGetValue(key, out f)) {
             Proc p; procs.TryGetValue(pid, out p);
@@ -232,7 +237,9 @@ public static class WatchApp {
 $report = [DailyCommit.WatchApp]::Run($Exe, $DurationSec * 1000, $IntervalMs, [bool]$UntilExit)
 $dns = @(Get-DnsClientServerAddress | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ } | Sort-Object -Unique)
 $doh = @(Get-DnsClientDohServerAddress | ForEach-Object { $_.ServerAddress } | Where-Object { $_ } | Sort-Object -Unique)
+$proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
 [pscustomobject]@{
+  proxy = $(if ($proxy.ProxyEnable -eq 1) { [string]$proxy.ProxyServer } else { '' })
   wantedMs = $report.wantedMs; watchedMs = $report.watchedMs; samples = $report.samples; longestGapMs = $report.longestGapMs
   processes = @($report.processes); findings = @($report.findings); dns = $dns; doh = $doh
   shown = $report.shown; endedEarly = $report.endedEarly; closedMs = $report.closedMs; exitCode = $report.exitCode

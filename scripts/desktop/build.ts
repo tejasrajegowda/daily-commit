@@ -1,12 +1,14 @@
 // The one way to run cargo and the Tauri CLI for the Windows app, behind the memory gate.
 // node scripts/desktop/build.ts test    → web build, the desktop copy of the page, `cargo test` on every crate of desktop/src-tauri.
-// node scripts/desktop/build.ts release [--tests-client] → web build, the desktop copy, the release check,
-//   `tauri build` with the Desktop OAuth client put in from .local (P9; the tests project's with --tests-client) and
+// node scripts/desktop/build.ts release [--tests-client] → web build, the desktop copy, the release check, the crates'
+//   own tests, `tauri build` with the Desktop OAuth client put in from .local (P9; the tests project's with
+//   --tests-client: then the installer has another name, and is never one to hand out) and
 //   the installer for this user, then the start-up probe: the built app started once with a throwaway WebView2 folder,
 //   on a Windows desktop of its own (nothing appears on the screen in use), which fails on any content-policy violation,
-//   a page that doesn't draw, another origin, or SmartScreen left on; then the check that the client id is in the built
-//   app and in no committed file. Only then the installer gets its SHA-256 beside it: an installer without one is not
-//   to be handed out. The connections are checked apart (scripts/desktop/outbound.ts).
+//   a page that doesn't draw, another origin, or SmartScreen left on; then the check that the client id asked for, and no
+//   other, is in the built app and in no committed file. Only then the installer gets its SHA-256 beside it: an installer
+//   without one is not to be handed out. Checked apart, on the built app: the connections (outbound.ts), the lock
+//   (live-check.ts) and the installer (installer-check.ts).
 // The Tauri CLI runs from Node (under PowerShell 5.1 its stderr "Info" line fails the command; Ruling T0-9).
 // cargo's output goes to .local/logs/ and only the last lines are printed. Nothing is left running afterwards.
 import { createHash } from 'node:crypto';
@@ -17,7 +19,7 @@ import { GB, waitForRoom } from '../android/memory.ts';
 import { runSync, runSyncCommand, startChild } from '../android/proc.ts';
 import { webBuildEnv } from '../android/build.ts';
 import { parseReport, watchApp } from './outbound.ts';
-import { builtProblems, shellProblems, withIpc } from './release-check.ts';
+import { builtProblems, clientFile, shellProblems, withIpc } from './release-check.ts';
 
 const TAURI_DIR = join('desktop', 'src-tauri');
 const DESKTOP_DIST = join('desktop', 'dist');
@@ -42,9 +44,9 @@ export function clientEnv(text: string): { DC_OAUTH_ID: string; DC_OAUTH_SECRET:
   }
 }
 
-/** The installer's file name, as Tauri's bundler makes it. */
-export function installerName(productName: string, version: string): string {
-  return `${productName}_${version}_x64-setup.exe`;
+/** The installer's file name, as Tauri's bundler makes it; one made with the tests project's client says so. */
+export function installerName(productName: string, version: string, tests = false): string {
+  return `${productName}_${version}_x64-setup${tests ? '-TESTS-ONLY' : ''}.exe`;
 }
 
 /** The checksum file's one line, in the shape `sha256sum -c` reads; its first word is what a person compares. */
@@ -118,6 +120,12 @@ function webBuild(): number {
       else copyFileSync(src, dst);
     }
   };
+  // the last copy goes aside whole: a file only it had would be built into the app
+  if (existsSync(DESKTOP_DIST)) {
+    const aside = join(tmpdir(), 'dc-desktop-dist');
+    mkdirSync(aside, { recursive: true });
+    renameSync(DESKTOP_DIST, join(aside, stamp(new Date())));
+  }
   copy('dist', DESKTOP_DIST);
   console.log('desktop page: written with the IPC origin');
   return 0;
@@ -148,10 +156,10 @@ async function main(mode: string | undefined, testsClient: boolean): Promise<num
     console.log('usage: node scripts/desktop/build.ts test|release [--tests-client]');
     return 2;
   }
-  const clientFile = join('.local', testsClient ? 'google-oauth.tests.json' : 'google-oauth.json');
-  const client = mode === 'release' && existsSync(clientFile) ? clientEnv(readFileSync(clientFile, 'utf8')) : undefined;
+  const downloaded = join('.local', clientFile(testsClient));
+  const client = mode === 'release' && existsSync(downloaded) ? clientEnv(readFileSync(downloaded, 'utf8')) : undefined;
   if (mode === 'release' && client === undefined) {
-    console.log(`missing: .local/${testsClient ? 'google-oauth.tests.json' : 'google-oauth.json'} with a Desktop client (P9)`);
+    console.log(`missing: .local/${clientFile(testsClient)} with a Desktop client (P9)`);
     return 1;
   }
   const env = toolEnv();
@@ -161,37 +169,42 @@ async function main(mode: string | undefined, testsClient: boolean): Promise<num
   }
   const conf = JSON.parse(readFileSync(join(TAURI_DIR, 'tauri.conf.json'), 'utf8')) as { productName: string };
   const { version } = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
-  const installer = join(INSTALLERS, installerName(conf.productName, version));
+  const made = join(INSTALLERS, installerName(conf.productName, version)), installer = join(INSTALLERS, installerName(conf.productName, version, testsClient));
   const checksum = `${installer}.sha256`;
   if (!(await waitForRoom('gradle'))) return 3;
   console.log(`memory gate: room to build, ${(freemem() / GB).toFixed(1)} GB free`);
 
   let code = webBuild();
   const lockFlag = existsSync(join(TAURI_DIR, 'Cargo.lock')) ? ['--locked'] : [];
-  if (code === 0 && mode === 'test') {
-    const r = await logged('cargo-test', CARGO, ['test', '--workspace', '--manifest-path', join(TAURI_DIR, 'Cargo.toml'), '-j', JOBS, ...lockFlag], '.', env);
-    const s = cargoTestSummary(r.text);
-    console.log(`rust tests: ${s.passed} passed, ${s.failed} failed, ${s.ignored} ignored, in ${s.suites} test binaries`);
-    code = r.code !== 0 ? r.code : s.suites === 0 ? 1 : 0;
-  } else if (code === 0) {
+  if (code === 0 && mode === 'release') {
     const problems = shellProblems('.');
     for (const p of problems) console.log(p);
     console.log(problems.length ? `desktop release check: ${problems.length} problem(s)` : 'desktop release check: clean');
     if (problems.length) return 1;
-    if (existsSync(checksum)) renameSync(checksum, `${checksum}.before-${stamp(new Date())}`);   // it belongs to an installer about to be replaced
+  }
+  if (code === 0) {
+    const r = await logged('cargo-test', CARGO, ['test', '--workspace', '--manifest-path', join(TAURI_DIR, 'Cargo.toml'), '-j', JOBS, ...lockFlag], '.', env);
+    const s = cargoTestSummary(r.text);
+    console.log(`rust tests: ${s.passed} passed, ${s.failed} failed, ${s.ignored} ignored, in ${s.suites} test binaries`);
+    code = r.code !== 0 ? r.code : s.suites === 0 ? 1 : 0;
+  }
+  if (code === 0 && mode === 'release') {
+    // Tauri's bundler writes over the owner's installer whichever client is asked for: it and the checksums go aside first
+    for (const old of [made, `${made}.sha256`, checksum]) if (existsSync(old)) renameSync(old, `${old}.before-${stamp(new Date())}`);
     const cli = join('node_modules', '@tauri-apps', 'cli', 'tauri.js');
     const r = await logged('tauri-build', process.execPath, [join('..', cli), 'build', '--bundles', 'nsis', '--', '-j', JOBS, ...lockFlag], dirname(TAURI_DIR), { ...env, ...client });
     code = r.code;
     if (code === 0) code = await probe(env);
     if (code === 0) {
-      const built = builtProblems('.');
+      const built = builtProblems('.', testsClient);
       for (const p of built) console.log(p);
       console.log(built.length ? `built app check: ${built.length} problem(s)` : `built app check: clean (${testsClient ? 'tests project' : 'owner project'} client)`);
       if (built.length) code = 1;
     }
     if (code === 0) {
-      if (!existsSync(installer)) { console.log(`no installer was made: ${installer.split('\\').join('/')}`); return 1; }
-      const line = checksumLine(readFileSync(installer), installerName(conf.productName, version));
+      if (!existsSync(made)) { console.log(`no installer was made: ${made.split('\\').join('/')}`); return 1; }
+      if (made !== installer) renameSync(made, installer);
+      const line = checksumLine(readFileSync(installer), installerName(conf.productName, version, testsClient));
       writeFileSync(checksum, line);
       console.log(`installer: ${installer.split('\\').join('/')} (${(statSync(installer).size / 1e6).toFixed(1)} MB)\nsha256: ${line.slice(0, 64)}`);
     }

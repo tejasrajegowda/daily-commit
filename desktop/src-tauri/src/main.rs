@@ -313,7 +313,9 @@ fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>,
     let mut registered = lockwatch::listen(window.hwnd()?.0, Some(helper), sender.clone(), end.clone()).map_err(std::io::Error::other)?;
     // an app closed by Windows or an installer ends with that message: a copy still on the clipboard goes then
     let (copies, own) = (window.state::<Clipboard>().0.clone(), window.hwnd()?.0 as usize);
-    end.do_last(move || drop(copies.clear_any(own as *mut core::ffi::c_void)));
+    end.do_last(move || {
+        let _ = copies.clear_any(own as *mut core::ffi::c_void);
+    });
     let hidden = window.clone();
     window.on_window_event(move |event| {
         if let WindowEvent::CloseRequested { api, .. } = event {
