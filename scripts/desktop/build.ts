@@ -1,27 +1,32 @@
 // The one way to run cargo and the Tauri CLI for the Windows app, behind the memory gate.
 // node scripts/desktop/build.ts test    → web build, the desktop copy of the page, `cargo test` on every crate of desktop/src-tauri.
 // node scripts/desktop/build.ts release [--tests-client] → web build, the desktop copy, the release check,
-//   `tauri build --no-bundle` with the Desktop OAuth client put in from .local (P9; the tests project's with
-//   --tests-client), then the start-up probe: the built app started once with a throwaway WebView2 folder, which fails
-//   on any content-policy violation, a page that doesn't draw, another origin, or SmartScreen left on; then the check
-//   that the client id is in the built app and in no committed file.
+//   `tauri build` with the Desktop OAuth client put in from .local (P9; the tests project's with --tests-client) and
+//   the installer for this user, then the start-up probe: the built app started once with a throwaway WebView2 folder,
+//   on a Windows desktop of its own (nothing appears on the screen in use), which fails on any content-policy violation,
+//   a page that doesn't draw, another origin, or SmartScreen left on; then the check that the client id is in the built
+//   app and in no committed file. Only then the installer gets its SHA-256 beside it: an installer without one is not
+//   to be handed out. The connections are checked apart (scripts/desktop/outbound.ts).
 // The Tauri CLI runs from Node (under PowerShell 5.1 its stderr "Info" line fails the command; Ruling T0-9).
 // cargo's output goes to .local/logs/ and only the last lines are printed. Nothing is left running afterwards.
+import { createHash } from 'node:crypto';
 import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { freemem, homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { GB, waitForRoom } from '../android/memory.ts';
 import { runSync, runSyncCommand, startChild } from '../android/proc.ts';
 import { webBuildEnv } from '../android/build.ts';
+import { parseReport, watchApp } from './outbound.ts';
 import { builtProblems, shellProblems, withIpc } from './release-check.ts';
 
 const TAURI_DIR = join('desktop', 'src-tauri');
 const DESKTOP_DIST = join('desktop', 'dist');
 const EXE = join(TAURI_DIR, 'target', 'release', 'daily-commit-desktop.exe');
+const INSTALLERS = join(TAURI_DIR, 'target', 'release', 'bundle', 'nsis');
 const TAIL_LINES = 25;
 /** Parallel rustc jobs: enough to build in minutes, few enough to stay inside one build slot. */
 const JOBS = '4';
-const PROBE_TIMEOUT_MS = 90_000;
+const PROBE_TIMEOUT_S = 90;
 
 /**
  * P9: the Desktop OAuth client from Google's downloaded file (`installed.client_id` / `client_secret`), as the two
@@ -35,6 +40,16 @@ export function clientEnv(text: string): { DC_OAUTH_ID: string; DC_OAUTH_SECRET:
   } catch {
     return undefined;
   }
+}
+
+/** The installer's file name, as Tauri's bundler makes it. */
+export function installerName(productName: string, version: string): string {
+  return `${productName}_${version}_x64-setup.exe`;
+}
+
+/** The checksum file's one line, in the shape `sha256sum -c` reads; its first word is what a person compares. */
+export function checksumLine(bytes: Uint8Array, name: string): string {
+  return `${createHash('sha256').update(bytes).digest('hex')} *${name}\n`;
 }
 
 /** Adds up every `test result:` line cargo prints (one per test binary). */
@@ -116,18 +131,11 @@ async function probe(env: Record<string, string>): Promise<number> {
   mkdirSync(dir, { recursive: true });
   if (existsSync(result)) renameSync(result, join(dir, `probe-${stamp(new Date())}.json`));
   const started = Date.now();
-  const child = startChild(EXE, [], { env: { ...env, DC_DESKTOP_PROBE: dir }, windowsHide: false });
-  const code = await new Promise<number | 'timeout'>(resolve => {
-    const timer = setTimeout(() => resolve('timeout'), PROBE_TIMEOUT_MS);
-    child.on('close', c => { clearTimeout(timer); resolve(c ?? 1); });
-    child.on('error', () => { clearTimeout(timer); resolve(1); });
-  });
-  if (code === 'timeout') {
-    // the app's own tree only (its WebView2 processes are its children)
-    runSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    console.log(`probe: no verdict after ${PROBE_TIMEOUT_MS / 1000} s; the app's tree was stopped`);
-    return 1;
-  }
+  const watched = await watchApp(PROBE_TIMEOUT_S, { ...env, DC_DESKTOP_PROBE: dir }, ['-UntilExit']);
+  const report = watched.code === 0 ? parseReport(watched.text) : undefined;
+  if (report === undefined) { console.log(`probe: the watcher gave no report (exit ${watched.code})`); return 1; }
+  const code = report.exitCode;
+  if (code === undefined) { console.log(`probe: no verdict after ${PROBE_TIMEOUT_S} s; the app's tree was stopped`); return 1; }
   if (!existsSync(result)) { console.log(`probe: exit ${code} with no verdict file`); return 1; }
   const verdict = JSON.parse(readFileSync(result, 'utf8')) as { pass?: boolean; csp?: number; kinds?: Record<string, number>; origin_ok?: boolean; filled?: boolean; smartscreen_off?: boolean; problems?: string[] };
   console.log(`probe: exit ${code} after ${((Date.now() - started) / 1000).toFixed(1)} s; csp violations ${verdict.csp ?? '?'} ${JSON.stringify(verdict.kinds ?? {})}; origin ok ${verdict.origin_ok}; page drawn ${verdict.filled}; smartscreen off ${verdict.smartscreen_off}`);
@@ -151,6 +159,10 @@ async function main(mode: string | undefined, testsClient: boolean): Promise<num
     console.log('missing: cargo (the per-user Rust toolchain, Task 0D.1 Step 1)');
     return 1;
   }
+  const conf = JSON.parse(readFileSync(join(TAURI_DIR, 'tauri.conf.json'), 'utf8')) as { productName: string };
+  const { version } = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string };
+  const installer = join(INSTALLERS, installerName(conf.productName, version));
+  const checksum = `${installer}.sha256`;
   if (!(await waitForRoom('gradle'))) return 3;
   console.log(`memory gate: room to build, ${(freemem() / GB).toFixed(1)} GB free`);
 
@@ -166,8 +178,9 @@ async function main(mode: string | undefined, testsClient: boolean): Promise<num
     for (const p of problems) console.log(p);
     console.log(problems.length ? `desktop release check: ${problems.length} problem(s)` : 'desktop release check: clean');
     if (problems.length) return 1;
+    if (existsSync(checksum)) renameSync(checksum, `${checksum}.before-${stamp(new Date())}`);   // it belongs to an installer about to be replaced
     const cli = join('node_modules', '@tauri-apps', 'cli', 'tauri.js');
-    const r = await logged('tauri-build', process.execPath, [join('..', cli), 'build', '--no-bundle', '--', '-j', JOBS, ...lockFlag], dirname(TAURI_DIR), { ...env, ...client });
+    const r = await logged('tauri-build', process.execPath, [join('..', cli), 'build', '--bundles', 'nsis', '--', '-j', JOBS, ...lockFlag], dirname(TAURI_DIR), { ...env, ...client });
     code = r.code;
     if (code === 0) code = await probe(env);
     if (code === 0) {
@@ -175,6 +188,12 @@ async function main(mode: string | undefined, testsClient: boolean): Promise<num
       for (const p of built) console.log(p);
       console.log(built.length ? `built app check: ${built.length} problem(s)` : `built app check: clean (${testsClient ? 'tests project' : 'owner project'} client)`);
       if (built.length) code = 1;
+    }
+    if (code === 0) {
+      if (!existsSync(installer)) { console.log(`no installer was made: ${installer.split('\\').join('/')}`); return 1; }
+      const line = checksumLine(readFileSync(installer), installerName(conf.productName, version));
+      writeFileSync(checksum, line);
+      console.log(`installer: ${installer.split('\\').join('/')} (${(statSync(installer).size / 1e6).toFixed(1)} MB)\nsha256: ${line.slice(0, 64)}`);
     }
   }
   return code;

@@ -10,7 +10,7 @@ import {
   NETWORK_CRATE, NETWORK_CRATES, clientProblems, configProblems, desktopPageProblems, lockProblems, networkCrateProblems,
   networkFeatureProblems, sourceProblems, withIpc, wryDefaultFeatures, type CargoMetadata, type ShellFiles,
 } from '../../scripts/desktop/release-check.ts';
-import { cargoTestSummary, clientEnv } from '../../scripts/desktop/build.ts';
+import { cargoTestSummary, checksumLine, clientEnv, installerName } from '../../scripts/desktop/build.ts';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const WRY_DEFAULTS = ['msWebOOUI', 'msPdfOOUI', 'msSmartScreenProtection'];
@@ -26,7 +26,7 @@ function goodConf(): Json {
       windows: [{ label: 'main', create: false, visible: false, useHttpsScheme: true, additionalBrowserArgs: GOOD_ARGS }],
       security: { csp: TAURI_CSP, capabilities: ['main'] },
     },
-    bundle: { active: false },
+    bundle: { active: true, targets: ['nsis'], windows: { nsis: { installMode: 'currentUser' }, webviewInstallMode: { type: 'skip' }, allowDowngrades: false } },
   };
 }
 function goodFiles(change: (f: { conf: Json; caps: Map<string, Json>; cargo: string; pkg: Json }) => void = () => {}): ShellFiles {
@@ -49,11 +49,11 @@ test('the good shell passes, and the constants are the rulings\' (T0-2, T0-3)', 
   assert.equal(PAGE_IPC, 'ipc: https://ipc.localhost');
   assert.deepEqual([...REFUSED_PLUGINS].sort(), ['http', 'opener', 'shell', 'updater']);
   assert.deepEqual(BROWSER_ARGS, ['--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--proxy-server=http://127.0.0.1:9']);
-  // the vault's commands (Task 7.2) and the Drive's (Task 7.3), each allowed by name, nothing more
+  // the vault's commands (Task 7.2), the Drive's (Task 7.3) and the lock's answer (Task 7.4), each allowed by name, nothing more
   assert.deepEqual(ALLOWED_PERMISSIONS, [
     'allow-vault-status', 'allow-vault-enrol', 'allow-vault-unwrap', 'allow-vault-verify-code', 'allow-vault-remove',
     'allow-drive-status', 'allow-drive-unlock', 'allow-drive-lock', 'allow-drive-authorize', 'allow-drive-sign-in', 'allow-drive-list',
-    'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget',
+    'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget', 'allow-lock-done',
   ]);
   assert.deepEqual(PINNED_CRATES, [['tauri', '2.12.7'], ['wry', '0.57.4']]);
 });
@@ -131,6 +131,22 @@ test('a capability not in the allowlist is refused, and so is a remote one or on
   assert.ok(has(configProblems(goodFiles(f => { security(f.conf).capabilities = ['main', 'extra']; })), 'extra'));
 });
 
+test('the installer is for this user, downloads nothing, never goes back a version, and there is no updater', () => {
+  const bundle = (f: { conf: Json }) => f.conf.bundle as Json;
+  const windows = (f: { conf: Json }) => bundle(f).windows as Json;
+  const broken = (change: (f: { conf: Json }) => void, part: string) => assert.ok(has(configProblems(goodFiles(change)), part), part);
+  broken(f => { bundle(f).active = false; }, 'NSIS installer');
+  broken(f => { bundle(f).targets = 'all'; }, 'NSIS installer');
+  broken(f => { bundle(f).targets = ['nsis', 'msi']; }, 'NSIS installer');
+  broken(f => { delete f.conf.bundle; }, 'NSIS installer');
+  for (const mode of ['perMachine', 'both', undefined]) broken(f => { windows(f).nsis = { installMode: mode }; }, 'current user');
+  for (const mode of [{ type: 'downloadBootstrapper' }, { type: 'skip', silent: true }, undefined]) broken(f => { windows(f).webviewInstallMode = mode; }, 'download WebView2');
+  for (const down of [true, undefined]) broken(f => { windows(f).allowDowngrades = down; }, 'older version');
+  broken(f => { (windows(f).nsis as Json).installerHooks = 'x.nsh'; }, 'installerHooks');
+  broken(f => { (windows(f).nsis as Json).template = 'x.nsi'; }, 'template');
+  for (const on of [true, 'v1Compatible']) broken(f => { bundle(f).createUpdaterArtifacts = on; }, 'updater');
+});
+
 test('the wry defaults are read from wry\'s own source', () => {
   const src = '    let additional_browser_args = pl_attrs.additional_browser_args.unwrap_or_else(|| {\n      let default_args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";\n';
   assert.deepEqual(wryDefaultFeatures(src), WRY_DEFAULTS);
@@ -153,18 +169,26 @@ test('the shell\'s source keeps the hooks no config can hold', () => {
     'walls::show_after_smartscreen_off(&window);',
     'fn page_started(app: &tauri::AppHandle) { door.ask_lock(); }',
     'if payload.event() == PageLoadEvent::Started { page_started(window.app_handle()); }',
+    'let window = builder.build()?; watch_lock(&window, watched, probing)?;',
+    'let mut registered = lockwatch::listen(window.hwnd()?.0, sender.clone());',
+    'lockwatch::run(&events, idle, look, |act| {});',
+    'if let WindowEvent::CloseRequested { api, .. } = event { api.prevent_close(); let _ = sender.send(lockwatch::Event::Closing); }',
   ].join('\n');
+  const lockwatch = ['pub const IDLE_LIMIT_MS: u64 = 5 * 60 * 1000;', 'SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo('].join('\n');
   const walls = 's8.SetIsReputationCheckingRequired(false)?;';
   const build = 'const COMMANDS: &[&str] = &[];';
-  assert.deepEqual(sourceProblems({ main, walls, build }), []);
-  for (const gone of ['.on_navigation(', '.on_new_window(', 'STRIP_PAGE_PATHS', 'show_after_smartscreen_off', 'PageLoadEvent::Started', 'ask_lock']) {
-    assert.ok(sourceProblems({ main: main.split('\n').filter(l => !l.includes(gone)).join('\n'), walls, build }).length > 0, gone);
+  assert.deepEqual(sourceProblems({ main, walls, lockwatch, build }), []);
+  for (const gone of ['.on_navigation(', '.on_new_window(', 'STRIP_PAGE_PATHS', 'show_after_smartscreen_off', 'PageLoadEvent::Started', 'ask_lock', 'watch_lock', 'lockwatch::listen', 'lockwatch::run', 'CloseRequested']) {
+    assert.ok(sourceProblems({ main: main.split('\n').filter(l => !l.includes(gone)).join('\n'), walls, lockwatch, build }).length > 0, gone);
   }
-  assert.ok(has(sourceProblems({ main: main.replace('NewWindowResponse::Deny', 'NewWindowResponse::Allow'), walls, build }), 'new window'));
-  assert.ok(has(sourceProblems({ main, walls: '', build }), 'SmartScreen'));
+  for (const line of lockwatch.split('\n')) assert.ok(has(sourceProblems({ main, walls, lockwatch: lockwatch.replace(line, ''), build }), 'lockwatch.rs'), line);
+  assert.ok(has(sourceProblems({ main, walls, lockwatch: lockwatch.replace('5 * 60', '50 * 60'), build }), 'five minutes'));
+  assert.ok(has(sourceProblems({ main: main.replace('api.prevent_close(); ', ''), walls, lockwatch, build }), 'closed window'));
+  assert.ok(has(sourceProblems({ main: main.replace('NewWindowResponse::Deny', 'NewWindowResponse::Allow'), walls, lockwatch, build }), 'new window'));
+  assert.ok(has(sourceProblems({ main, walls: '', lockwatch, build }), 'SmartScreen'));
   // a command the app manifest doesn't declare is allowed by Tauri without any capability: every handled command must be declared
-  assert.ok(has(sourceProblems({ main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, walls, build }), 'vault_unwrap'));
-  assert.deepEqual(sourceProblems({ main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, walls, build: 'const COMMANDS: &[&str] = &["vault_unwrap"];' }), []);
+  assert.ok(has(sourceProblems({ main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, walls, lockwatch, build }), 'vault_unwrap'));
+  assert.deepEqual(sourceProblems({ main: `${main}\n.invoke_handler(tauri::generate_handler![vault_unwrap])`, walls, lockwatch, build: 'const COMMANDS: &[&str] = &["vault_unwrap"];' }), []);
 });
 
 test('the desktop page: its meta CSP gains exactly the IPC origin, and every other page rule still holds', () => {
@@ -193,6 +217,18 @@ test('the cargo test summary adds every crate\'s result line', () => {
   assert.deepEqual(cargoTestSummary('error[E0425]: cannot find value'), { passed: 0, failed: 0, ignored: 0, suites: 0 });
 });
 
+test('the installer is named by its version, and its checksum is the one sha256sum reads', () => {
+  assert.equal(installerName('Daily Commit', '0.2.0'), 'Daily Commit_0.2.0_x64-setup.exe');
+  assert.equal(checksumLine(Buffer.from('abc'), 'x.exe'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *x.exe\n');
+});
+
+test('an installer gets its checksum only after every check of the release build', () => {
+  const src = readFileSync(join(ROOT, 'scripts', 'desktop', 'build.ts'), 'utf8');
+  const at = (text: string) => { const i = src.indexOf(text); assert.notEqual(i, -1, text); return i; };
+  assert.ok(at('renameSync(checksum') < at("'--bundles', 'nsis'"), 'the old one goes before the build');
+  assert.ok(at("'--bundles', 'nsis'") < at('code = await probe(env)') && at('code = await probe(env)') < at("builtProblems('.')") && at("builtProblems('.')") < at('writeFileSync(checksum'));
+});
+
 test('the desktop scripts start processes only through scripts/android/proc.ts, which refuses adb', () => {
   const dir = join(ROOT, 'scripts', 'desktop');
   const problems: string[] = [];
@@ -209,7 +245,7 @@ test('the repo\'s own shell passes its release check', async () => {
   const shell = readShell(ROOT, WRY_DEFAULTS);
   assert.deepEqual(configProblems(shell), []);
   const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
-  assert.deepEqual(sourceProblems({ main: read('desktop/src-tauri/src/main.rs'), walls: read('desktop/src-tauri/src/walls.rs'), build: read('desktop/src-tauri/build.rs') }), []);
+  assert.deepEqual(sourceProblems({ main: read('desktop/src-tauri/src/main.rs'), walls: read('desktop/src-tauri/src/walls.rs'), lockwatch: read('desktop/src-tauri/src/lockwatch.rs'), build: read('desktop/src-tauri/build.rs') }), []);
   assert.deepEqual(lockProblems(read('desktop/src-tauri/Cargo.lock')), []);
   // the npm pins are exact, never a range
   const pkg = JSON.parse(read('package.json')) as { dependencies: Json; devDependencies: Json };

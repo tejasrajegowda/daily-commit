@@ -145,3 +145,16 @@ test('the setup\'s words are Task 0\'s, and the Samsung step is only for a Samsu
 test('every note says the passphrase still opens it', () => {
   for (const p of PATHS) for (const m of MODES) assert.match(notVerifiedWords(p, m).text, /passphrase/, `${p} ${m.join(',')}`);
 });
+
+test('the PC app says when it locks and what Windows checks at start, and the phone says neither', () => {
+  // the sentence as agreed, in the app and in the README
+  const sentence = "On Windows, the system's web engine may check the computer's own secure-DNS server once at start; it carries nothing from the app.";
+  assert.equal(SETTINGS_WORDS.engineCheck.sub, sentence);
+  assert.ok(readFileSync(join(import.meta.dirname, '..', '..', 'README.md'), 'utf8').replace(/\s+/g, ' ').includes(sentence));
+  assert.ok(!SETTINGS_WORDS.cant.some(l => l.sub.includes('Windows')));
+  const screen = readFileSync(join(import.meta.dirname, '..', '..', 'src', 'settings', 'Settings.tsx'), 'utf8');
+  assert.ok(screen.includes('deps.device.onWindows ? W.locksPc : W.locks'));
+  assert.ok(screen.includes('deps.device.onWindows ? [W.engineCheck] : []'));
+  // the lock's own rules (lockwatch.rs): five minutes, and never merely another window in front
+  assert.ok(SETTINGS_WORDS.locksPc.sub.includes('five minutes') && SETTINGS_WORDS.locksPc.sub.includes("Switching to another window doesn't count"));
+});

@@ -179,7 +179,7 @@ export function App({ deps, initial }: { readonly deps: AppDeps; readonly initia
       lock.clear();
       setPassphraseOnly(false);
       setByCode(false);
-      void machine.leave();
+      return machine.leave();                            // a PC window being closed waits for it
     });
     const stopResume = device.onResume(() => machine.resume());
     return () => { stopLeave(); stopResume(); };

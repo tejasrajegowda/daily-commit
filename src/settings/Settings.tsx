@@ -189,7 +189,7 @@ export function Settings() {
           )}
           <Note>{noLock && !own ? W.noLock.note : deps.device.deviceModes ? W.passAlways : W.passOnly}</Note>
           <div className="list" style={{ marginTop: 22 }}>
-            <Row line={W.locks} />
+            <Row line={deps.device.onWindows ? W.locksPc : W.locks} />
             <Row line={W.changePass} a="changepass" end={<Chev />} onClick={() => go('secret', 'pass')} />
             <Row line={W.checkCode} a="checkcode" end={<Chev />} onClick={() => go('secret', 'check')} />
             <Row line={W.newCode} a="newcode" end={<Chev />} onClick={() => go('secret', 'newcode')} />
@@ -227,7 +227,7 @@ export function Settings() {
           </>
         )}
         <p className="eb" style={{ margin: '22px 4px 10px' }}>What the lock can't do</p>
-        <div className="list">{W.cant.map(l => <Row key={l.nm} line={l} />)}</div>
+        <div className="list">{[...W.cant, ...(deps.device.onWindows ? [W.engineCheck] : [])].map(l => <Row key={l.nm} line={l} />)}</div>
         <Note>{W.aboutNote}</Note>
       </>
     ),

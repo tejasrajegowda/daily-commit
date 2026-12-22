@@ -27,10 +27,12 @@ drive_sync = { path = "crates/drive_sync" }
 base64 = "0.21"
 zeroize = "=1.9.2"
 
-# Only for SmartScreen (ICoreWebView2Settings8), which neither wry nor Tauri exposes.
+# webview2-com and windows-core only for SmartScreen (ICoreWebView2Settings8), which neither wry nor Tauri exposes.
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
 windows-core = "0.62"
+# When the app locks (Task 7.4): the window's messages, Windows' own lock and sleep, and the time since the last input.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 codegen-units = 1

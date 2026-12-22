@@ -29,6 +29,8 @@ export const ALLOWED_PERMISSIONS: readonly string[] = [
   // the Drive, the app's one network part (Task 7.3)
   'allow-drive-status', 'allow-drive-unlock', 'allow-drive-lock', 'allow-drive-authorize', 'allow-drive-sign-in', 'allow-drive-list',
   'allow-drive-generate-ids', 'allow-drive-create', 'allow-drive-update', 'allow-drive-read', 'allow-drive-remove', 'allow-drive-forget',
+  // the page's answer that it has locked (Task 7.4)
+  'allow-lock-done',
 ];
 /** The one crate that may reach the network (design §7.4). */
 export const NETWORK_CRATE = 'drive_sync';
@@ -98,6 +100,16 @@ export function configProblems(files: ShellFiles): string[] {
     if (new RegExp(`features\\s*=\\s*\\[[^\\]]*"${feature}"`).test(files.cargoToml)) problems.push(`Cargo.toml: the ${feature} feature`);
   }
 
+  // the installer (D-45): for this user only, never downloading anything, never over a newer version, no updater
+  const bundle = obj(conf.bundle) ?? {};
+  const forWindows = obj(bundle.windows) ?? {};
+  if (bundle.active !== true || JSON.stringify(bundle.targets) !== '["nsis"]') problems.push('tauri.conf.json: the bundle is not the one NSIS installer');
+  if (obj(forWindows.nsis)?.installMode !== 'currentUser') problems.push('tauri.conf.json: the installer is not for the current user only (it would ask for an administrator)');
+  if (JSON.stringify(forWindows.webviewInstallMode) !== '{"type":"skip"}') problems.push('tauri.conf.json: the installer may download WebView2 (webviewInstallMode is not skip; Windows 11 has it)');
+  if (forWindows.allowDowngrades !== false) problems.push('tauri.conf.json: the installer may put an older version over a newer record (allowDowngrades is not false)');
+  for (const hook of ['installerHooks', 'template']) if (obj(forWindows.nsis)?.[hook] !== undefined) problems.push(`tauri.conf.json: the installer has its own ${hook}`);
+  if (bundle.createUpdaterArtifacts !== undefined && bundle.createUpdaterArtifacts !== false) problems.push('tauri.conf.json: updater files are made (no in-app updater, D-45)');
+
   // capabilities: only the files the config names, only the main window, local only, only our commands
   const named = Array.isArray(security.capabilities) ? security.capabilities : undefined;
   if (!named) problems.push('tauri.conf.json: no capabilities list (without one Tauri loads every file in capabilities/)');
@@ -165,9 +177,10 @@ export function lockProblems(lock: string): string[] {
 /**
  * The hooks no config can hold, read from the Rust source: navigation and new windows refused in code, the
  * page's peer-connection paths stripped before its scripts, the window shown only after SmartScreen is off, nothing
- * of an unlocked page kept by the shell when the page starts over (a reload), and every command the app handles declared in its manifest (Tauri lets an undeclared command through any capability).
+ * of an unlocked page kept by the shell when the page starts over (a reload), the lock's watch on the window from the
+ * start with a closed window waiting for it (Task 7.4), and every command the app handles declared in its manifest (Tauri lets an undeclared command through any capability).
  */
-export function sourceProblems(src: { readonly main: string; readonly walls: string; readonly build: string }): string[] {
+export function sourceProblems(src: { readonly main: string; readonly walls: string; readonly lockwatch: string; readonly build: string }): string[] {
   const problems: string[] = [];
   if (!/\.on_navigation\(\s*\|[^|]*\|\s*walls::allow_navigation\(/.test(src.main)) problems.push('main.rs: navigation is not checked by walls::allow_navigation');
   const newWindow = /\.on_new_window\(([^)]*\)?[^)]*)\)/.exec(src.main);
@@ -176,6 +189,12 @@ export function sourceProblems(src: { readonly main: string; readonly walls: str
   if (!/PageLoadEvent::Started\s*\{\s*page_started\(/.test(src.main) || !/fn page_started\([^{]*\{[^}]*\.ask_lock\(\)/.test(src.main)) problems.push('main.rs: a page that starts over does not lock the shell (page_started)');
   if (!/walls::show_after_smartscreen_off\(/.test(src.main)) problems.push('main.rs: the window is not shown through walls::show_after_smartscreen_off');
   if (!/SetIsReputationCheckingRequired\(\s*false\s*\)/.test(src.walls)) problems.push('walls.rs: SmartScreen is never turned off');
+  if (!/builder\.build\(\)\?;\s*watch_lock\(&window,/.test(src.main) || !/lockwatch::listen\(/.test(src.main) || !/lockwatch::run\(/.test(src.main)) problems.push('main.rs: the lock\'s watch does not start with the window (watch_lock)');
+  if (!/CloseRequested\s*\{[^}]*\}\s*=\s*event\s*\{\s*api\.prevent_close\(\);[^}]*Event::Closing\)/.test(src.main)) problems.push('main.rs: a closed window does not wait for the page to lock');
+  if (!/IDLE_LIMIT_MS: u64 = 5 \* 60 \* 1000;/.test(src.lockwatch)) problems.push('lockwatch.rs: the time without input is not five minutes (P11)');
+  for (const call of ['SetWindowSubclass(', 'WTSRegisterSessionNotification(', 'RegisterSuspendResumeNotification(', 'GetLastInputInfo(']) {
+    if (!src.lockwatch.includes(call)) problems.push(`lockwatch.rs: ${call.slice(0, -1)} is gone`);
+  }
   const declared = new Set([...(/const COMMANDS: &\[&str\] = &\[([^\]]*)\]/.exec(src.build)?.[1] ?? '').matchAll(/"([^"]+)"/g)].map(m => m[1]));
   for (const list of src.main.matchAll(/generate_handler!\[([^\]]*)\]/g)) {
     for (const name of (list[1] ?? '').split(',').map(s => s.trim().split('::').pop() ?? '').filter(Boolean)) {
@@ -372,7 +391,7 @@ export function shellProblems(root: string): string[] {
   return [
     ...configProblems(readShell(root, installedWryFeatures(lock))),
     ...lockProblems(lock),
-    ...sourceProblems({ main: read('src/main.rs'), walls: read('src/walls.rs'), build: read('build.rs') }),
+    ...sourceProblems({ main: read('src/main.rs'), walls: read('src/walls.rs'), lockwatch: read('src/lockwatch.rs'), build: read('build.rs') }),
     ...networkProblems(root),
     ...(existsSync(dist) ? desktopPageProblems(readBuilt(dist)) : ['desktop/dist: missing (node scripts/desktop/build.ts writes it)']),
   ];

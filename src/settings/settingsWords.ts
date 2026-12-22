@@ -98,6 +98,8 @@ export const SETTINGS_WORDS = {
     { nm: 'When, not what', sub: 'the times things changed are readable, for example when a day was closed. What you wrote is not' },
     { nm: 'Erasing from memory', sub: "an app like this can't promise text is wiped from the phone's memory the instant it locks" },
   ] as readonly Line[],
+  // D-83: the one connection the PC app makes with sync off, and it isn't the app's own
+  engineCheck: { nm: 'A check by Windows at start', sub: "On Windows, the system's web engine may check the computer's own secure-DNS server once at start; it carries nothing from the app." },
   aboutNote: 'Said once, here.',
   opensOn: (wide: boolean) => `How Daily Commit opens on ${wide ? 'your phone' : 'this phone'}`,
   phoneLock: { nm: "Your phone's lock", sub: 'Fingerprint, or the PIN or pattern that unlocks your phone. Anyone who knows that PIN or pattern can open Daily Commit too.' },
@@ -107,6 +109,7 @@ export const SETTINGS_WORDS = {
   passAlways: "Your passphrase always works too. It's the only way in on a new phone, or after 5 wrong codes.",
   passOnly: 'Here only your passphrase opens Daily Commit. On the phone, its own lock or a code of your own can open it day to day.',
   locks: { nm: 'Locks the moment you leave', sub: "switching apps, or the screen going off. Picking a file or sharing from inside the app doesn't count" },
+  locksPc: { nm: 'Locks when you step away', sub: "the window minimised or closed, Windows locked or asleep, or five minutes without the keyboard or mouse. Switching to another window doesn't count" },
   changePass: { nm: 'Change passphrase', sub: 'your record stays as it is; only the lock on it changes' },
   checkCode: { nm: 'Check your recovery code', sub: 'type it from the paper' },
   newCode: { nm: 'Make a new recovery code', sub: 'if the paper is lost, or someone has seen it' },

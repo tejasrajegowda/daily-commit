@@ -88,8 +88,10 @@ export interface DevicePort {
   readonly deviceModes: boolean;
   /** the app's private files: snapshots and safety copies */
   readonly files: SnapshotFiles;
-  /** calls back when the app is left or the screen goes off; returns the way to stop */
-  onLeave(cb: () => void): () => void;
+  /** present on the PC app: Windows' own rules for when it locks, and Windows' own web engine */
+  readonly onWindows?: true;
+  /** calls back when the app is left or the screen goes off; a returned promise is the lock under way; returns the way to stop */
+  onLeave(cb: () => void | Promise<unknown>): () => void;
   /** calls back when the app comes to the front again; a returned promise is the work still painting the lock */
   onResume(cb: () => void | Promise<void>): () => void;
   /** the system "save as": true once saved, false if the person backed out. Absent where there is none. */

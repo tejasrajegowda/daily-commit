@@ -5,6 +5,7 @@
 // a window app: no console window in a release build
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod lockwatch;
 mod probe;
 mod walls;
 
@@ -17,10 +18,11 @@ use drive_sync::oauth::{self, Client, DRIVE, Secret};
 use hello_keys::hello::WindowsHello;
 use hello_keys::{KeyStore, StoreError, wire};
 use serde_json::Value;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewWindowBuilder};
-use tauri::{Manager, State};
+use tauri::{Manager, State, WindowEvent};
 use zeroize::Zeroize;
 
 /// The PC's Windows Hello key for its device copies.
@@ -205,11 +207,59 @@ async fn drive_forget(drive: State<'_, DriveState>) -> Result<(), String> {
     .await
 }
 
+/// When the app locks (Task 7.4): what happens to the window and to Windows goes to the watch's thread.
+struct LockWatch(Sender<lockwatch::Event>);
+
+/// The page has locked: a closing window may go now.
+#[tauri::command]
+fn lock_done(lock: State<'_, LockWatch>) {
+    let _ = lock.0.send(lockwatch::Event::LockDone);
+}
+
+/// Starts the watch over the built window, on the window's own thread. A probe start has nobody at the keyboard, so
+/// there the time without input counts for nothing.
+fn watch_lock(window: &tauri::WebviewWindow, events: Receiver<lockwatch::Event>, probing: bool) -> tauri::Result<()> {
+    let sender = window.state::<LockWatch>().0.clone();
+    let mut registered = lockwatch::listen(window.hwnd()?.0, sender.clone()).map_err(std::io::Error::other)?;
+    let hidden = window.clone();
+    window.on_window_event(move |event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            api.prevent_close(); // the page locks first; the watch ends the app
+            let _ = hidden.hide();
+            let _ = sender.send(lockwatch::Event::Closing);
+        }
+    });
+    let window = window.clone();
+    std::thread::spawn(move || {
+        let idle = || if probing { 0 } else { lockwatch::idle_now() };
+        let mut listening = false;
+        let look = || listening = listening || registered();
+        lockwatch::run(&events, idle, look, |act| match act {
+            lockwatch::Act::TellLeave => drop(window.eval(lockwatch::TELL_LEAVE)),
+            lockwatch::Act::TellResume => drop(window.eval(lockwatch::TELL_RESUME)),
+            lockwatch::Act::Forget => {
+                // apart, since a Hello prompt may hold the copies for a while
+                let copies = window.state::<Vault>().0.clone();
+                std::thread::spawn(move || copies.lock().unwrap_or_else(|e| e.into_inner()).forget_waiting());
+            }
+            lockwatch::Act::Reload => {
+                window.state::<DriveState>().0.ask_lock();
+                if window.reload().is_err() {
+                    window.app_handle().exit(1);
+                }
+            }
+            lockwatch::Act::Exit => window.app_handle().exit(0),
+        });
+    });
+    Ok(())
+}
+
 /// The page starts over (a reload, F5 included): it comes back locked, with nothing of the last one, so nothing of it is
 /// held here either. Off the window's thread, since a Hello prompt may hold the copies for a while.
 fn page_started(app: &tauri::AppHandle) {
     let (door, copies) = (app.state::<DriveState>().0.clone(), app.state::<Vault>().0.clone());
     door.ask_lock();
+    let _ = app.state::<LockWatch>().0.send(lockwatch::Event::PageStarted);
     std::thread::spawn(move || {
         door.lock();
         copies.lock().unwrap_or_else(|e| e.into_inner()).forget_waiting();
@@ -228,6 +278,8 @@ fn main() {
             app.manage(Vault(Arc::new(Mutex::new(KeyStore::new(WindowsHello, copies.join(COPIES_FILE), HELLO_KEY_NAME)))));
             let drive = Drive::new(Arc::new(UreqHttp::system()), Client::built(), Box::new(RealPause), Box::new(RealClock::new()));
             app.manage(DriveState(Arc::new(Door::new(drive))));
+            let (events, watched) = channel();
+            app.manage(LockWatch(events));
             let cfg = app
                 .config()
                 .app
@@ -271,6 +323,7 @@ fn main() {
             });
 
             let window = builder.build()?;
+            watch_lock(&window, watched, probe_folder.is_some())?;
             walls::show_after_smartscreen_off(&window, move |after| {
                 *smartscreen.lock().unwrap_or_else(|e| e.into_inner()) = after;
             });
@@ -278,7 +331,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             vault_status, vault_enrol, vault_unwrap, vault_verify_code, vault_remove, drive_status, drive_unlock, drive_lock, drive_authorize,
-            drive_sign_in, drive_list, drive_generate_ids, drive_create, drive_update, drive_read, drive_remove, drive_forget
+            drive_sign_in, drive_list, drive_generate_ids, drive_create, drive_update, drive_read, drive_remove, drive_forget, lock_done
         ])
         .run(tauri::generate_context!())
         .expect("the Windows app failed to start");

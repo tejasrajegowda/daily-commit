@@ -6,7 +6,8 @@ the app may use the internet for one purpose only, syncing its locked record thr
 own Google Drive app folder: sync is off until the user turns it on, with sync off the app never
 opens a connection, and only Google hosts are contacted, with only data sealed on the device.
 Sync talks to Google's Drive directly, or through your network's proxy when it has one; the proxy
-can't see inside.
+can't see inside. On Windows, the system's web engine may check the computer's own secure-DNS server
+once at start; it carries nothing from the app.
 
 **Status:** in development (Beta 1: an Android app built from this repo and installed directly on
 a phone; no store listing).
